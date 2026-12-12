@@ -8,6 +8,7 @@ import sys
 import tempfile
 
 CHECK = 'wlan-reconnect-suspend-notify'
+HDR_SRC = 'mindone/modules/wlan_drv_gen4m_6789/include/wlan_lib.h'
 LIB_SRC = 'mindone/modules/wlan_drv_gen4m_6789/common/wlan_lib.c'
 NIC_SRC = 'mindone/modules/wlan_drv_gen4m_6789/nic/nic.c'
 RXD_SRC = 'mindone/modules/wlan_drv_gen4m_6789/nic/nic_rxd_v1.c'
@@ -47,15 +48,28 @@ def main():
     prelude = (here / 'prelude.c').read_text()
     cases = (here / 'cases.c').read_text()
 
+    hdr = (tree / HDR_SRC).read_text()
     lib = (tree / LIB_SRC).read_text()
     nic = (tree / NIC_SRC).read_text()
     rxd = (tree / RXD_SRC).read_text()
 
+    proto_block = extract(
+        hdr,
+        r'(?:^struct CMD_SUSPEND_MODE_SETTING;\n\n)?^void wlanBuildSuspendModeCmd\([^\n]*(?:\n.*?)*?\);',
+    )
     fn_build = extract(lib, r'^void\nwlanBuildSuspendModeCmd\([^\n]*(?:\n.*?)*?^\}')
     fn_conn = extract(nic, r'^uint32_t nicPmIndicateBssConnected\([^\n]*(?:\n.*?)*?^\}')
     fn_rxd = extract(rxd, r'^void nic_rxd_v1_check_wakeup_reason\([^\n]*(?:\n.*?)*?^\}')
 
-    joined = '\n'.join([prelude, fn_build, fn_conn, fn_rxd, cases])
+    anchor = 'typedef uint8_t u_int8_t;\n'
+    if anchor not in prelude:
+        fail('missing typedef anchor in prelude')
+    prelude_with_proto = prelude.replace(
+        anchor,
+        anchor + 'struct ADAPTER;\n' + proto_block + '\n',
+        1,
+    )
+    joined = '\n'.join([prelude_with_proto, fn_build, fn_conn, fn_rxd, cases])
 
     with tempfile.TemporaryDirectory(prefix=CHECK + '-') as tmp:
         work = Path(tmp)
