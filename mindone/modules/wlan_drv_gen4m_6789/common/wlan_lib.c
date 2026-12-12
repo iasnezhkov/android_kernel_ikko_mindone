@@ -10753,61 +10753,42 @@ wlanGetStaAddrByWlanIdx(IN struct ADAPTER *prAdapter,
 }
 
 void
-wlanNotifyFwSuspend(struct GLUE_INFO *prGlueInfo,
-		    struct net_device *prDev, u_int8_t fgSuspend)
+wlanBuildSuspendModeCmd(struct ADAPTER *prAdapter,
+			uint8_t ucBssIndex, u_int8_t fgSuspend,
+			struct CMD_SUSPEND_MODE_SETTING *prSuspendCmd)
 {
-	uint32_t rStatus;
-	uint32_t u4SetInfoLen;
-	struct NETDEV_PRIVATE_GLUE_INFO *prNetDevPrivate =
-		(struct NETDEV_PRIVATE_GLUE_INFO *) NULL;
-	struct CMD_SUSPEND_MODE_SETTING rSuspendCmd;
 	struct BSS_INFO *prBssInfo;
 
-	prNetDevPrivate = (struct NETDEV_PRIVATE_GLUE_INFO *)
-			  netdev_priv(prDev);
+	kalMemZero(prSuspendCmd, sizeof(*prSuspendCmd));
+	prSuspendCmd->ucBssIndex = ucBssIndex;
+	prSuspendCmd->ucEnableSuspendMode = fgSuspend;
+	prSuspendCmd->ucMdtim = 1;
 
-	if (prNetDevPrivate->prGlueInfo != prGlueInfo)
-		DBGLOG(REQ, WARN, "%s: unexpected prGlueInfo(0x%p)!\n",
-		       __func__, prNetDevPrivate->prGlueInfo);
-
-	kalMemZero(&rSuspendCmd, sizeof(rSuspendCmd));
-	rSuspendCmd.ucBssIndex = prNetDevPrivate->ucBssIdx;
-	rSuspendCmd.ucEnableSuspendMode = fgSuspend;
-	rSuspendCmd.ucMdtim = 1;
-
-	if (prGlueInfo->prAdapter->rWifiVar.ucWow
-	    && prGlueInfo->prAdapter->rWowCtrl.fgWowEnable) {
-		/* cfg enable + wow enable => Wow On mdtim*/
-		rSuspendCmd.ucMdtim =
-			prGlueInfo->prAdapter->rWifiVar.ucWowOnMdtim;
+	if (prAdapter->rWifiVar.ucWow
+	    && prAdapter->rWowCtrl.fgWowEnable) {
+		prSuspendCmd->ucMdtim =
+			prAdapter->rWifiVar.ucWowOnMdtim;
 		DBGLOG(REQ, TRACE, "mdtim [1]\n");
-	} else if (prGlueInfo->prAdapter->rWifiVar.ucWow
-		   && !prGlueInfo->prAdapter->rWowCtrl.fgWowEnable) {
-		if (prGlueInfo->prAdapter->rWifiVar.ucAdvPws) {
-			/* cfg enable + wow disable + adv pws enable
-			 * => Wow Off mdtim
-			 */
-			rSuspendCmd.ucMdtim =
-				prGlueInfo->prAdapter->rWifiVar.ucWowOffMdtim;
+	} else if (prAdapter->rWifiVar.ucWow
+		   && !prAdapter->rWowCtrl.fgWowEnable) {
+		if (prAdapter->rWifiVar.ucAdvPws) {
+			prSuspendCmd->ucMdtim =
+				prAdapter->rWifiVar.ucWowOffMdtim;
 			DBGLOG(REQ, TRACE, "mdtim [2]\n");
 		}
-	} else if (!prGlueInfo->prAdapter->rWifiVar.ucWow) {
-		if (prGlueInfo->prAdapter->rWifiVar.ucAdvPws) {
-			/* cfg disable + adv pws enable => MT6632 case
-			 * => Wow Off mdtim
-			 */
-			rSuspendCmd.ucMdtim =
-				prGlueInfo->prAdapter->rWifiVar.ucWowOffMdtim;
+	} else if (!prAdapter->rWifiVar.ucWow) {
+		if (prAdapter->rWifiVar.ucAdvPws) {
+			prSuspendCmd->ucMdtim =
+				prAdapter->rWifiVar.ucWowOffMdtim;
 			DBGLOG(REQ, TRACE, "mdtim [3]\n");
 		}
 	}
 
-	if (fgSuspend && prGlueInfo->prAdapter->rWifiVar.ucHostMaxMdtim)
-		rSuspendCmd.ucMdtim =
-			prGlueInfo->prAdapter->rWifiVar.ucHostMaxMdtim;
+	if (fgSuspend && prAdapter->rWifiVar.ucHostMaxMdtim)
+		prSuspendCmd->ucMdtim =
+			prAdapter->rWifiVar.ucHostMaxMdtim;
 
-	prBssInfo = GET_BSS_INFO_BY_INDEX(prGlueInfo->prAdapter,
-					   rSuspendCmd.ucBssIndex);
+	prBssInfo = GET_BSS_INFO_BY_INDEX(prAdapter, ucBssIndex);
 	if (fgSuspend && prBssInfo &&
 	    prBssInfo->eConnectionState == MEDIA_STATE_CONNECTED &&
 	    prBssInfo->fgBssMaxIdlePeriodPresent &&
@@ -10820,18 +10801,36 @@ wlanNotifyFwSuspend(struct GLUE_INFO *prGlueInfo,
 
 		if (u4AllowedMdtim < 1)
 			u4AllowedMdtim = 1;
-		if (rSuspendCmd.ucMdtim > u4AllowedMdtim) {
+		if (prSuspendCmd->ucMdtim > u4AllowedMdtim) {
 			DBGLOG(REQ, INFO,
 			       "cap suspend mdtim %u -> %u for BSS Max Idle Period %u\n",
-			       rSuspendCmd.ucMdtim, u4AllowedMdtim,
+			       prSuspendCmd->ucMdtim, u4AllowedMdtim,
 			       prBssInfo->u2BssMaxIdlePeriod);
-			rSuspendCmd.ucMdtim = (uint8_t) u4AllowedMdtim;
+			prSuspendCmd->ucMdtim = (uint8_t) u4AllowedMdtim;
 		}
 	}
+}
 
-	/* When FW receive command, it check connection state to decide apply
-	 * setting or not
-	 */
+void
+wlanNotifyFwSuspend(struct GLUE_INFO *prGlueInfo,
+		    struct net_device *prDev, u_int8_t fgSuspend)
+{
+	uint32_t rStatus;
+	uint32_t u4SetInfoLen;
+	struct NETDEV_PRIVATE_GLUE_INFO *prNetDevPrivate =
+		(struct NETDEV_PRIVATE_GLUE_INFO *) NULL;
+	struct CMD_SUSPEND_MODE_SETTING rSuspendCmd;
+
+	prNetDevPrivate = (struct NETDEV_PRIVATE_GLUE_INFO *)
+			  netdev_priv(prDev);
+
+	if (prNetDevPrivate->prGlueInfo != prGlueInfo)
+		DBGLOG(REQ, WARN, "%s: unexpected prGlueInfo(0x%p)!\n",
+		       __func__, prNetDevPrivate->prGlueInfo);
+
+	wlanBuildSuspendModeCmd(prGlueInfo->prAdapter,
+				prNetDevPrivate->ucBssIdx,
+				fgSuspend, &rSuspendCmd);
 
 	rStatus = kalIoctl(prGlueInfo,
 			   wlanoidNotifyFwSuspend,

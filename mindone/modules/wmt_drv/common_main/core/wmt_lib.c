@@ -152,8 +152,10 @@ static INT32 wmtd_worker_thread(PVOID pvData);
 
 static INT32 wmt_lib_pin_ctrl(WMT_IC_PIN_ID id, WMT_IC_PIN_STATE stat, UINT32 flag);
 static MTK_WCN_BOOL wmt_lib_hw_state_show(VOID);
+#ifdef CONFIG_MTK_CONNSYS_DEDICATED_LOG_PATH
 static VOID wmt_lib_utc_sync_timeout_handler(timer_handler_arg arg);
 static VOID wmt_lib_utc_sync_worker_handler(struct work_struct *work);
+#endif
 static VOID wmt_lib_wmtd_worker_thread_timeout_handler(timer_handler_arg);
 static VOID wmt_lib_wmtd_worker_thread_work_handler(struct work_struct *work);
 
@@ -334,11 +336,12 @@ INT32 wmt_lib_init(VOID)
 		return -2;
 	}
 
-	/* init timer */
+#ifdef CONFIG_MTK_CONNSYS_DEDICATED_LOG_PATH
+	INIT_WORK(&pDevWmt->utcSyncWorker, wmt_lib_utc_sync_worker_handler);
 	pDevWmt->utc_sync_timer.timeoutHandler = wmt_lib_utc_sync_timeout_handler;
 	osal_timer_create(&pDevWmt->utc_sync_timer);
 	osal_timer_start(&pDevWmt->utc_sync_timer, UTC_SYNC_TIME);
-	INIT_WORK(&pDevWmt->utcSyncWorker, wmt_lib_utc_sync_worker_handler);
+#endif
 
 	/* 2. initialize */
 	/* Initialize wmt_core */
@@ -486,9 +489,13 @@ INT32 wmt_lib_deinit(VOID)
 	pWorkerThread = &gDevWmt.worker_thread;
 	iResult = 0;
 
-	/* stop->deinit->destroy */
+#ifdef CONFIG_MTK_CONNSYS_DEDICATED_LOG_PATH
+	if (pDevWmt->utc_sync_timer.timeoutHandler != NULL) {
+		osal_timer_stop_sync(&pDevWmt->utc_sync_timer);
+		cancel_work_sync(&pDevWmt->utcSyncWorker);
+	}
+#endif
 
-	/* 1. stop: stop running mtk_wmtd */
 	iRet = osal_thread_stop(pThread);
 	if (iRet) {
 		WMT_ERR_FUNC("osal_thread_stop(0x%p) fail(%d)\n", pThread, iRet);
@@ -2022,9 +2029,16 @@ INT32 wmt_lib_efuse_rw(UINT32 isWrite, UINT32 offset, PUINT32 pvalue, UINT32 mas
 
 INT32 wmt_lib_utc_time_sync(VOID)
 {
+#ifdef CONFIG_MTK_CONNSYS_DEDICATED_LOG_PATH
 	P_OSAL_OP pOp;
 	MTK_WCN_BOOL bRet;
 	P_OSAL_SIGNAL pSignal;
+
+	if (wmt_lib_get_drv_status(WMTDRV_TYPE_WMT) != DRV_STS_FUNC_ON ||
+	    osal_test_bit(WMT_STAT_PWR, &gDevWmt.state) == 0 ||
+	    !osal_test_bit(WMT_STAT_STP_EN, &gDevWmt.state) ||
+	    !osal_test_bit(WMT_STAT_STP_RDY, &gDevWmt.state))
+		return 0;
 
 	pOp = wmt_lib_get_free_op();
 	if (!pOp) {
@@ -2050,6 +2064,9 @@ INT32 wmt_lib_utc_time_sync(VOID)
 	WMT_DBG_FUNC("wmt_lib_utc_time_sync OPID(%d) ok\n", pOp->op.opId);
 
 	return 0;
+#else
+	return 0;
+#endif
 }
 
 INT32 wmt_lib_try_pwr_off(VOID)
@@ -3016,6 +3033,7 @@ UINT32 wmt_lib_get_ext_ldo(VOID)
 	return gDevWmt.ext_ldo_flag;
 }
 
+#ifdef CONFIG_MTK_CONNSYS_DEDICATED_LOG_PATH
 static VOID wmt_lib_utc_sync_timeout_handler(timer_handler_arg arg)
 {
 	schedule_work(&gDevWmt.utcSyncWorker);
@@ -3025,6 +3043,7 @@ static VOID wmt_lib_utc_sync_worker_handler(struct work_struct *work)
 {
 	wmt_lib_utc_time_sync();
 }
+#endif
 
 INT32 wmt_lib_fw_log_ctrl(enum wmt_fw_log_type type, UINT8 onoff, UINT8 level)
 {

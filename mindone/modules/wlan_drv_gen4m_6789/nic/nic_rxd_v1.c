@@ -782,6 +782,22 @@ void nic_rxd_v1_check_wakeup_reason(
 					MAC2STR(prDeauthFrame->aucSrcAddr),
 					MAC2STR(prDeauthFrame->aucBSSID),
 					prDeauthFrame->u2ReasonCode);
+			} else if (u2PktLen >= offsetof(struct WLAN_ACTION_FRAME,
+							ucActionDetails) &&
+				   (prWlanMgmtHeader->u2FrameCtrl &
+				    MASK_FRAME_TYPE) == MAC_FRAME_ACTION) {
+				struct WLAN_ACTION_FRAME *prActionFrame =
+					(struct WLAN_ACTION_FRAME *)pvHeader;
+
+				DBGLOG(RX, STATE,
+					"MGMT action DA[" MACSTR "] SA[" MACSTR
+					"] BSSID[" MACSTR
+					"] Cat[0x%02x] Act[0x%02x] wakeup host\n",
+					MAC2STR(prActionFrame->aucDestAddr),
+					MAC2STR(prActionFrame->aucSrcAddr),
+					MAC2STR(prActionFrame->aucBSSID),
+					prActionFrame->ucCategory,
+					prActionFrame->ucAction);
 			}
 		} else {
 			DBGLOG(RX, ERROR,

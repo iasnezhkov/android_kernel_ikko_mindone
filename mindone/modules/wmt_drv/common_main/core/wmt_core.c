@@ -3321,6 +3321,9 @@ static INT32 opfunc_utc_time_sync(P_WMT_OP pWmtOp)
 	UINT32 tsec;
 	UINT32 tusec;
 
+	if (pWmtOp != NULL && gMtkWmtCtx.eDrvStatus[WMTDRV_TYPE_WMT] != DRV_STS_FUNC_ON)
+		return 0;
+
 	connsys_dedicated_log_get_utc_time(&tsec, &tusec);
 	/* UTC time second unit */
 	osal_memcpy(&WMT_UTC_SYNC_CMD[5], &tsec, 4);
@@ -3360,7 +3363,7 @@ static INT32 opfunc_utc_time_sync(P_WMT_OP pWmtOp)
 	}
 	return 0;
 #else
-	return -1;
+	return 0;
 #endif
 }
 

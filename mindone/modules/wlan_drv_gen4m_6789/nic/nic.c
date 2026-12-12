@@ -2254,6 +2254,7 @@ uint32_t nicPmIndicateBssConnected(IN struct ADAPTER
 {
 	struct BSS_INFO *prBssInfo;
 	struct CMD_INDICATE_PM_BSS_CONNECTED rCmdIndicatePmBssConnected = {0};
+	uint32_t rStatus;
 
 	ASSERT(prAdapter);
 	ASSERT(ucBssIndex <= prAdapter->ucHwBssIdNum);
@@ -2310,7 +2311,7 @@ uint32_t nicPmIndicateBssConnected(IN struct ADAPTER
 		rCmdIndicatePmBssConnected.fgIsUapsdConnection = 0;
 	}
 
-	return wlanSendSetQueryCmd(prAdapter,
+	rStatus = wlanSendSetQueryCmd(prAdapter,
 	   CMD_ID_INDICATE_PM_BSS_CONNECTED,
 	   TRUE,
 	   FALSE,
@@ -2319,6 +2320,31 @@ uint32_t nicPmIndicateBssConnected(IN struct ADAPTER
 	   NULL,
 	   sizeof(struct CMD_INDICATE_PM_BSS_CONNECTED),
 	   (uint8_t *)&rCmdIndicatePmBssConnected, NULL, 0);
+
+	if ((rStatus == WLAN_STATUS_PENDING ||
+	     rStatus == WLAN_STATUS_SUCCESS) &&
+	    prBssInfo->eNetworkType == NETWORK_TYPE_AIS &&
+	    prBssInfo->eCurrentOPMode == OP_MODE_INFRASTRUCTURE &&
+	    prAdapter->prGlueInfo &&
+	    READ_ONCE(prAdapter->prGlueInfo->fgIsInSuspendMode)) {
+		struct CMD_SUSPEND_MODE_SETTING rSuspendCmd;
+
+		wlanBuildSuspendModeCmd(prAdapter, ucBssIndex, TRUE,
+					&rSuspendCmd);
+		wlanSendSetQueryCmd(prAdapter,
+				    CMD_ID_SET_SUSPEND_MODE,
+				    TRUE,
+				    FALSE,
+				    FALSE,
+				    NULL,
+				    NULL,
+				    sizeof(rSuspendCmd),
+				    (uint8_t *)&rSuspendCmd,
+				    NULL,
+				    0);
+	}
+
+	return rStatus;
 }
 
 /*----------------------------------------------------------------------------*/

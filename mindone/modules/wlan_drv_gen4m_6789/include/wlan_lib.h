@@ -1807,6 +1807,10 @@ uint32_t wlanAccessRegisterStatus(IN struct ADAPTER
 
 uint32_t wlanSetChipEcoInfo(IN struct ADAPTER *prAdapter);
 
+void wlanBuildSuspendModeCmd(struct ADAPTER *prAdapter,
+			     uint8_t ucBssIndex, u_int8_t fgSuspend,
+			     struct CMD_SUSPEND_MODE_SETTING *prSuspendCmd);
+
 void wlanNotifyFwSuspend(struct GLUE_INFO *prGlueInfo,
 			 struct net_device *prDev, u_int8_t fgSuspend);
 

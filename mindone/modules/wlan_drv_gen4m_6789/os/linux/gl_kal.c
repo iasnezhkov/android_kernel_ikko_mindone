@@ -4222,10 +4222,13 @@ int hif_thread(void *data)
 			break;
 		}
 
-		/* Unlock wakelock if hif_thread going to idle */
-		if (!(prGlueInfo->ulFlag & GLUE_FLAG_HIF_PROCESS))
+#if defined(CONFIG_ANDROID) && (CFG_ENABLE_WAKE_LOCK)
+		if (!(prGlueInfo->ulFlag & GLUE_FLAG_HIF_PROCESS) &&
+		    KAL_WAKE_LOCK_ACTIVE(prGlueInfo->prAdapter,
+					 prHifThreadWakeLock))
 			KAL_WAKE_UNLOCK(prGlueInfo->prAdapter,
 					prHifThreadWakeLock);
+#endif
 
 		/*
 		 * sleep on waitqueue if no events occurred. Event contain
@@ -4242,13 +4245,16 @@ int hif_thread(void *data)
 		kalTraceBegin("hif_thread");
 
 #if defined(CONFIG_ANDROID) && (CFG_ENABLE_WAKE_LOCK)
-		if (!KAL_WAKE_LOCK_ACTIVE(prGlueInfo->prAdapter,
+		if ((READ_ONCE(prGlueInfo->ulFlag) & GLUE_FLAG_HIF_PROCESS) !=
+		    GLUE_FLAG_HIF_FW_OWN &&
+		    !KAL_WAKE_LOCK_ACTIVE(prGlueInfo->prAdapter,
 					  prHifThreadWakeLock))
 			KAL_WAKE_LOCK(prGlueInfo->prAdapter,
 				      prHifThreadWakeLock);
 #endif
-		if (prAdapter->fgIsFwOwn
-		    && (prGlueInfo->ulFlag == GLUE_FLAG_HIF_FW_OWN)) {
+		if (prAdapter->fgIsFwOwn &&
+		    ((READ_ONCE(prGlueInfo->ulFlag) & GLUE_FLAG_HIF_PROCESS) ==
+		     GLUE_FLAG_HIF_FW_OWN)) {
 			DBGLOG(INIT, INFO,
 			       "Only FW OWN request, but now already done FW OWN\n");
 			clear_bit(GLUE_FLAG_HIF_FW_OWN_BIT,
@@ -4256,6 +4262,15 @@ int hif_thread(void *data)
 			continue;
 		}
 		wlanAcquirePowerControl(prAdapter);
+
+#if defined(CONFIG_ANDROID) && (CFG_ENABLE_WAKE_LOCK)
+		if ((READ_ONCE(prGlueInfo->ulFlag) &
+		     (GLUE_FLAG_HIF_PROCESS & ~GLUE_FLAG_HIF_FW_OWN)) != 0 &&
+		    !KAL_WAKE_LOCK_ACTIVE(prGlueInfo->prAdapter,
+					  prHifThreadWakeLock))
+			KAL_WAKE_LOCK(prGlueInfo->prAdapter,
+				      prHifThreadWakeLock);
+#endif
 
 		/* Handle Interrupt */
 		fgEnInt = test_and_clear_bit(
@@ -5925,6 +5940,41 @@ void kalSetFwOwnEvent2Hif(struct GLUE_INFO *pr)
 
 	set_bit(GLUE_FLAG_HIF_FW_OWN_BIT, &pr->ulFlag);
 	wake_up_interruptible(&pr->waitq_hif);
+}
+
+void kalReleaseIdleFwOwnOnSuspend(struct GLUE_INFO *pr)
+{
+	struct ADAPTER *prAdapter;
+	unsigned long ulBusyMask;
+	uint32_t u4Wait;
+
+	if (!pr || !pr->prAdapter || !pr->hif_thread)
+		return;
+
+	prAdapter = pr->prAdapter;
+	if (kalIsResetting() ||
+	    READ_ONCE(pr->rHifInfo.fgIsPowerOff) ||
+	    READ_ONCE(prAdapter->fgIsFwOwn))
+		return;
+
+	ulBusyMask = GLUE_FLAG_HIF_PROCESS & ~GLUE_FLAG_HIF_FW_OWN;
+	if (GLUE_GET_REF_CNT(prAdapter->u4PwrCtrlBlockCnt) != 0 ||
+	    wlanGetTxPendingFrameCount(prAdapter) != 0 ||
+	    READ_ONCE(prAdapter->rPendingCmdQueue.u4NumElem) != 0 ||
+	    READ_ONCE(prAdapter->rTxCmdQueue.u4NumElem) != 0 ||
+	    (READ_ONCE(pr->ulFlag) & ulBusyMask) != 0)
+		return;
+
+	set_bit(GLUE_FLAG_HIF_FW_OWN_BIT, &pr->ulFlag);
+	wake_up_interruptible(&pr->waitq_hif);
+
+	for (u4Wait = 0; u4Wait < 20; u4Wait++) {
+		if (READ_ONCE(prAdapter->fgIsFwOwn) ||
+		    kalIsResetting() ||
+		    (READ_ONCE(pr->ulFlag) & ulBusyMask) != 0)
+			break;
+		usleep_range(500, 1000);
+	}
 }
 
 void kalSetTxEvent2Rx(struct GLUE_INFO *pr)

@@ -583,13 +583,17 @@ LONG wmt_dev_tm_temp_query(VOID)
 {
 #define HISTORY_NUM       3
 #define REFRESH_TIME    300	/* sec */
-#define ONE_DAY_LONG    86400	/* sec */
+#ifdef CONFIG_MTK_CONNSYS_DEDICATED_LOG_PATH
+#define ONE_DAY_LONG    86400
+#endif
 #define MAX_TEMP    0x69 /* Max temperature for Connsys chip */
 
 	static INT32 s_temp_table[HISTORY_NUM] = { 99 };	/* not query yet. */
 	static INT32 s_idx_temp_table;
 	static struct timespec64 s_query_time;
+#ifdef CONFIG_MTK_CONNSYS_DEDICATED_LOG_PATH
 	static struct timespec64 sync_log_last_time = {0, 0};
+#endif
 
 	INT32 temp_table[HISTORY_NUM];
 	INT32 idx_temp_table;
@@ -669,12 +673,13 @@ LONG wmt_dev_tm_temp_query(VOID)
 		}
 	}
 
-	/* update utc time for fw once a day */
+#ifdef CONFIG_MTK_CONNSYS_DEDICATED_LOG_PATH
 	if ((now_time.tv_sec < sync_log_last_time.tv_sec) ||
 			((now_time.tv_sec - sync_log_last_time.tv_sec) > ONE_DAY_LONG)) {
 		sync_log_last_time.tv_sec = now_time.tv_sec;
 		wmt_lib_utc_time_sync();
 	}
+#endif
 
 	if (query_cond) {
 		/* update the temperature record */

@@ -112,9 +112,12 @@ CHECKS = {
     'wifi-tail-count': ('wifi-tail-count-check.py', []),
     'wifi-vendor-dtim': ('wifi-vendor-dtim-check.py', [TREE]),
     'wlan-apf': ('wlan-apf-check.py', []),
+    'wlan-reconnect-suspend-notify': ('wlan-reconnect-suspend-notify-check.py', [TREE]),
     'wlan-suspend-action-filter': ('wlan-suspend-action-filter-check.py', [TREE]),
+    'wlan-suspend-fw-own': ('wlan-suspend-fw-own-check.py', [TREE]),
     'wmt-pinctrl': ('wmt-pinctrl-check.py', [TREE]),
     'wmt-sleep': ('wmt-sleep-check.py', [TREE]),
+    'wmt-utc-sync': ('wmt-utc-sync-check.py', [TREE]),
     'wsys-header': ('wsys-header-check.py', ['--reference-repo', REFERENCE]),
 }
 INPUTS = {
