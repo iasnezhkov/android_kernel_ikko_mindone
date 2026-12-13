@@ -9,7 +9,9 @@
 #include <linux/input.h>
 #include <linux/interrupt.h>
 #include <linux/kernel.h>
+#include <linux/ktime.h>
 #include <linux/list.h>
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
@@ -74,13 +76,23 @@ static const unsigned char silfp_config[48] = {
 
 #define SILFP_IOC_ENABLE_IRQ_HAL	_IO(SILFP_IOC_MAGIC, 11)
 #define SILFP_IOC_DISABLE_IRQ_HAL	_IO(SILFP_IOC_MAGIC, 12)
+#define SILFP_IOC_GET_SCREEN_STATUS	_IOR(SILFP_IOC_MAGIC, 20, char)
 #define SILFP_IOC_POLL_A		_IO(SILFP_IOC_MAGIC, 23)
 #define SILFP_IOC_POLL_B		_IO(SILFP_IOC_MAGIC, 24)
 #define SILFP_IOC_WAKE_HOLD	_IOW(SILFP_IOC_MAGIC, 27, char)
 
+#define SILFP_NETLINK_IRQ		1
+#define SILFP_NETLINK_SCR_OFF		2
+#define SILFP_NETLINK_SCR_ON		3
+
 #define SILFP_RESET_LOW_MS_DEFAULT	5
 #define SILFP_RESET_HIGH_MS_DEFAULT	3
 #define SILFP_WAKE_HOLD_MS		2500
+#define SILFP_POCKET_WINDOW_NS		(5ULL * NSEC_PER_SEC)
+#define SILFP_POCKET_BURST_MAX		3U
+#define SILFP_POCKET_COOLDOWN_BASE_MS	15000U
+#define SILFP_POCKET_BACKOFF_MAX	2U
+#define SILFP_POCKET_BACKOFF_RESET_NS	(60ULL * NSEC_PER_SEC)
 
 struct silfp_event {
 	struct list_head list;
@@ -105,15 +117,26 @@ struct silead_fp_dev {
 	struct pinctrl_state *pins_irq_rst_low;
 
 	int irq;
-	bool irq_enabled;
-	bool irq_wake_enabled;
-	spinlock_t irq_lock;
+	struct mutex irq_ops_lock;
+	bool irq_requested;
+	bool hal_irq_enabled;
+	bool hw_irq_enabled;
+	bool hw_wake_enabled;
+	bool irq_rst_on_reset;
+	bool scr_off;
+	bool pocket_throttled;
+	u64 burst_window_start_ns;
+	u64 throttle_until_ns;
+	u64 throttle_events;
+	u32 burst_count;
+	u32 backoff_level;
 
 	int rst_gpio;
 
 	struct input_dev *input;
 
 	struct work_struct work;
+	struct delayed_work rearm_work;
 	struct completion irq_completion;
 	wait_queue_head_t read_queue;
 	spinlock_t event_lock;
@@ -121,6 +144,7 @@ struct silead_fp_dev {
 	bool event_readable;
 
 	struct notifier_block disp_notif;
+	struct notifier_block pm_notif;
 
 	struct wakeup_source *ws_irq;
 	struct wakeup_source *ws_hal;
@@ -238,7 +262,7 @@ void silfp_hw_reset(struct silead_fp_dev *fp_dev, u32 ms)
 do_reset:
 	silfp_pin_select(fp_dev, fp_dev->pins_rst_low, "rst-low");
 
-	if (fp_dev->irq_wake_enabled)
+	if (fp_dev->irq_rst_on_reset)
 		silfp_pin_select(fp_dev, fp_dev->pins_irq_rst_low, "irq-rst-low");
 
 	if (!low_ms)
@@ -247,7 +271,7 @@ do_reset:
 
 	silfp_pin_select(fp_dev, fp_dev->pins_rst_high, "rst-high");
 
-	if (fp_dev->irq_wake_enabled)
+	if (fp_dev->irq_rst_on_reset)
 		silfp_pin_select(fp_dev, fp_dev->pins_irq_rst_high, "irq-rst-high");
 
 	high_ms = (ms & 0xff) ? (ms & 0xff) : SILFP_RESET_HIGH_MS_DEFAULT;
@@ -304,15 +328,108 @@ int silfp_touch_event_handler(u8 *touchdata)
 }
 EXPORT_SYMBOL(silfp_touch_event_handler);
 
+static void silfp_hw_irq_apply_locked(struct silead_fp_dev *fp_dev)
+{
+	bool want = fp_dev->hal_irq_enabled && !fp_dev->pocket_throttled;
+
+	if (fp_dev->irq <= 0 || !fp_dev->irq_requested)
+		return;
+
+	if (want) {
+		if (!fp_dev->hw_irq_enabled) {
+			enable_irq(fp_dev->irq);
+			fp_dev->hw_irq_enabled = true;
+		}
+		if (!fp_dev->hw_wake_enabled &&
+		    !irq_set_irq_wake(fp_dev->irq, 1))
+			fp_dev->hw_wake_enabled = true;
+	} else {
+		if (fp_dev->hw_wake_enabled) {
+			irq_set_irq_wake(fp_dev->irq, 0);
+			fp_dev->hw_wake_enabled = false;
+		}
+		if (fp_dev->hw_irq_enabled) {
+			disable_irq_nosync(fp_dev->irq);
+			fp_dev->hw_irq_enabled = false;
+		}
+	}
+}
+
+static void silfp_rearm_work_func(struct work_struct *work)
+{
+	struct silead_fp_dev *fp_dev =
+		container_of(to_delayed_work(work), struct silead_fp_dev,
+			     rearm_work);
+	u64 now_ns;
+	u64 rem_ms;
+
+	mutex_lock(&fp_dev->irq_ops_lock);
+	if (!fp_dev->pocket_throttled) {
+		mutex_unlock(&fp_dev->irq_ops_lock);
+		return;
+	}
+
+	now_ns = ktime_get_boottime_ns();
+	if (!fp_dev->scr_off || now_ns >= fp_dev->throttle_until_ns) {
+		fp_dev->pocket_throttled = false;
+		fp_dev->burst_count = 0;
+		silfp_hw_irq_apply_locked(fp_dev);
+	} else {
+		rem_ms = div_u64(fp_dev->throttle_until_ns - now_ns,
+				 NSEC_PER_MSEC) + 1;
+		mod_delayed_work(silfp_wq, &fp_dev->rearm_work,
+				 msecs_to_jiffies((unsigned int)rem_ms));
+	}
+	mutex_unlock(&fp_dev->irq_ops_lock);
+}
+
 static irqreturn_t silfp_irq_handler(int irq, void *data)
 {
 	struct silead_fp_dev *fp_dev = data;
+	u64 now_ns;
+	u32 cooldown_ms = 0;
 
 	if (fp_dev->ws_irq)
 		pm_wakeup_ws_event(fp_dev->ws_irq, SILFP_WAKE_HOLD_MS, false);
 
 	queue_work_on(WORK_CPU_UNBOUND, silfp_wq, &fp_dev->work);
 	complete(&fp_dev->irq_completion);
+
+	mutex_lock(&fp_dev->irq_ops_lock);
+	if (fp_dev->scr_off && !fp_dev->pocket_throttled) {
+		now_ns = ktime_get_boottime_ns();
+		if (fp_dev->burst_count == 0 ||
+		    now_ns - fp_dev->burst_window_start_ns > SILFP_POCKET_WINDOW_NS) {
+			fp_dev->burst_window_start_ns = now_ns;
+			fp_dev->burst_count = 1;
+			if (fp_dev->throttle_until_ns &&
+			    now_ns > fp_dev->throttle_until_ns + SILFP_POCKET_BACKOFF_RESET_NS)
+				fp_dev->backoff_level = 0;
+		} else {
+			fp_dev->burst_count++;
+		}
+
+		if (fp_dev->burst_count >= SILFP_POCKET_BURST_MAX) {
+			u32 shift = min(fp_dev->backoff_level, SILFP_POCKET_BACKOFF_MAX);
+
+			cooldown_ms = SILFP_POCKET_COOLDOWN_BASE_MS << shift;
+			if (fp_dev->backoff_level < SILFP_POCKET_BACKOFF_MAX)
+				fp_dev->backoff_level++;
+			fp_dev->pocket_throttled = true;
+			fp_dev->burst_count = 0;
+			fp_dev->throttle_until_ns =
+				now_ns + (u64)cooldown_ms * NSEC_PER_MSEC;
+			fp_dev->throttle_events++;
+			silfp_hw_irq_apply_locked(fp_dev);
+			mod_delayed_work(silfp_wq, &fp_dev->rearm_work,
+					 msecs_to_jiffies(cooldown_ms));
+		}
+	}
+	mutex_unlock(&fp_dev->irq_ops_lock);
+
+	if (cooldown_ms)
+		pr_info("silead_fp: screen-off pocket burst throttled for %u ms\n",
+			cooldown_ms);
 
 	return IRQ_HANDLED;
 }
@@ -323,7 +440,7 @@ static void silfp_work_func(struct work_struct *work)
 		container_of(work, struct silead_fp_dev, work);
 
 	SIL_LOG("[%s]\n", __func__);
-	silfp_netlink_send(fp_dev, 1);
+	silfp_netlink_send(fp_dev, SILFP_NETLINK_IRQ);
 }
 
 static int silfp_fb_callback(struct notifier_block *nb, unsigned long event,
@@ -331,26 +448,71 @@ static int silfp_fb_callback(struct notifier_block *nb, unsigned long event,
 {
 	struct silead_fp_dev *fp_dev =
 		container_of(nb, struct silead_fp_dev, disp_notif);
+	int blank;
 
 	if (!g_fp_dev || !data) {
 		SIL_LOG("[+silead_fp-] silfp_data/disp_status is null\n");
 		return NOTIFY_DONE;
 	}
 
-	SIL_LOG("notifier,event:%lu, not care\n", event);
+	if (event != MTK_DISP_EVENT_BLANK)
+		return NOTIFY_DONE;
 
-	switch (event) {
-	case MTK_DISP_EARLY_EVENT_BLANK:
-		silfp_netlink_send(fp_dev, 8);
-		break;
-	case MTK_DISP_EVENT_BLANK:
-		silfp_netlink_send(fp_dev, 9);
-		break;
-	default:
-		break;
+	blank = *(int *)data;
+	if (blank == MTK_DISP_BLANK_POWERDOWN) {
+		mutex_lock(&fp_dev->irq_ops_lock);
+		fp_dev->scr_off = true;
+		fp_dev->burst_count = 0;
+		fp_dev->backoff_level = 0;
+		mutex_unlock(&fp_dev->irq_ops_lock);
+		silfp_netlink_send(fp_dev, SILFP_NETLINK_SCR_OFF);
+	} else if (blank == MTK_DISP_BLANK_UNBLANK) {
+		mutex_lock(&fp_dev->irq_ops_lock);
+		fp_dev->scr_off = false;
+		fp_dev->burst_count = 0;
+		fp_dev->backoff_level = 0;
+		fp_dev->throttle_until_ns = 0;
+		if (fp_dev->pocket_throttled) {
+			fp_dev->pocket_throttled = false;
+			silfp_hw_irq_apply_locked(fp_dev);
+		}
+		cancel_delayed_work(&fp_dev->rearm_work);
+		mutex_unlock(&fp_dev->irq_ops_lock);
+		silfp_netlink_send(fp_dev, SILFP_NETLINK_SCR_ON);
 	}
 
 	return NOTIFY_OK;
+}
+
+static int silfp_pm_event(struct notifier_block *nb,
+			  unsigned long event, void *unused)
+{
+	struct silead_fp_dev *fp_dev =
+		container_of(nb, struct silead_fp_dev, pm_notif);
+	u64 now_ns;
+
+	if (event != PM_POST_SUSPEND)
+		return NOTIFY_DONE;
+
+	mutex_lock(&fp_dev->irq_ops_lock);
+	if (fp_dev->pocket_throttled) {
+		now_ns = ktime_get_boottime_ns();
+		if (now_ns >= fp_dev->throttle_until_ns) {
+			fp_dev->pocket_throttled = false;
+			fp_dev->burst_count = 0;
+			silfp_hw_irq_apply_locked(fp_dev);
+			cancel_delayed_work(&fp_dev->rearm_work);
+		} else {
+			u64 rem_ms = div_u64(fp_dev->throttle_until_ns - now_ns,
+					     NSEC_PER_MSEC) + 1;
+
+			mod_delayed_work(silfp_wq, &fp_dev->rearm_work,
+					 msecs_to_jiffies((unsigned int)rem_ms));
+		}
+	}
+	mutex_unlock(&fp_dev->irq_ops_lock);
+
+	return NOTIFY_DONE;
 }
 
 static ssize_t silfp_read(struct file *filp, char __user *buf, size_t count,
@@ -451,7 +613,6 @@ static long silfp_ioctl(struct file *filp, unsigned int cmd,
 			 unsigned long arg)
 {
 	struct silead_fp_dev *fp_dev = filp->private_data;
-	unsigned long flags;
 	int ret = 0;
 	int val;
 
@@ -473,23 +634,33 @@ static long silfp_ioctl(struct file *filp, unsigned int cmd,
 
 	case SILFP_IOC_ENABLE_IRQ:
 	case SILFP_IOC_ENABLE_IRQ_HAL:
-		spin_lock_irqsave(&fp_dev->irq_lock, flags);
-		if (!fp_dev->irq_enabled) {
-			enable_irq(fp_dev->irq);
-			fp_dev->irq_enabled = true;
-		}
-		spin_unlock_irqrestore(&fp_dev->irq_lock, flags);
+		mutex_lock(&fp_dev->irq_ops_lock);
+		fp_dev->hal_irq_enabled = true;
+		silfp_hw_irq_apply_locked(fp_dev);
+		mutex_unlock(&fp_dev->irq_ops_lock);
 		break;
 
 	case SILFP_IOC_DISABLE_IRQ:
 	case SILFP_IOC_DISABLE_IRQ_HAL:
-		spin_lock_irqsave(&fp_dev->irq_lock, flags);
-		if (fp_dev->irq_enabled) {
-			disable_irq_nosync(fp_dev->irq);
-			fp_dev->irq_enabled = false;
-		}
-		spin_unlock_irqrestore(&fp_dev->irq_lock, flags);
+		mutex_lock(&fp_dev->irq_ops_lock);
+		fp_dev->hal_irq_enabled = false;
+		silfp_hw_irq_apply_locked(fp_dev);
+		mutex_unlock(&fp_dev->irq_ops_lock);
 		break;
+
+	case SILFP_IOC_GET_SCREEN_STATUS: {
+		char status;
+
+		if (!(void __user *)arg)
+			return -EINVAL;
+		mutex_lock(&fp_dev->irq_ops_lock);
+		status = fp_dev->scr_off ? 0 : 1;
+		mutex_unlock(&fp_dev->irq_ops_lock);
+		if (copy_to_user((void __user *)arg, &status, 1))
+			return -EFAULT;
+		ret = 0;
+		break;
+	}
 
 	case SILFP_IOC_PINCTRL:
 		if (get_user(val, (int __user *)arg))
@@ -606,7 +777,18 @@ static long silfp_compat_ioctl(struct file *filp, unsigned int cmd,
 
 static int silfp_proc_show(struct seq_file *m, void *v)
 {
+	struct silead_fp_dev *fp_dev = g_fp_dev;
+
 	seq_printf(m, "sil_debug_level: %d\n", sil_debug_level);
+	if (fp_dev) {
+		mutex_lock(&fp_dev->irq_ops_lock);
+		seq_printf(m,
+			   "scr_off: %d hal_irq: %d hw_irq: %d hw_wake: %d throttled: %d throttle_events: %llu\n",
+			   fp_dev->scr_off, fp_dev->hal_irq_enabled,
+			   fp_dev->hw_irq_enabled, fp_dev->hw_wake_enabled,
+			   fp_dev->pocket_throttled, fp_dev->throttle_events);
+		mutex_unlock(&fp_dev->irq_ops_lock);
+	}
 	return 0;
 }
 
@@ -639,7 +821,6 @@ static int silfp_resource_init(struct silead_fp_dev *fp_dev,
 {
 	struct device_node *pins_np;
 	struct platform_device *pins_pdev;
-	unsigned long flags;
 	int i, ret;
 
 	pins_np = of_find_compatible_node(NULL, NULL, "sil,silead_fp-pins");
@@ -682,7 +863,8 @@ static int silfp_resource_init(struct silead_fp_dev *fp_dev,
 	}
 
 	ret = request_threaded_irq(fp_dev->irq, NULL, silfp_irq_handler,
-				    IRQF_TRIGGER_RISING | IRQF_ONESHOT,
+				    IRQF_TRIGGER_RISING | IRQF_ONESHOT |
+				    IRQF_NO_AUTOEN,
 				    "silead_fp", fp_dev);
 	if (ret < 0) {
 		dev_err(&pdev->dev, "%s: request_irq failed, ret=%d\n",
@@ -690,13 +872,14 @@ static int silfp_resource_init(struct silead_fp_dev *fp_dev,
 		return ret;
 	}
 
-	irq_set_irq_wake(fp_dev->irq, 1);
-	fp_dev->irq_wake_enabled = true;
+	fp_dev->irq_rst_on_reset = true;
 
-	spin_lock_irqsave(&fp_dev->irq_lock, flags);
-	disable_irq_nosync(fp_dev->irq);
-	fp_dev->irq_enabled = false;
-	spin_unlock_irqrestore(&fp_dev->irq_lock, flags);
+	mutex_lock(&fp_dev->irq_ops_lock);
+	fp_dev->irq_requested = true;
+	fp_dev->hal_irq_enabled = false;
+	fp_dev->hw_irq_enabled = false;
+	fp_dev->hw_wake_enabled = false;
+	mutex_unlock(&fp_dev->irq_ops_lock);
 
 	fp_dev->input = input_allocate_device();
 	if (fp_dev->input) {
@@ -718,16 +901,19 @@ static int silfp_resource_init(struct silead_fp_dev *fp_dev,
 
 static void silfp_resource_deinit(struct silead_fp_dev *fp_dev)
 {
-	unsigned long flags;
+	mutex_lock(&fp_dev->irq_ops_lock);
+	fp_dev->hal_irq_enabled = false;
+	fp_dev->pocket_throttled = false;
+	silfp_hw_irq_apply_locked(fp_dev);
+	mutex_unlock(&fp_dev->irq_ops_lock);
 
-	spin_lock_irqsave(&fp_dev->irq_lock, flags);
-	if (fp_dev->irq_enabled) {
-		disable_irq_nosync(fp_dev->irq);
-		fp_dev->irq_enabled = false;
+	if (fp_dev->irq_requested) {
+		free_irq(fp_dev->irq, fp_dev);
+		fp_dev->irq_requested = false;
 	}
-	spin_unlock_irqrestore(&fp_dev->irq_lock, flags);
 
-	free_irq(fp_dev->irq, fp_dev);
+	cancel_work_sync(&fp_dev->work);
+	cancel_delayed_work_sync(&fp_dev->rearm_work);
 
 	if (gpio_is_valid(fp_dev->rst_gpio))
 		gpiod_direction_input(gpio_to_desc(fp_dev->rst_gpio));
@@ -753,13 +939,14 @@ static int silfp_probe(struct platform_device *pdev)
 	fp_dev->pdev = pdev;
 	fp_dev->users = 0;
 	mutex_init(&fp_dev->ops_lock);
-	spin_lock_init(&fp_dev->irq_lock);
+	mutex_init(&fp_dev->irq_ops_lock);
 	spin_lock_init(&fp_dev->event_lock);
 	INIT_LIST_HEAD(&fp_dev->event_list);
 	INIT_LIST_HEAD(&fp_dev->device_entry);
 	init_waitqueue_head(&fp_dev->read_queue);
 	init_completion(&fp_dev->irq_completion);
 	INIT_WORK(&fp_dev->work, silfp_work_func);
+	INIT_DELAYED_WORK(&fp_dev->rearm_work, silfp_rearm_work_func);
 
 	fp_dev->ws_irq = wakeup_source_register(NULL, "silfp_wakelock");
 	fp_dev->ws_hal = wakeup_source_register(NULL, "silfp_wakelock_hal");
@@ -798,13 +985,16 @@ static int silfp_probe(struct platform_device *pdev)
 		SIL_LOG("[%s] resource init incomplete, ret=%d\n",
 			__func__, ret);
 
+	platform_set_drvdata(pdev, fp_dev);
+	g_fp_dev = fp_dev;
+
 	fp_dev->disp_notif.notifier_call = silfp_fb_callback;
 	ret = mtk_disp_notifier_register("silead_fp", &fp_dev->disp_notif);
 	if (ret)
 		SIL_LOG("[+silead_fp-] Failed to register disp notifier client\n");
 
-	platform_set_drvdata(pdev, fp_dev);
-	g_fp_dev = fp_dev;
+	fp_dev->pm_notif.notifier_call = silfp_pm_event;
+	register_pm_notifier(&fp_dev->pm_notif);
 
 	silfp_proc_entry = proc_create("silfp", 0, NULL, &silfp_proc_fops);
 
@@ -832,6 +1022,7 @@ static void silfp_remove(struct platform_device *pdev)
 	if (!fp_dev)
 		return;
 
+	unregister_pm_notifier(&fp_dev->pm_notif);
 	mtk_disp_notifier_unregister(&fp_dev->disp_notif);
 
 	silfp_resource_deinit(fp_dev);
@@ -840,8 +1031,6 @@ static void silfp_remove(struct platform_device *pdev)
 		wakeup_source_unregister(fp_dev->ws_irq);
 	if (fp_dev->ws_hal)
 		wakeup_source_unregister(fp_dev->ws_hal);
-
-	destroy_workqueue(silfp_wq);
 
 	mutex_lock(&device_list_lock);
 	cdev_del(&fp_dev->cdev);
@@ -873,50 +1062,31 @@ static struct platform_driver silfp_driver = {
 	},
 };
 
-static bool silfp_irq_masked;
-
-static int silfp_pm_event(struct notifier_block *nb,
-			       unsigned long event, void *unused)
-{
-	struct silead_fp_dev *fp_dev = g_fp_dev;
-	unsigned long flags;
-
-	if (!fp_dev || fp_dev->irq <= 0)
-		return NOTIFY_DONE;
-	if (event == PM_SUSPEND_PREPARE && !silfp_irq_masked) {
-		spin_lock_irqsave(&fp_dev->irq_lock, flags);
-		disable_irq_nosync(fp_dev->irq);
-		silfp_irq_masked = true;
-		spin_unlock_irqrestore(&fp_dev->irq_lock, flags);
-	} else if (event == PM_POST_SUSPEND && silfp_irq_masked) {
-		spin_lock_irqsave(&fp_dev->irq_lock, flags);
-		enable_irq(fp_dev->irq);
-		silfp_irq_masked = false;
-		spin_unlock_irqrestore(&fp_dev->irq_lock, flags);
-	}
-	return NOTIFY_DONE;
-}
-
-static struct notifier_block silfp_pm_nb = {
-	.notifier_call = silfp_pm_event,
-};
-
 static int silfp_dev_init(void)
 {
 	int ret;
 	dev_t devt;
 
 	pr_notice("silead_fp: %s\n", SILFP_DRV_VERSION);
-	register_pm_notifier(&silfp_pm_nb);
+
+	silfp_wq = alloc_workqueue("%s", WQ_UNBOUND | WQ_HIGHPRI, 1,
+				    SILFP_WQ_NAME);
+	if (!silfp_wq)
+		return -ENOMEM;
 
 	ret = __register_chrdev(0, 0, 256, SILFP_DEV_NAME, &silfp_dev_fops);
-	if (ret < 0)
+	if (ret < 0) {
+		destroy_workqueue(silfp_wq);
+		silfp_wq = NULL;
 		return ret;
+	}
 
 	silfp_class = class_create(SILFP_CLASS_NAME);
 	if (IS_ERR(silfp_class)) {
 		devt = MKDEV(ret, 0);
 		__unregister_chrdev(MAJOR(devt), 0, 256, SILFP_DEV_NAME);
+		destroy_workqueue(silfp_wq);
+		silfp_wq = NULL;
 		return PTR_ERR(silfp_class);
 	}
 
@@ -924,21 +1094,23 @@ static int silfp_dev_init(void)
 	if (ret) {
 		class_destroy(silfp_class);
 		__unregister_chrdev(0, 0, 256, SILFP_DEV_NAME);
+		destroy_workqueue(silfp_wq);
+		silfp_wq = NULL;
 		return ret;
 	}
-
-	silfp_wq = alloc_workqueue("%s", WQ_UNBOUND | WQ_HIGHPRI, 1,
-				    SILFP_WQ_NAME);
 
 	return 0;
 }
 
 static void silfp_dev_exit(void)
 {
-	unregister_pm_notifier(&silfp_pm_nb);
 	platform_driver_unregister(&silfp_driver);
 	class_destroy(silfp_class);
 	__unregister_chrdev(0, 0, 256, SILFP_DEV_NAME);
+	if (silfp_wq) {
+		destroy_workqueue(silfp_wq);
+		silfp_wq = NULL;
+	}
 }
 
 module_init(silfp_dev_init);

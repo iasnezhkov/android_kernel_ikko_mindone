@@ -1577,10 +1577,9 @@ static void ged_kpi_work_cb(struct work_struct *psWork)
 
 			if (psHead->i32Count < 1
 				&& (psHead->sList.next == &(psHead->sList))) {
+				spin_lock_irqsave(&gs_hashtableLock, ulIRQFlags);
 				if (psHead == main_head)
 					main_head = NULL;
-
-				spin_lock_irqsave(&gs_hashtableLock, ulIRQFlags);
 				ged_kpi_remove_head(ulID);
 				ged_hashtable_remove(gs_hashtable, (unsigned long)ulID);
 				spin_unlock_irqrestore(&gs_hashtableLock, ulIRQFlags);
@@ -3327,13 +3326,24 @@ GED_ERROR ged_kpi_hint_frame_info(
 	struct GED_BRIDGE_OUT_HINT_FRAME_INFO *out)
 {
 #ifdef MTK_GED_KPI
+	unsigned long ulIRQFlags;
+
 	if (out == NULL)
 		return GED_ERROR_FAIL;
+
+	memset(out, 0, sizeof(*out));
+	spin_lock_irqsave(&gs_hashtableLock, ulIRQFlags);
+	if (main_head == NULL) {
+		out->eError = GED_ERROR_FAIL;
+		spin_unlock_irqrestore(&gs_hashtableLock, ulIRQFlags);
+		return GED_ERROR_FAIL;
+	}
 
 	out->eError = GED_OK;
 	out->mainHead_fps_v = main_head->target_fps_v;
 	out->mainHead_fps_gpu = main_head->t_gpu_fps;
 	out->mainHead_BQ_ID = main_head->ullWnd;
+	spin_unlock_irqrestore(&gs_hashtableLock, ulIRQFlags);
 	return GED_OK;
 #else
 	return GED_OK;
