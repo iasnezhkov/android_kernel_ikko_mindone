@@ -7,7 +7,7 @@
 The normal boot load lists contain 213 modules: 189 of those DDK outputs,
 20 device in-tree outputs and four GKI modules (`libarc4`, `rfkill`, `zram`,
 `zsmalloc`). All 20 in-tree outputs declared in `mindone/BUILD.bazel` are in
-those lists. The base is Google's `android17-6.18-2026-09_r15` prebuilt, CI 16990439.
+those lists. The base is Google's `android17-6.18-2026-12_r1` prebuilt, CI 17093686.
 
 Mali kbase is **r54p1** (upgraded from r32p1 on the earlier 6.12 line).
 The `mali_kbase_mt6789` target builds `mali_kbase_r54/`.

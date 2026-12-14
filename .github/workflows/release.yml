@@ -113,7 +113,7 @@ jobs:
           vars.GCP_WIF_PROVIDER != '' &&
           vars.GCP_UPLOADER_SA != '' &&
           vars.GCP_ASSETS_BUCKET != ''
-        uses: google-github-actions/auth@v2
+        uses: google-github-actions/auth@v3
         with:
           workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
           service_account: ${{ vars.GCP_UPLOADER_SA }}
@@ -123,7 +123,7 @@ jobs:
           vars.GCP_WIF_PROVIDER != '' &&
           vars.GCP_UPLOADER_SA != '' &&
           vars.GCP_ASSETS_BUCKET != ''
-        uses: google-github-actions/setup-gcloud@v2
+        uses: google-github-actions/setup-gcloud@v3
 
       - name: Fetch pinned Google GKI prebuilts
         env:
@@ -519,7 +519,7 @@ jobs:
 
       - name: Generate SLSA build provenance attestations
         if: github.event.repository.visibility == 'public'
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
             ${{ runner.temp }}/release-assets/*.tar.gz
@@ -536,7 +536,7 @@ jobs:
           vars.GCP_UPLOADER_SA != '' &&
           vars.GCP_ASSETS_BUCKET != '' &&
           (github.event_name == 'release' || inputs.upload_to_gcs == true)
-        uses: google-github-actions/auth@v2
+        uses: google-github-actions/auth@v3
         with:
           workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
           service_account: ${{ vars.GCP_UPLOADER_SA }}

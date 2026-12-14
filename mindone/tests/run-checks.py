@@ -71,6 +71,7 @@ CHECKS = {
     'lvts-mt6789': ('lvts-mt6789-check.py', [TREE]),
     'lvts-trip-wiring': ('lvts-trip-wiring-check.py', [TREE]),
     'mali-pm': ('mali-pm-check.py', [TREE]),
+    'mali-reset-recovery': ('mali-reset-recovery-check.py', [TREE]),
     'md-mutt': ('md-mutt-check.py', [TREE]),
     'modules-tsv': ('modules-tsv-check.py', [TREE]),
     'mtk-jpeg': ('mtk-jpeg-check.py', [TREE]),

@@ -9,7 +9,7 @@
 
 <p>
   <a href="https://github.com/iasnezhkov/android_kernel_ikko_mindone/actions/workflows/lint.yml"><img alt="Lint" src="https://img.shields.io/github/actions/workflow/status/iasnezhkov/android_kernel_ikko_mindone/lint.yml?style=flat-square&label=checks&labelColor=18181b"></a>
-  <img alt="GKI" src="https://img.shields.io/badge/GKI-6.18.32%20r15%20(CI%2016990439)-2d4a6b?style=flat-square&labelColor=18181b">
+  <img alt="GKI" src="https://img.shields.io/badge/GKI-6.18.39%202026--12%20r1%20(CI%2017093686)-2d4a6b?style=flat-square&labelColor=18181b">
   <img alt="SoC" src="https://img.shields.io/badge/SoC-MT6789%20%2F%20Helio%20G99-27272a?style=flat-square&labelColor=18181b">
   <img alt="Pages" src="https://img.shields.io/badge/arm64-4%20KiB%20Kleaf%20DDK-27272a?style=flat-square&labelColor=18181b">
   <a href="COPYING"><img alt="License" src="https://img.shields.io/badge/license-GPL--2.0-27272a?style=flat-square&labelColor=18181b"></a>
@@ -37,13 +37,13 @@
 ## Overview
 
 The MindOne shipped with Linux 5.10. This repository ports its board support to Google's
-**`android17-6.18-2026-09_r15` GKI prebuilt**, CI **16990439** (`6.18.32-android17-5`). The shipped
+**`android17-6.18-2026-12_r1` GKI prebuilt**, CI **17093686** (`6.18.39-android17-6`). The shipped
 core kernel is Google's binary; device support ships exclusively as loadable Kleaf DDK / platform
 modules and paired DTB/DTBO outputs, with zero out-of-tree modifications to the GKI core.
 
 ```text
 core              @gki_prebuilts//kernel_aarch64
-base              android17-6.18-2026-09_r15 (CI 16990439)
+base              android17-6.18-2026-12_r1 (CI 17093686)
 mixed build       device DTB/DTBO and in-tree platform modules
 Kleaf DDK         out-of-tree device drivers
 external imports  Google's abi_symbollist (no private core allowlist)
@@ -72,7 +72,7 @@ The ROM build also stages Google's paired `system_dlkm` modules for the same GKI
 
 Every push and PR runs `.github/workflows/lint.yml` on `ubuntu-24.04` (source hygiene, path/binary
 checks, module inventory verification, GKI pin checks, and host C/Python tests). Release bundles are
-built by `.github/workflows/release.yml` using Kleaf DDK over Google's r15 prebuilt (`CI 16990439`),
+built by `.github/workflows/release.yml` using Kleaf DDK over Google's 2026-12 r1 prebuilt (`CI 17093686`),
 gating vermagic, load-list completeness, GKI module signatures, and compiled thermal DT contracts
 (`thermal-dt-check.py`), writing `SHA256SUMS` + `build-manifest.json`, and attaching SLSA build
 provenance (`gh attestation verify mindone-kernel-*.tar.gz --repo iasnezhkov/android_kernel_ikko_mindone`).
@@ -80,7 +80,7 @@ provenance (`gh attestation verify mindone-kernel-*.tar.gz --repo iasnezhkov/and
 <details>
 <summary><strong>Local Kleaf build, static gating, and install constraints</strong></summary>
 
-Use an Android Common Kernel workspace pinned to the `manifest.xml` of CI **16990439**, with this
+Use an Android Common Kernel workspace pinned to the `manifest.xml` of CI **17093686**, with this
 repository at `common` on **`android17-6.18`** and Kleaf prebuilt extension configured per
 [docs/BUILD.md](docs/BUILD.md):
 

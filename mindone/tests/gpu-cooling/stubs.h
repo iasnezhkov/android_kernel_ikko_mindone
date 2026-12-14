@@ -33,6 +33,7 @@ typedef uint32_t u32;
 void event(const char *name);
 void get_random_bytes(void *buf, size_t len);
 #define pr_info(...) event("log")
+#define pr_err(...) event("log")
 #define pr_debug(...) ((void)0)
 
 struct mutex { int held; };

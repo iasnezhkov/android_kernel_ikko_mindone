@@ -24,14 +24,14 @@
 #define GPUFREQ_TODO                    (0)
 
 #define GPUFREQ_LOGE(fmt, args...) \
-	pr_info(GPUFERQ_TAG"[ERROR]@%s: "fmt"\n", __func__, ##args)
+	pr_err(GPUFERQ_TAG"[ERROR]@%s: "fmt"\n", __func__, ##args)
 #define GPUFREQ_LOGW(fmt, args...) \
 	pr_debug(GPUFERQ_TAG"[WARN]@%s: "fmt"\n", __func__, ##args)
 #define GPUFREQ_LOGI(fmt, args...) \
 	pr_info(GPUFERQ_TAG"[INFO]@%s: "fmt"\n", __func__, ##args)
 #define GPUFREQ_LOGB(buf, len, size, fmt, args...) \
 	{ \
-		pr_info(GPUFERQ_TAG"[INFO]@%s: "fmt"\n", __func__, ##args); \
+		pr_err(GPUFERQ_TAG"[INFO]@%s: "fmt"\n", __func__, ##args); \
 		if (buf && len) \
 			*len += snprintf(buf + *len, size - *len, fmt"\n", ##args); \
 	}

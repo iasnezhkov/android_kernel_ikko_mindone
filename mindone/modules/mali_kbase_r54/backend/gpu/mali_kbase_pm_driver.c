@@ -3542,6 +3542,12 @@ whitebox_force_hard_reset:
 			"Failed to hard-reset the GPU (timed out after %d ms)\n",
 			RESET_TIMEOUT);
 #endif
+#if IS_ENABLED(CONFIG_MALI_MTK_TRIGGER_KE)
+		if (kbdev->exception_mask & (1u << EXCEPTION_RESET_FAILED)) {
+			gpufreq_dump_infra_status_try();
+			BUG_ON(1);
+		}
+#endif
 #ifdef CONFIG_MALI_ARBITER_SUPPORT
 	}
 #endif

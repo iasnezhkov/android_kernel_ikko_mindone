@@ -7,8 +7,8 @@ used in an ACK workspace; replace the clone URL and prebuilt artifact path below
 
 ## Where this is, and how it got here
 
-The kernel binary comes from Google's **`android17-6.18-2026-09_r15` prebuilt,
-CI 16990439** (`6.18.32-android17-5`). This tree builds the device DTB/DTBO and modules through Kleaf DDK,
+The kernel binary comes from Google's **`android17-6.18-2026-12_r1` prebuilt,
+CI 17093686** (`6.18.39-android17-6`). This tree builds the device DTB/DTBO and modules through Kleaf DDK,
 using `@gki_prebuilts//kernel_aarch64` as the base. It does not rebuild the shipped
 `vmlinux` or `Image`.
 
@@ -31,7 +31,7 @@ PMIC and waits on `-EPROBE_DEFER`, which needs `pinctrl-mt6789.ko` early in
 ## Building it with Kleaf
 
 Android 16 dropped non-Bzlmod kernel builds, so Bazel is the only entry point Google supports. The
-workspace is the `manifest.xml` published with CI 16990439, with `kernel/common` replaced by this
+workspace is the `manifest.xml` published with CI 17093686, with `kernel/common` replaced by this
 repository; pinning it keeps the build tools and toolchain at the revisions Google built the core with:
 
 ```sh
@@ -50,7 +50,7 @@ X
 repo sync -c -j8 --no-tags
 ```
 
-Download the `kernel_aarch64` artifacts for CI **16990439** (pinned in `mindone/gki-base.json`),
+Download the `kernel_aarch64` artifacts for CI **17093686** (pinned in `mindone/gki-base.json`),
 including `kernel_aarch64_filegroup_decl.tar.gz`, `kernel_aarch64_ddk_headers_archive.tar.gz`,
 `vmlinux.symvers`, the kernel images and the GKI module archives. You can fetch the exact pinned
 set with the bundled helper:

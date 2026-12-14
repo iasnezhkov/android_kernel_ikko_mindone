@@ -1,8 +1,8 @@
 {
-  "ack_tag": "android17-6.18-2026-09_r15",
-  "ack_commit": "3bdb5dacc0fd9ce8cdb5f6c4fde0941d36e8bd74",
-  "gki_build_id": "16990439",
+  "ack_tag": "android17-6.18-2026-12_r1",
+  "ack_commit": "17b650a4e41bcd55cf8ae2502bf4cb410fd0452c",
+  "gki_build_id": "17093686",
   "gki_target": "kernel_aarch64",
-  "image_gz_sha256": "5dc509bd3300322a1bb25e1022010b43cb360531470e183e97f0b9f91e42bbb8",
-  "system_dlkm_archive_sha256": "f09384ddf35f7704e0c582656dda56acc00c90745cd3c577179070e486d10a30"
+  "image_gz_sha256": "dd647ac31ce647ce98a3a2f7fc53635a4dff20e9a179f3065b6fdd18f27de53c",
+  "system_dlkm_archive_sha256": "d32242b20c63221dfaf75a9d011ff248e8be60b07bf85e9e010a00be771484e7"
 }

@@ -40,6 +40,7 @@ typedef unsigned long irq_hw_number_t;
 #define WARN_ON_ONCE(x) (x)
 #define WARN_ON(x) (x)
 #define EXPORT_SYMBOL_GPL(x)
+#define EXPORT_SYMBOL_NS_GPL(x, ns)
 #define EXPORT_SYMBOL(x)
 #define MODULE_LICENSE(x)
 #define MODULE_AUTHOR(x)
@@ -70,6 +71,11 @@ typedef unsigned long irq_hw_number_t;
 #define devm_kzalloc(dev, size, gfp) calloc(1, (size))
 #define devm_kmalloc_array(dev, n, size, gfp) calloc((n), (size))
 #define devm_kfree(dev, p) ((void)(p))
+#define devm_add_action_or_reset(dev, fn, data) ((void)(dev), (void)(fn), (void)(data), 0)
+#define devm_gpiochip_add_data(dev, chip, data) ((void)(dev), gpiochip_add_data((chip), (data)))
+#define synchronize_irq(irq) ((void)(irq))
+#define irq_dispose_mapping(virq) ((void)(virq))
+#define irq_domain_remove(dom) ((void)(dom))
 
 struct device_node {
 	int unused;

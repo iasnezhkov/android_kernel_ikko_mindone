@@ -973,11 +973,11 @@ void __gpufreq_dump_infra_status(char *log_buf, int *log_len, int log_size)
 {
 	u32 val __maybe_unused = 0;
 
-	GPUFREQ_LOGI("== [GPUFREQ INFRA STATUS] ==");
+	GPUFREQ_LOGE("== [GPUFREQ INFRA STATUS] ==");
 
 	if (g_infracfg_base) {
 
-		GPUFREQ_LOGI("%-7s (0x%x): 0x%08x, (0x%x): 0x%08x",
+		GPUFREQ_LOGE("%-7s (0x%x): 0x%08x, (0x%x): 0x%08x",
 			"[EMI]",
 			(0x1020E000 + 0x810), readl(g_infracfg_base + 0x810),
 			(0x1020E000 + 0x814), readl(g_infracfg_base + 0x814));
@@ -985,7 +985,7 @@ void __gpufreq_dump_infra_status(char *log_buf, int *log_len, int log_size)
 
 	if (g_infracfg_ao_base && g_infra_ao_debug_ctrl) {
 
-		GPUFREQ_LOGI("%-7s (0x%x): 0x%08x, (0x%x): 0x%08x, (0x%x): 0x%08x",
+		GPUFREQ_LOGE("%-7s (0x%x): 0x%08x, (0x%x): 0x%08x, (0x%x): 0x%08x",
 			"[INFRA]",
 			(0x10001000 + 0xCA0), readl(g_infracfg_ao_base + 0xCA0),
 			(0x10001000 + 0xCAC), readl(g_infracfg_ao_base + 0xCAC),
@@ -994,7 +994,7 @@ void __gpufreq_dump_infra_status(char *log_buf, int *log_len, int log_size)
 
 	if (g_infracfg_ao_base) {
 
-		GPUFREQ_LOGI("%-7s (0x%x): 0x%08x, (0x%x): 0x%08x, (0x%x): 0x%08x",
+		GPUFREQ_LOGE("%-7s (0x%x): 0x%08x, (0x%x): 0x%08x, (0x%x): 0x%08x",
 			"[PROT]",
 			(0x10001000 + 0x228), readl(g_infracfg_ao_base + 0x228),
 			(0x10001000 + 0x258), readl(g_infracfg_ao_base + 0x258),
@@ -1003,7 +1003,7 @@ void __gpufreq_dump_infra_status(char *log_buf, int *log_len, int log_size)
 
 	if (g_infra_ao1_debug_ctrl && g_infra_peri_debug3) {
 
-		GPUFREQ_LOGI("%-7s (0x%x): 0x%08x, (0x%x): 0x%08x",
+		GPUFREQ_LOGE("%-7s (0x%x): 0x%08x, (0x%x): 0x%08x",
 			"[INFRA]",
 			(0x1002B000 + 0x000), readl(g_infra_ao1_debug_ctrl + 0x000),
 			(0x1002E000 + 0x000), readl(g_infra_peri_debug3 + 0x000));
@@ -1011,31 +1011,31 @@ void __gpufreq_dump_infra_status(char *log_buf, int *log_len, int log_size)
 
 	if (g_infra_peri_debug4 && g_fmem_ao_debug_ctrl) {
 
-		GPUFREQ_LOGI("%-7s (0x%x): 0x%08x, (0x%x): 0x%08x",
+		GPUFREQ_LOGE("%-7s (0x%x): 0x%08x, (0x%x): 0x%08x",
 			"[INFRA]",
 			(0x10040000 + 0x000), readl(g_infra_peri_debug4 + 0x000),
 			(0x10042000 + 0x000), readl(g_fmem_ao_debug_ctrl + 0x000));
 	}
 
 	if (g_sleep) {
-		GPUFREQ_LOGI("[GPU_DFD] pwr info 0x%x:0x%08x %08x %08x %08x\n",
+		GPUFREQ_LOGE("[GPU_DFD] pwr info 0x%x:0x%08x %08x %08x %08x\n",
 				(0x10006000 + 0x308),
 				readl(g_sleep + 0x308),
 				readl(g_sleep + 0x30C),
 				readl(g_sleep + 0x310),
 				readl(g_sleep + 0x314));
 
-		GPUFREQ_LOGI("[GPU_DFD] pwr info 0x%x:0x%08x %08x %08x\n",
+		GPUFREQ_LOGE("[GPU_DFD] pwr info 0x%x:0x%08x %08x %08x\n",
 				(0x10006000 + 0x318),
 				readl(g_sleep + 0x318),
 				readl(g_sleep + 0x31C),
 				readl(g_sleep + 0x320));
 
-		GPUFREQ_LOGI("[GPU_DFD] pwr info 0x%x:0x%08x\n",
+		GPUFREQ_LOGE("[GPU_DFD] pwr info 0x%x:0x%08x\n",
 				(0x10006000 + 0x16C),
 				readl(g_sleep + 0x16C));
 
-		GPUFREQ_LOGI("[GPU_DFD] pwr info 0x%x:0x%08x\n",
+		GPUFREQ_LOGE("[GPU_DFD] pwr info 0x%x:0x%08x\n",
 				(0x10006000 + 0x170),
 				readl(g_sleep + 0x170));
 	}

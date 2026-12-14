@@ -5,7 +5,7 @@
 ## SoC
 
 MediaTek Helio G99, `MT6789` / `MT8781V-CA`. arm64, 4 KiB pages, kernel release
-`6.18.32-android17-5-<stamp>-4k`. The device shipped with a vendor kernel that stopped at
+`6.18.39-android17-6-<stamp>-4k`. The device shipped with a vendor kernel that stopped at
 Linux 5.10 (the `android12-5.10` line, on Android 15); this tree is 6.18.
 
 ## Subsystems

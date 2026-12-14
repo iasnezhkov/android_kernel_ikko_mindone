@@ -33,17 +33,17 @@ FORK_DT = {
     'dts/mindone-overlay.dtso': '11b0f17f601b520f1c535e32ba4235d732240b0ce14d1cf16a322d138cf02ee8',
 }
 ACK_FILES = {
-    'drivers/pinctrl/mediatek/pinctrl-paris.c': '7023ac596d67185f668b26dbfc7e601753e9666a7e23ecea23ad99f172604bce',
+    'drivers/pinctrl/mediatek/pinctrl-paris.c': '9714efdb7d03ec420f436a0c363c9fcdbd7ddc773832f16be8d53d566b8d9738',
     'drivers/pinctrl/mediatek/pinctrl-paris.h': '2785801e5113c50a0feec28b9d39a26f18cd16baa51af3d48a4dde9e1fdb3285',
-    'drivers/pinctrl/mediatek/pinctrl-mtk-common-v2.c': 'f8615055a2df94dd69e57c8dc7e1be59ab7cceddd50163f6de0c5a239a1565e4',
+    'drivers/pinctrl/mediatek/pinctrl-mtk-common-v2.c': 'dfa755919b2280c266cfaff855251786c9bf9f1cf0d5fc5ab677ebaa0b33db82',
     'drivers/pinctrl/mediatek/pinctrl-mtk-common-v2.h': '8691ca4ef77adbb488f1388562c4930affc911778a65933eb9549a92f8086ff4',
-    'drivers/pinctrl/mediatek/mtk-eint.c': '4c8ba3e8b8ff1508f1b0b6366ccbbdbd2310174fde2b8cb75455c84158ea482b',
+    'drivers/pinctrl/mediatek/mtk-eint.c': 'c4c2fbdd4a34aa09c0db698328d7bcd80eaedfd98765392f37cdcf5a2ce92e39',
     'drivers/pinctrl/mediatek/mtk-eint.h': '05fe8048a7b0bb940b970d3447e39267de6fc1edeb923ffd3015bc464e30156d',
     'drivers/pinctrl/core.h': '337cf554cbeb5e803ce18cdb72bc5013379d698da4931151368a6fac8ceb61a4',
     'drivers/pinctrl/pinconf.h': '3a4c3f3e9817a0a8fc694327faa4115568f414e6515b784df7420f56a3d7be51',
     'drivers/pinctrl/pinmux.h': '9e56f8732405a7ce250a61c9bf6c31a8811c4c6e0523e5baa162bc6ff1509d4c',
     'drivers/pinctrl/pinctrl-utils.h': '9096c21fd4c82bad5f9f9e63cdd5a113aa2eea5773b4788ea7bda7cac4ac7be6',
-    'drivers/pinctrl/pinconf-generic.c': '16a83e8a8c384d0cfb0451878ee8a7b83b9819103ed35c30842ee9cb57d68703',
+    'drivers/pinctrl/pinconf-generic.c': 'b9710f219d977309a26cbb1740a32eaf2c2887b5a2cda38ff184bf3df43c91ca',
     'include/linux/pinctrl/pinconf-generic.h': '40ba191c7f55665323538af014c8236687f2db286f6dac3aeb9715b411ac6f60',
     'include/dt-bindings/pinctrl/mt65xx.h': 'f65c0ac3ff79e3100adb89f17333792ad71998b108992c2734e0a81ba23c4b8f',
 }
