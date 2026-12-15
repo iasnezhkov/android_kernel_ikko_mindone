@@ -48,6 +48,7 @@ deferred_free_helper	deferred-free-helper.ko	ddk	yes	vendor_dlkm,recovery	dmabuf
 dmabuf_page_pool	dmabuf_page_pool.ko	ddk	yes	vendor_dlkm,recovery	dmabuf_heap_helpers
 drm_display_helper	drm_display_helper.ko	in-tree	yes	vendor_dlkm,recovery	-
 drm_dma_helper	drm_dma_helper.ko	in-tree	yes	vendor_dlkm,recovery	-
+dw9800w_vcm	dw9800w_vcm.ko	ddk	no	-	mindone_cam_v4l2
 emi	emi.ko	ddk	yes	vendor_dlkm,recovery	emi
 eta6965_charger	eta6965_charger.ko	ddk	yes	vendor_dlkm,recovery	eta6965_charger
 extcon_mtk_usb	extcon_mtk_usb.ko	ddk	yes	vendor_dlkm,recovery	extcon_mtk_usb
@@ -83,6 +84,8 @@ mddp	mddp.ko	ddk	yes	vendor_dlkm	mddp
 mdp_drv_mt6789	mdp_drv_mt6789.ko	ddk	yes	vendor_dlkm	mdp_drv_mt6789
 mediatek-cpufreq-hw	mediatek-cpufreq-hw.ko	in-tree	yes	vendor_dlkm	-
 mediatek_drm	mediatek_drm.ko	ddk	yes	vendor_dlkm,recovery	mediatek_drm_v2
+mindone_flash_gpio	mindone_flash_gpio.ko	ddk	no	-	mindone_cam_v4l2
+mindone_imx766	mindone_imx766.ko	ddk	no	-	mindone_cam_v4l2
 mmc_hsq	mmc_hsq.ko	in-tree	yes	vendor_dlkm,recovery	-
 mmqos_common	mmqos_common.ko	ddk	yes	vendor_dlkm,recovery	mmqos_common
 mmqos_mt6789	mmqos_mt6789.ko	ddk	yes	vendor_dlkm,recovery	mmqos_mt6789
@@ -131,6 +134,7 @@ mtk_gpufreq_mt6789	mtk_gpufreq_mt6789.ko	ddk	yes	vendor_dlkm	mtk_gpufreq_mt6789
 mtk_gpufreq_wrapper	mtk_gpufreq_wrapper.ko	ddk	yes	vendor_dlkm	mtk_gpufreq_wrapper
 mtk_icc_core	mtk_icc_core.ko	ddk	yes	vendor_dlkm,recovery	mtk_icc_core
 mtk_iommu	mtk_iommu.ko	ddk	yes	vendor_dlkm,recovery	mtk_iommu
+mtk_isp6s_v4l2	mtk_isp6s_v4l2.ko	ddk	no	-	mindone_cam_v4l2
 mtk_jpeg	mtk_jpeg.ko	ddk	yes	vendor_dlkm	mtk_jpeg
 mtk_kpd	mtk_kpd.ko	ddk	yes	vendor_dlkm,recovery	mtk_kpd
 mtk_low_battery_throttling	mtk_low_battery_throttling.ko	ddk	yes	vendor_dlkm,recovery	mtk_low_battery_throttling
@@ -154,6 +158,7 @@ mtk_qos	mtk_qos.ko	ddk	yes	vendor_dlkm	mtk_qos
 mtk_rpmsg_mbox	mtk_rpmsg_mbox.ko	ddk	yes	vendor_dlkm,recovery	mtk_rpmsg_mbox
 mtk_scp_vow	mtk_scp_vow.ko	ddk	yes	vendor_dlkm	mtk_scp_vow
 mtk_sec_heap	mtk_sec_heap.ko	ddk	yes	vendor_dlkm	mtk_sec_heap
+mtk_seninf_isp6s	mtk_seninf_isp6s.ko	ddk	no	-	mindone_cam_v4l2
 mtk_smi	mtk_smi.ko	ddk	yes	vendor_dlkm,recovery	mtk_smi
 mtk_socinfo	mtk_socinfo.ko	ddk	yes	vendor_dlkm,recovery	mtk_socinfo
 mtk_sp_spk_amp	mtk_sp_spk_amp.ko	ddk	yes	vendor_dlkm	mtk_sp_spk_amp
