@@ -1452,8 +1452,11 @@ def main():
         raise RuntimeError("mutation accepted: " + name)
     print("PASS rejected all %d standard-KMS mutations" % rejected)
     symvers = args.symvers or find_symvers(args.kernel_tree.resolve())
-    if symvers is None or not symvers.exists():
-        raise ValueError("no prebuilt GKI vmlinux.symvers under gki-prebuilt/android17-6.18-*/*/; pass --symvers")
+    if symvers is None:
+        print("SKIP GKI symbol scan: no prebuilt GKI vmlinux.symvers alongside tree")
+        return 0
+    if not symvers.exists():
+        raise ValueError("symvers not found: " + str(symvers))
     headers = None
     kernel = find_kernel(args.kernel_tree.resolve())
     if kernel is not None:

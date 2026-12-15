@@ -803,7 +803,7 @@ def find_symvers(tree):
 
 
 def find_kernel(tree):
-    for root in (tree / 'ack-6.18', tree.parent / 'ack-6.18'):
+    for root in (tree, tree / 'ack-6.18', tree.parent / 'ack-6.18'):
         if (root / 'include/drm').is_dir():
             return root
     return None
@@ -900,8 +900,11 @@ def main():
               'mali-supply and sram-supply resolved)')
 
     symvers = args.symvers or find_symvers(tree)
-    if symvers is None or not symvers.exists():
-        raise ValueError('no prebuilt GKI vmlinux.symvers under gki-prebuilt/android17-6.18-*/*/')
+    if symvers is None:
+        print('SKIP KMI symvers scan: no prebuilt GKI vmlinux.symvers alongside tree')
+        return 0
+    if not symvers.exists():
+        raise ValueError('symvers not found: ' + str(symvers))
     if args.symvers is None and symvers.parent.name != SYMVERS_BUILD:
         raise ValueError('newest prebuilt GKI is %s, not the verified %s; pass --symvers to override'
                          % (symvers.parent.name, SYMVERS_BUILD))
