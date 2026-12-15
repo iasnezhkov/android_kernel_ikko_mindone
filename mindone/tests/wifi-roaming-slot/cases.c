@@ -85,7 +85,7 @@ static void setup(void)
 {
     memset(&glue, 0, sizeof(glue));
     memset(&request, 0, sizeof(request));
-    tls_current = &caller_actor;
+    tls_current = &control_actor;
     atomic_context = 0;
     virtual_time = 0;
     resetting = false;
@@ -176,7 +176,7 @@ int main(void)
     atomic_context = 0;
     tls_current = &main_actor;
     CHECK(kalFwkBlacklistSubmit(&glue, 0, NULL) == -EDEADLK);
-    tls_current = &caller_actor;
+    tls_current = &control_actor;
     CHECK(kalFwkBlacklistSubmit(&glue, request.count, request.bssid) == 0);
     CHECK(policy == 10 && active_plans == 0 && prepare_calls == 1);
     stop(); cleanup();

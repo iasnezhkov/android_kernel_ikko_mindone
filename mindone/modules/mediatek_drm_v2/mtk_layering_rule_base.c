@@ -22,9 +22,10 @@
 //#include <mt-plat/mtk_chip.h>
 #if IS_ENABLED(CONFIG_COMPAT)
 #include <linux/compat.h>
-#include <drm/drm_file.h>
 #include <drm/drm_ioctl.h>
 #endif
+#include <drm/drm_auth.h>
+#include <drm/drm_file.h>
 #include <drm/drm_modes.h>
 #include <drm/drm_property.h>
 #ifdef CONFIG_MTK_DCS
@@ -2336,11 +2337,15 @@ void lye_add_blob_ids(struct drm_mtk_layering_info *l_info,
 		      struct mtk_drm_lyeblob_ids *lyeblob_ids,
 		      struct drm_device *drm_dev,
 		      int crtc_num,
-		      int crtc_mask)
+		      int crtc_mask,
+		      struct drm_file *file_priv)
 {
 	struct drm_property_blob *blob;
 	struct mtk_lye_ddp_state lye_state;
 	struct mtk_drm_private *mtk_drm = drm_dev->dev_private;
+	bool primary = !IS_ERR_OR_NULL(file_priv) &&
+		       drm_is_primary_client(file_priv);
+	bool master = primary && drm_is_current_master(file_priv);
 	unsigned int i;
 
 	memcpy(lye_state.scn, l_rule_info->addon_scn, sizeof(lye_state.scn));
@@ -2368,6 +2373,8 @@ void lye_add_blob_ids(struct drm_mtk_layering_info *l_info,
 	INIT_LIST_HEAD(&lyeblob_ids->list);
 	mutex_lock(&mtk_drm->lyeblob_list_mutex);
 	list_add_tail(&lyeblob_ids->list, &mtk_drm->lyeblob_head);
+	if (primary)
+		mtk_drm_mark_hwc_session_locked(drm_dev, file_priv, master);
 	DRM_MMP_MARK(layering_blob, lyeblob_ids->lye_idx, lyeblob_ids->frame_weight);
 	mutex_unlock(&mtk_drm->lyeblob_list_mutex);
 }
@@ -3041,7 +3048,8 @@ inline bool mtk_drm_has_valid_layer(void)
 }
 
 static int layering_rule_start(struct drm_mtk_layering_info *disp_info_user,
-			       int debug_mode, struct drm_device *dev)
+			       int debug_mode, struct drm_device *dev,
+			       struct drm_file *file_priv)
 {
 	int ret;
 	int overlap_num;
@@ -3226,7 +3234,8 @@ static int layering_rule_start(struct drm_mtk_layering_info *disp_info_user,
 	 *		 layering_info.layer_num[1]);
 	 */
 	crtc_num = get_crtc_num(disp_info_user, &crtc_mask);
-	lye_add_blob_ids(&layering_info, lyeblob_ids, dev, crtc_num, crtc_mask);
+	lye_add_blob_ids(&layering_info, lyeblob_ids, dev, crtc_num, crtc_mask,
+			 file_priv);
 
 	for (disp_idx = 0; disp_idx < HRT_DISP_TYPE_NUM; disp_idx++)
 		DRM_MMP_MARK(layering, layering_info.hrt_num,
@@ -3419,7 +3428,7 @@ static int load_hrt_test_data(struct drm_mtk_layering_info *disp_info,
 			}
 		} else if (strncmp(line_buf, "[test_start]", 12) == 0) {
 			tok = parse_hrt_data_value(line_buf, &test_case);
-			layering_rule_start(disp_info, 1, dev);
+			layering_rule_start(disp_info, 1, dev, NULL);
 			is_test_pass = true;
 		} else if (strncmp(line_buf, "[test_end]", 10) == 0) {
 			vfree(disp_info->input_config[0]);
@@ -3652,8 +3661,11 @@ int mtk_layering_rule_ioctl(struct drm_device *dev, void *data,
 	struct drm_mtk_layering_info *disp_info_user = data;
 	int ret;
 
+	if (!drm_is_primary_client(file_priv))
+		return -EACCES;
+
 	memset(disp_info_user->disp_caps, 0, sizeof(disp_info_user->disp_caps));
-	ret = layering_rule_start(disp_info_user, 0, dev);
+	ret = layering_rule_start(disp_info_user, 0, dev, file_priv);
 	if (ret < 0)
 		DDPPR_ERR("layering_rule_start error:%d\n", ret);
 

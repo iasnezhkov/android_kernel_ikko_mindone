@@ -12,6 +12,7 @@
 #include <linux/moduleparam.h>
 #include <linux/mutex.h>
 #include <linux/notifier.h>
+#include <linux/pm_runtime.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
@@ -483,6 +484,8 @@ static int ois_mindone_probe(struct i2c_client *client)
 		return dev_err_probe(&client->dev, ret,
 				     "imgsensor power notifier\n");
 	}
+	pm_runtime_set_suspended(&client->dev);
+	pm_runtime_enable(&client->dev);
 	return 0;
 }
 
@@ -490,6 +493,8 @@ static void ois_mindone_remove(struct i2c_client *client)
 {
 	struct ois_mindone *ois = i2c_get_clientdata(client);
 
+	pm_runtime_disable(&client->dev);
+	pm_runtime_set_suspended(&client->dev);
 	imgsensor_power_unregister_notifier(&ois->nb);
 	atomic_inc(&ois->seq);
 	atomic_set(&ois->powered, 0);
@@ -502,6 +507,28 @@ static void ois_mindone_remove(struct i2c_client *client)
 	mutex_unlock(&ois->lock);
 	mtk_i2c_set_slow_target(client->adapter->nr, client->addr, 0);
 }
+
+static int ois_mindone_runtime_resume(struct device *dev)
+{
+	struct ois_mindone *ois = dev_get_drvdata(dev);
+	struct imgsensor_power_event event = { .sensor_idx = 0 };
+
+	ois_power_event(&ois->nb, IMGSENSOR_POWER_ON, &event);
+	return 0;
+}
+
+static int ois_mindone_runtime_suspend(struct device *dev)
+{
+	struct ois_mindone *ois = dev_get_drvdata(dev);
+
+	ois_power_event(&ois->nb, IMGSENSOR_POWER_OFF, NULL);
+	return 0;
+}
+
+static const struct dev_pm_ops ois_mindone_pm_ops = {
+	SET_RUNTIME_PM_OPS(ois_mindone_runtime_suspend,
+			   ois_mindone_runtime_resume, NULL)
+};
 
 static const struct of_device_id ois_mindone_of_match[] = {
 	{ .compatible = "mindone,ois-5a30" },
@@ -520,6 +547,7 @@ static struct i2c_driver ois_mindone_driver = {
 		.name = "ois-mindone",
 		.of_match_table = ois_mindone_of_match,
 		.dev_groups = ois_mindone_groups,
+		.pm = &ois_mindone_pm_ops,
 	},
 	.probe = ois_mindone_probe,
 	.remove = ois_mindone_remove,

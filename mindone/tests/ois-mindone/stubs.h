@@ -71,6 +71,15 @@ struct imgsensor_power_event {
 };
 
 struct device { void *drvdata; };
+struct dev_pm_ops {
+	int (*runtime_suspend)(struct device *dev);
+	int (*runtime_resume)(struct device *dev);
+	int (*runtime_idle)(struct device *dev);
+};
+#define SET_RUNTIME_PM_OPS(suspend_fn, resume_fn, idle_fn) \
+	.runtime_suspend = suspend_fn, \
+	.runtime_resume = resume_fn, \
+	.runtime_idle = idle_fn,
 struct device_attribute { int dummy; };
 struct i2c_adapter { int nr; };
 struct i2c_client { u16 addr; struct i2c_adapter *adapter; struct device dev; };
@@ -224,6 +233,8 @@ static struct {
 	int log_count;
 	int cancel_calls;
 	int msleep_calls;
+	int pm_enabled;
+	int pm_suspended;
 } sim;
 
 static void sim_reset(void)
@@ -309,6 +320,24 @@ static void msleep(unsigned int msecs)
 	stub_now_ms += msecs;
 	if (sim.on_msleep)
 		sim.on_msleep();
+}
+
+static void pm_runtime_set_suspended(struct device *dev)
+{
+	(void)dev;
+	sim.pm_suspended = 1;
+}
+
+static void pm_runtime_enable(struct device *dev)
+{
+	(void)dev;
+	sim.pm_enabled = 1;
+}
+
+static void pm_runtime_disable(struct device *dev)
+{
+	(void)dev;
+	sim.pm_enabled = 0;
 }
 
 static int i2c_transfer(struct i2c_adapter *adap, struct i2c_msg *msgs, int num)

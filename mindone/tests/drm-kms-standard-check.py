@@ -1,0 +1,1467 @@
+# SPDX-License-Identifier: GPL-2.0
+# SPDX-FileCopyrightText: 2026 The LineageOS Project
+import argparse
+from pathlib import Path
+import re
+import sys
+
+
+DRIVER = "mtk_drm_drv.c"
+PLANE = "mtk_drm_plane.c"
+CRTC = "mtk_drm_crtc.c"
+LAYERING = "mtk_layering_rule_base.c"
+CRTC_H = "mtk_drm_crtc.h"
+DRIVER_H = "mtk_drm_drv.h"
+SOURCES = (DRIVER, PLANE, CRTC, LAYERING)
+HEADERS = (CRTC_H, DRIVER_H)
+
+LYE_GATE = "prop_val[CRTC_PROP_LYE_IDX] == 0"
+STD_KMS_GATES = ("mtk_crtc_is_standard_kms", "mtk_crtc_state_is_standard_kms",
+                 "mtk_crtc_state_has_hwc_metadata", LYE_GATE, "standard_kms",
+                 "seamless_vrefresh")
+
+HWC_METADATA_PROPS = ("CRTC_PROP_OVERLAP_LAYER_NUM", "CRTC_PROP_LYE_IDX",
+                      "CRTC_PROP_PRES_FENCE_IDX", "CRTC_PROP_SF_PRES_FENCE_IDX",
+                      "CRTC_PROP_DOZE_ACTIVE", "CRTC_PROP_OUTPUT_ENABLE",
+                      "CRTC_PROP_OUTPUT_FENCE_IDX", "CRTC_PROP_OUTPUT_FB_ID",
+                      "CRTC_PROP_INTF_FENCE_IDX", "CRTC_PROP_USER_SCEN",
+                      "CRTC_PROP_MSYNC2_0_ENABLE", "CRTC_PROP_SKIP_CONFIG",
+                      "CRTC_PROP_OVL_DSI_SEQ", "CRTC_PROP_PARTIAL_UPDATE_ENABLE")
+
+KMI = ("drm_atomic_helper_wait_for_fences", "drm_atomic_helper_unprepare_planes",
+       "drm_atomic_helper_prepare_planes", "drm_atomic_helper_swap_state",
+       "__drm_atomic_state_free", "drm_mode_object_get",
+       "drm_plane_create_zpos_immutable_property",
+       "drm_plane_create_alpha_property", "drm_plane_create_blend_mode_property",
+       "__drm_atomic_helper_plane_reset", "drm_crtc_send_vblank_event",
+       "drm_crtc_vblank_put", "drm_crtc_vblank_get", "drm_mode_vrefresh",
+       "drm_is_current_master",
+       "alloc_workqueue_noprof", "destroy_workqueue", "queue_work_on",
+       "__flush_workqueue", "__init_waitqueue_head", "__wake_up",
+       "prepare_to_wait_event", "finish_wait", "schedule_timeout")
+
+HEADER_FIELDS = (
+    (DRIVER_H, "struct mtk_drm_private", "struct drm_file *mtk_hwc_file;"),
+    (CRTC_H, "struct mtk_crtc_state", "bool mode_idx_set;"),
+    (CRTC_H, "struct mtk_drm_crtc", "bool event_has_vblank_ref;"),
+    (CRTC_H, "struct mtk_drm_crtc", "wait_queue_head_t event_wq;"),
+    (DRIVER_H, "struct mtk_drm_private", "struct workqueue_struct *nonblock_wq;"),
+    (DRIVER_H, "struct mtk_drm_private", "atomic_t nonblock_inflight;"),
+)
+
+HEADER_TAILS = (
+    (CRTC_H, "struct mtk_drm_crtc",
+     "\tbool resume_frame;\n"
+     "\tunsigned int hwvsync_en;\n"
+     "\tstruct drm_file *hwvsync_owner;\n"
+     "\tbool event_has_vblank_ref;\n"
+     "\twait_queue_head_t event_wq;\n}"),
+    (CRTC_H, "struct mtk_crtc_state",
+     "\tbool doze_changed;\n\tbool mode_idx_set;\n}"),
+    (DRIVER_H, "struct mtk_drm_private",
+     "\tunsigned int seg_id;\n\n"
+     "\tstruct workqueue_struct *nonblock_wq;\n"
+     "\tatomic_t nonblock_inflight;\n"
+     "\tstruct drm_file *mtk_hwc_file;\n}"),
+)
+
+HEADER_COPIES = (
+    "mediatek_drm_v2",
+    "include/drivers/gpu/drm/mediatek/mediatek_v2",
+    "mtk_disp_sec",
+    "mtk_panel_ext",
+    "mtk_sync",
+    "mtk_disp_notify",
+)
+
+HEADER_EXCEPTIONS = {
+    ("mtk_disp_sec", CRTC_H): (
+        "#else\n#include <linux/soc/mediatek/mtk-cmdq-ext.h>\n#endif\n",
+        "#else\n#include \"mtk-cmdq-ext.h\"\n#endif\n"),
+}
+
+HEADER_SYNC_MUTATIONS = (
+    ("drift-shared-include-copy", "include/drivers/gpu/drm/mediatek/mediatek_v2", DRIVER_H,
+     "\tstruct drm_file *mtk_hwc_file;\n};", "};"),
+    ("drift-disp-sec-copy", "mtk_disp_sec", CRTC_H,
+     "\twait_queue_head_t event_wq;\n};", "};"),
+    ("drift-panel-ext-copy", "mtk_panel_ext", CRTC_H,
+     "\tbool mode_idx_set;\n};", "\tbool mode_idx_set;\n\tbool panel_ext_only;\n};"),
+    ("drift-sync-copy", "mtk_sync", CRTC_H,
+     "\tbool event_has_vblank_ref;\n", ""),
+    ("drift-notify-copy", "mtk_disp_notify", DRIVER_H,
+     "\tstruct workqueue_struct *nonblock_wq;\n", ""),
+    ("drift-hwc-session-owner", "mtk_panel_ext", DRIVER_H,
+     "\tstruct drm_file *mtk_hwc_file;\n", ""),
+)
+
+REQUIRED = (
+    (DRIVER, "mtk_atomic_wait_for_fences", (
+        "if (pre_lock)",
+        "return drm_atomic_helper_wait_for_fences(drm, state, true);",
+        "mtk_fb_wait(plane->state->fb);")),
+    (DRIVER, "mtk_atomic_is_standard_kms", (
+        "for_each_new_crtc_in_state(state, crtc, crtc_state, i)",
+        "if (mtk_crtc_state_has_hwc_metadata(crtc, crtc_state))",
+        "return false;")),
+    (DRIVER, "mtk_drm_mark_hwc_session_locked", (
+        "if (IS_ERR_OR_NULL(dev) || IS_ERR_OR_NULL(file_priv))",
+        "\tif (!drm_is_primary_client(file_priv))\n\t\treturn;",
+        "private = dev->dev_private;",
+        "return;",
+        "\tlockdep_assert_held(&private->lyeblob_list_mutex);",
+        "\tif (file_priv && (private->mtk_hwc_file == NULL ||\n"
+        "\t\t\t  private->mtk_hwc_file == file_priv ||\n"
+        "\t\t\t  is_master)) {\n"
+        "\t\tclaimed = private->mtk_hwc_file != file_priv;\n"
+        "\t\tsmp_store_release(&private->mtk_hwc_file, file_priv);\n"
+        "\t}")),
+    (DRIVER, "mtk_drm_postclose", (
+        "if (!IS_ERR_OR_NULL(private)) {",
+        "\t\tmutex_lock(&private->lyeblob_list_mutex);\n"
+        "\t\tif (private->mtk_hwc_file == file_priv) {\n"
+        "\t\t\tmtk_crtc_drop_hwc_lyeblobs_locked(private->crtc[0]);\n"
+        "\t\t\tsmp_store_release(&private->mtk_hwc_file, NULL);\n"
+        "\t\t\treleased = true;\n"
+        "\t\t}\n"
+        "\t\tmutex_unlock(&private->lyeblob_list_mutex);")),
+    (DRIVER, "mtk_drm_kms_init", (
+        "INIT_LIST_HEAD(&private->lyeblob_head);",
+        "WRITE_ONCE(private->mtk_hwc_file, NULL);")),
+    (LAYERING, "mtk_layering_rule_ioctl", (
+        "\tif (!drm_is_primary_client(file_priv))\n\t\treturn -EACCES;",
+        "ret = layering_rule_start(disp_info_user, 0, dev, file_priv);",
+        "\tif (ret < 0)\n"
+        "\t\tDDPPR_ERR(\"layering_rule_start error:%d\\n\", ret);")),
+    (LAYERING, "layering_rule_start", (
+        "\tlye_add_blob_ids(&layering_info, lyeblob_ids, dev, crtc_num, crtc_mask,\n"
+        "\t\t\t file_priv);",)),
+    (LAYERING, "lye_add_blob_ids", (
+        "\tbool primary = !IS_ERR_OR_NULL(file_priv) &&\n"
+        "\t\t       drm_is_primary_client(file_priv);\n"
+        "\tbool master = primary && drm_is_current_master(file_priv);",
+        "\tmutex_lock(&mtk_drm->lyeblob_list_mutex);\n"
+        "\tlist_add_tail(&lyeblob_ids->list, &mtk_drm->lyeblob_head);\n"
+        "\tif (primary)\n"
+        "\t\tmtk_drm_mark_hwc_session_locked(drm_dev, file_priv, master);",
+        "\tmutex_unlock(&mtk_drm->lyeblob_list_mutex);")),
+    (DRIVER, "mtk_atomic_wait_for_events", (
+        "for_each_new_crtc_in_state(state, crtc, crtc_state, i)",
+        "mtk_drm_crtc_wait_event_drain(crtc);")),
+    (DRIVER, "mtk_atomic_nonblock_ready", (
+        "for_each_oldnew_crtc_in_state(state, crtc, old_crtc_state, crtc_state, i) {",
+        "if (drm_crtc_index(crtc) != 0)",
+        "if (to_mtk_crtc(crtc)->is_dual_pipe)",
+        "if (!mtk_crtc_state_is_standard_kms(crtc, crtc_state))",
+        "if (crtc_state->mode_changed || crtc_state->active_changed ||",
+        "crtc_state->connectors_changed)",
+        "if (to_mtk_crtc_state(old_crtc_state)->prop_val[CRTC_PROP_DISP_MODE_IDX] !=",
+        "to_mtk_crtc_state(crtc_state)->prop_val[CRTC_PROP_DISP_MODE_IDX])",
+        "return count == 1;")),
+    (DRIVER, "mtk_atomic_event_pending", (
+        "for_each_new_crtc_in_state(state, crtc, crtc_state, i)",
+        "if (READ_ONCE(to_mtk_crtc(crtc)->event))",
+        "return true;",
+        "return false;")),
+    (DRIVER, "mtk_atomic_nonblock_work", (
+        "ret = drm_atomic_helper_wait_for_fences(drm, state, false);",
+        "mtk_atomic_wait_for_events(state);",
+        "mutex_lock(&private->commit.lock);",
+        "DDP_MUTEX_LOCK_NESTED(&mtk_crtc->lock, i, __func__, __LINE__);",
+        "drm_atomic_state_get(state);",
+        "mtk_atomic_complete(private, state);",
+        "DDP_MUTEX_UNLOCK_NESTED(&mtk_crtc->lock, i, __func__, __LINE__);",
+        "mutex_unlock(&private->commit.lock);",
+        "mutex_unlock(&private->commit.lock);\n\n"
+        "\tatomic_set_release(&private->nonblock_inflight, 0);",
+        "drm_atomic_state_put(state);",
+        "kfree(job);")),
+    (DRIVER, "mtk_atomic_commit_nonblock", (
+        "if (mtk_atomic_event_pending(state) ||",
+        "atomic_cmpxchg(&private->nonblock_inflight, 0, 1) != 0) {",
+        "\t\tdrm_atomic_helper_unprepare_planes(drm, state);\n\t\treturn -EBUSY;",
+        "\t\tatomic_set_release(&private->nonblock_inflight, 0);\n"
+        "\t\tdrm_atomic_helper_unprepare_planes(drm, state);\n\t\treturn -ENOMEM;",
+        "ret = drm_atomic_helper_swap_state(state, true);",
+        "\t\tkfree(job);\n\t\tatomic_set_release(&private->nonblock_inflight, 0);\n"
+        "\t\tdrm_atomic_helper_unprepare_planes(drm, state);\n\t\treturn ret;",
+        "INIT_WORK(&job->work, mtk_atomic_nonblock_work);",
+        "drm_atomic_state_get(state);",
+        "queue_work(private->nonblock_wq, &job->work);")),
+    (DRIVER, "mtk_atomic_commit", (
+        "standard_kms = mtk_atomic_is_standard_kms(state);",
+        "if (async && standard_kms && private->nonblock_wq &&",
+        "mtk_atomic_nonblock_ready(state)) {",
+        "return mtk_atomic_commit_nonblock(drm, state);",
+        "\tif (standard_kms) {\n\t\tret = mtk_atomic_wait_for_fences(drm, state, true);",
+        "\tif (standard_kms)\n\t\tmtk_atomic_wait_for_events(state);",
+        "drm_atomic_helper_unprepare_planes(drm, state);",
+        "flush_workqueue(private->nonblock_wq);",
+        "mtk_atomic_wait_for_events(state);")),
+    (DRIVER, "mtk_atomic_complete", (
+        "mtk_atomic_wait_for_fences(drm, state, false);",)),
+    (DRIVER, "mtk_drm_probe", (
+        "private->nonblock_wq = alloc_ordered_workqueue(\"mtk_drm_nonblock\",",
+        "WQ_MEM_RECLAIM);",
+        "atomic_set(&private->nonblock_inflight, 0);",
+        "err_wq:\n\tif (private->nonblock_wq) {\n"
+        "\t\tdestroy_workqueue(private->nonblock_wq);\n"
+        "\t\tprivate->nonblock_wq = NULL;\n\t}\n\treturn ret;")),
+    (DRIVER, "mtk_drm_remove", (
+        "destroy_workqueue(private->nonblock_wq);",
+        "private->nonblock_wq = NULL;")),
+    (PLANE, "mtk_plane_format_padded_alpha", (
+        "case DRM_FORMAT_XRGB8888:", "case DRM_FORMAT_XBGR8888:",
+        "case DRM_FORMAT_RGBX8888:", "case DRM_FORMAT_BGRX8888:",
+        "return true;", "return false;")),
+    (PLANE, "mtk_plane_init", (
+        "drm_universal_plane_init(dev, &plane->base, possible_crtcs,",
+        "mtk_plane_attach_property(plane);",
+        "drm_plane_create_zpos_immutable_property(&plane->base, zpos);",
+        "drm_plane_create_alpha_property(&plane->base);",
+        "drm_plane_create_blend_mode_property(&plane->base,",
+        "MTK_DRM_STD_KMS_BLEND_MODES);")),
+    (PLANE, "mtk_plane_reset", (
+        "__drm_atomic_helper_plane_reset(plane, &state->base);",)),
+    (PLANE, "mtk_plane_duplicate_state", (
+        "if (old_state->base.crtc &&",
+        "mtk_crtc_is_standard_kms(old_state->base.crtc))",
+        "memset(&state->comp_state, 0, sizeof(state->comp_state));",
+        "state->comp_state = old_state->comp_state;")),
+    (PLANE, "mtk_plane_opaque_format", (
+        "case DRM_FORMAT_ARGB8888:", "return DRM_FORMAT_XRGB8888;",
+        "case DRM_FORMAT_ABGR8888:", "return DRM_FORMAT_XBGR8888;",
+        "case DRM_FORMAT_RGBA8888:", "return DRM_FORMAT_RGBX8888;",
+        "case DRM_FORMAT_BGRA8888:", "return DRM_FORMAT_BGRX8888;")),
+    (PLANE, "mtk_plane_apply_standard_blending", (
+        "state->pending.prop_val[PLANE_PROP_PLANE_ALPHA] = base->alpha >> 8;",
+        "state->pending.prop_val[PLANE_PROP_ALPHA_CON] = 0x1;",
+        "if (base->pixel_blend_mode == DRM_MODE_BLEND_PREMULTI)",
+        "state->pending.modifier |= (uint64_t)MTK_FMT_PREMULTIPLIED;",
+        "state->pending.modifier &= ~(uint64_t)MTK_FMT_PREMULTIPLIED;",
+        "if (base->pixel_blend_mode == DRM_MODE_BLEND_PIXEL_NONE)",
+        "mtk_plane_opaque_format(state->pending.format);")),
+    (PLANE, "mtk_plane_atomic_update", (
+        "if (mtk_crtc_is_standard_kms(crtc))",
+        "mtk_plane_apply_standard_blending(plane->state, state);")),
+    (PLANE, "mtk_plane_atomic_check", (
+        "if (mtk_crtc_state_is_standard_kms(new_state->crtc, crtc_state)) {",
+        "if (to_crtc_plane_index(plane->index) >=\n\t\t    PRIMARY_OVL_PHY_LAYER_NR) {",
+        "DDPDBG(\"plane %u: index %u exceeds %ld hardware OVL layers in standard KMS mode\\n\",",
+        "\t\t\t       PRIMARY_OVL_PHY_LAYER_NR);\n\t\t\treturn -EINVAL;",
+        "if (new_state->pixel_blend_mode == DRM_MODE_BLEND_PIXEL_NONE &&",
+        "fb->format->has_alpha &&",
+        "(new_state->alpha != DRM_BLEND_ALPHA_OPAQUE ||",
+        "mtk_plane_opaque_format(fb->format->format) ==",
+        "fb->format->format)) {",
+        "\t\t\t       new_state->alpha);\n\t\t\treturn -EINVAL;",
+        "if (new_state->alpha != DRM_BLEND_ALPHA_OPAQUE &&",
+        "mtk_plane_format_padded_alpha(fb->format->format)) {",
+        "\t\t\t       &fb->format->format);\n\t\t\treturn -EINVAL;")),
+    (PLANE, "mtk_plane_atomic_disable", (
+        "if (old_plane_state && old_plane_state->crtc) {",
+        "DDPINFO(\"%s, empty crtc state\\n\", __func__);",
+        "mtk_drm_crtc_plane_disable(old_plane_state->crtc, plane, state);")),
+    (CRTC, "mtk_crtc_is_standard_kms", (
+        "if (IS_ERR_OR_NULL(crtc))",
+        "return false;",
+        "return mtk_crtc_state_is_standard_kms(crtc, crtc->state);")),
+    (CRTC, "mtk_crtc_state_is_standard_kms", (
+        "if (IS_ERR_OR_NULL(crtc))",
+        "if (drm_crtc_index(crtc) != 0 || mtk_crtc->is_dual_pipe)",
+        "return false;",
+        "return !mtk_crtc_state_has_hwc_metadata(crtc, crtc_state);")),
+    (CRTC, "mtk_crtc_state_has_hwc_metadata", (
+        "\tif (IS_ERR_OR_NULL(crtc) || IS_ERR_OR_NULL(crtc->dev))\n\t\treturn true;",
+        "\tpriv = crtc->dev->dev_private;\n\tif (IS_ERR_OR_NULL(priv))\n\t\treturn true;",
+        "\tif (mtk_drm_hwc_session_active(priv))\n\t\treturn true;",
+        "\tif (IS_ERR_OR_NULL(crtc_state))\n\t\treturn true;",
+        "return mtk_crtc_state_hwc_props(to_mtk_crtc_state(crtc_state));")),
+    (CRTC, "mtk_drm_hwc_session_active", (
+        "\treturn priv && (smp_load_acquire(&priv->mtk_hwc_file) != NULL ||\n"
+        "\t\t\t!list_empty(&priv->lyeblob_head));",)),
+    (CRTC, "mtk_crtc_state_hwc_props", (
+        "for (i = 0; i < ARRAY_SIZE(mtk_crtc_hwc_props); i++)",
+        "if (state->prop_val[mtk_crtc_hwc_props[i]])",
+        "return true;",
+        "return false;")),
+    (CRTC, "mtk_crtc_drop_hwc_lyeblobs_locked", (
+        "if (IS_ERR_OR_NULL(crtc) || IS_ERR_OR_NULL(crtc->dev))",
+        "mtk_drm = crtc->dev->dev_private;",
+        "lockdep_assert_held(&mtk_drm->lyeblob_list_mutex);",
+        "list_for_each_entry_safe(lyeblob_ids, next, &mtk_drm->lyeblob_head,",
+        "bool unlinked = lyeblob_ids->ddp_blob_id != 0;",
+        "lyeblob_ids->ref_cnt = 0;",
+        "mtk_crtc_free_lyeblob_ids(crtc, lyeblob_ids);",
+        "mtk_crtc_free_ddpblob_ids(crtc, lyeblob_ids);",
+        "\t\tif (!unlinked) {\n\t\t\tlist_del(&lyeblob_ids->list);\n\t\t\tkfree(lyeblob_ids);\n\t\t}")),
+    (CRTC, "mtk_crtc_arm_std_kms_vblank", (
+        "spin_lock_irqsave(&crtc->dev->event_lock, flags);",
+        "\tif (mtk_crtc->event)\n\t\tmtk_crtc->pending_needs_vblank = true;",
+        "spin_unlock_irqrestore(&crtc->dev->event_lock, flags);")),
+    (CRTC, "mtk_crtc_std_kms_ovl", (
+        "BUILD_BUG_ON(PRIMARY_OVL_PHY_LAYER_NR > OVL_LAYER_NR);",
+        "comp = mtk_crtc_get_comp(crtc, 0, 0);",
+        "comp = mtk_crtc_get_comp(crtc, 0, 1);",
+        "\tcomp = mtk_crtc_get_comp(crtc, 0, 0);\n\tif (!comp || mtk_ddp_comp_get_type(comp->id) != MTK_DISP_OVL)\n\t\treturn NULL;",
+        "\t\tcomp = mtk_crtc_get_comp(crtc, 0, 1);\n\t\tif (!comp || mtk_ddp_comp_get_type(comp->id) != MTK_DISP_OVL)\n\t\t\treturn NULL;",
+        "if (plane_index >= (unsigned int)layer_num) {",
+        "plane_index -= (unsigned int)layer_num;",
+        "if (layer_num <= 0)\n\t\treturn NULL;",
+        "if (layer_num <= 0 || plane_index >= (unsigned int)layer_num)",
+        "*ovl_idx = plane_index;")),
+    (CRTC, "mtk_crtc_std_kms_drop_comp_state", (
+        "if (!plane_state->comp_state.comp_id)",
+        "if (!mtk_crtc_is_standard_kms(crtc))",
+        "plane_state->comp_state.comp_id = 0;",
+        "plane_state->comp_state.lye_id = 0;",
+        "plane_state->comp_state.ext_lye_id = 0;",
+        "plane_state->comp_state.layer_caps = 0;")),
+    (CRTC, "mtk_drm_crtc_plane_update", (
+        "mtk_crtc_std_kms_drop_comp_state(crtc, plane_state);",
+        "} else if (plane_state->comp_state.comp_id == 0 &&",
+        "mtk_crtc_is_standard_kms(crtc)) {",
+        "comp = mtk_crtc_std_kms_ovl(crtc, plane_index, &ovl_idx);",
+        "mtk_ddp_comp_layer_config(comp, ovl_idx, plane_state,",
+        "} else if (!plane_state->pending.enable && !need_skip &&",
+        "   plane_state->comp_state.comp_id == 0 &&",
+        "   mtk_crtc_is_standard_kms(crtc)) {",
+        "mtk_ddp_comp_layer_off(comp, ovl_idx, 0, cmdq_handle);")),
+    (CRTC, "mtk_drm_crtc_plane_disable", (
+        "mtk_crtc_std_kms_drop_comp_state(crtc, plane_state);",
+        "} else if (mtk_crtc_is_standard_kms(crtc)) {",
+        "mtk_crtc_std_kms_ovl(crtc, plane_index, &ovl_idx);",
+        "mtk_ddp_comp_layer_off(ovl, ovl_idx, 0,")),
+    (CRTC, "mtk_crtc_find_disp_mode_idx", (
+        "if (!mtk_crtc->avail_modes)",
+        "for (i = 0; i < mtk_crtc->avail_modes_num; i++) {",
+        "avail->hdisplay == mode->hdisplay &&",
+        "avail->vdisplay == mode->vdisplay &&",
+        "drm_mode_vrefresh(avail) == drm_mode_vrefresh(mode))",
+        "return UINT_MAX;")),
+    (CRTC, "mtk_drm_crtc_duplicate_state", (
+        "state->mode_idx_set = false;",
+        "\t\tstruct mtk_drm_private *priv = NULL;\n\t\tbool hwc_active;",
+        "\t\tif (!IS_ERR_OR_NULL(crtc->dev))\n\t\t\tpriv = crtc->dev->dev_private;",
+        "\t\thwc_active = IS_ERR_OR_NULL(priv) ||\n"
+        "\t\t\tmtk_drm_hwc_session_active(priv);",
+        "\t\tif (hwc_active) {\n"
+        "\t\t\tstate->prop_val[CRTC_PROP_DOZE_ACTIVE] =\n"
+        "\t\t\t\told_state->prop_val[CRTC_PROP_DOZE_ACTIVE];\n"
+        "\t\t\tstate->prop_val[CRTC_PROP_PRES_FENCE_IDX] =\n"
+        "\t\t\t\told_state->prop_val[CRTC_PROP_PRES_FENCE_IDX];\n"
+        "\t\t\tstate->prop_val[CRTC_PROP_PARTIAL_UPDATE_ENABLE] =\n"
+        "\t\t\t\told_state->prop_val[CRTC_PROP_PARTIAL_UPDATE_ENABLE];\n"
+        "\t\t}",
+        "if (mtk_crtc->res_switch || mtk_crtc->skip_unnecessary_switch ||",
+        "\t\t    !hwc_active)\n"
+        "\t\t\tstate->prop_val[CRTC_PROP_DISP_MODE_IDX] =\n"
+        "\t\t\t\told_state->prop_val[CRTC_PROP_DISP_MODE_IDX];")),
+    (CRTC, "mtk_drm_crtc_set_property", (
+        "if (i == CRTC_PROP_DISP_MODE_IDX)",
+        "crtc_state->mode_idx_set = true;")),
+    (CRTC, "mtk_drm_crtc_mode_check", (
+        "standard_kms = mtk_crtc_state_is_standard_kms(crtc, new_state);",
+        "seamless_vrefresh = standard_kms &&",
+        "new_state->mode_changed && old_state->active &&",
+        "new_state->active && !new_state->connectors_changed &&",
+        "!new_state->active_changed &&",
+        "old_state->mode.hdisplay == new_state->mode.hdisplay &&",
+        "old_state->mode.vdisplay == new_state->mode.vdisplay &&",
+        "drm_mode_vrefresh(&old_state->mode) !=",
+        "drm_mode_vrefresh(&new_state->mode);",
+        "if (new_state->mode_changed && standard_kms &&",
+        "!new_mtk_state->mode_idx_set) {",
+        "mtk_crtc_find_disp_mode_idx(crtc,",
+        "new_mtk_state->prop_val[CRTC_PROP_DISP_MODE_IDX] = idx;",
+        "if (seamless_vrefresh) {",
+        "new_state->mode_changed = false;")),
+    (CRTC, "mtk_drm_crtc_atomic_begin", (
+        "bool standard_kms = mtk_crtc_is_standard_kms(crtc);",
+        "vblank_ret = drm_crtc_vblank_get(crtc);",
+        "if (vblank_ret != 0 && !standard_kms)",
+        "spin_lock_irqsave(&crtc->dev->event_lock, event_flags);",
+        "if (vblank_ret != 0 && standard_kms) {",
+        "drm_crtc_send_vblank_event(crtc, state->base.event);",
+        "\t\t\tif (!mtk_crtc->event)\n\t\t\t\tmtk_crtc->event_has_vblank_ref = false;",
+        "mtk_crtc->event_has_vblank_ref = vblank_ret == 0;",
+        "spin_unlock_irqrestore(&crtc->dev->event_lock, event_flags);")),
+    (CRTC, "mtk_drm_crtc_finish_page_flip", (
+        "spin_lock_irqsave(&crtc->dev->event_lock, flags);",
+        "if (mtk_crtc->pending_needs_vblank) {",
+        "mtk_crtc->pending_needs_vblank = false;",
+        "if (mtk_crtc->event) {",
+        "drm_crtc_send_vblank_event(crtc, mtk_crtc->event);",
+        "if (mtk_crtc->event_has_vblank_ref) {",
+        "drm_crtc_vblank_put(crtc);",
+        "mtk_crtc->event_has_vblank_ref = false;",
+        "spin_unlock_irqrestore(&crtc->dev->event_lock, flags);",
+        "wake_up_all(&mtk_crtc->event_wq);")),
+    (CRTC, "mtk_crtc_flush_pending_event", (
+        "spin_lock_irqsave(&crtc->dev->event_lock, flags);",
+        "if (crtc_state && crtc_state->event) {",
+        "drm_crtc_send_vblank_event(crtc, crtc_state->event);",
+        "crtc_state->event = NULL;",
+        "if (mtk_crtc->event_has_vblank_ref) {",
+        "drm_crtc_vblank_put(crtc);",
+        "mtk_crtc->pending_needs_vblank = false;",
+        "spin_unlock_irqrestore(&crtc->dev->event_lock, flags);",
+        "wake_up_all(&mtk_crtc->event_wq);")),
+    (CRTC, "mtk_drm_crtc_wait_event_drain", (
+        "if (!READ_ONCE(mtk_crtc->event))",
+        "if (wait_event_timeout(mtk_crtc->event_wq,",
+        "!READ_ONCE(mtk_crtc->event),",
+        "msecs_to_jiffies(MTK_CRTC_EVENT_DRAIN_MS)) > 0)",
+        "mtk_crtc_flush_pending_event(crtc, NULL);")),
+    (CRTC, "mtk_drm_crtc_suspend", (
+        "if (crtc->state && !crtc->state->active)",
+        "mtk_crtc_flush_pending_event(crtc, crtc->state);")),
+    (CRTC, "mtk_drm_crtc_atomic_flush", (
+        "\tconst bool standard_kms = mtk_crtc_is_standard_kms(crtc);",
+        "if (!standard_kms) {",
+        "spin_lock_irqsave(&crtc->dev->event_lock, flush_flags);",
+        "\t\tif (mtk_crtc->event)\n\t\t\tmtk_crtc->pending_needs_vblank = true;",
+        "spin_unlock_irqrestore(&crtc->dev->event_lock, flush_flags);",
+        "\t\tmtk_crtc_flush_pending_event(crtc, crtc_state);\n\t\treturn;",
+        "bool armed = false;",
+        "\tarmed = true;\n\tif (standard_kms)\n\t\tmtk_crtc_arm_std_kms_vblank(crtc);",
+        "if (!armed && standard_kms)",
+        "mtk_crtc_flush_pending_event(crtc, crtc_state);")),
+    (CRTC, "mtk_crtc_std_kms_frame_weight", (
+        "i < mtk_crtc->layer_nr && i < PRIMARY_OVL_PHY_LAYER_NR;",
+        "if (plane->state && plane->state->visible)",
+        "return active * 100;")),
+    (CRTC, "mtk_crtc_update_ddp_state", (
+        "\tbool standard_kms;",
+        "\tmutex_lock(&mtk_drm->lyeblob_list_mutex);\n"
+        "\tstandard_kms = mtk_crtc_is_standard_kms(crtc);\n"
+        "\tprop_lye_idx = crtc_state->prop_val[CRTC_PROP_LYE_IDX];",
+        "\t\tif (standard_kms)\n\t\t\tbreak;",
+        "pan_disp_frame_weight =",
+        "mtk_crtc_std_kms_frame_weight(crtc);",
+        "if (!standard_kms &&",
+        "WARN_ON(invalid_commit_count);")),
+)
+
+ORDERED = (
+    (DRIVER, "mtk_atomic_commit",
+     ("drm_atomic_helper_prepare_planes(drm, state)",
+      "return mtk_atomic_commit_nonblock(drm, state);",
+      "mtk_atomic_wait_for_fences(drm, state, true)",
+      "flush_workqueue(private->nonblock_wq)",
+      "mtk_atomic_wait_for_events(state)",
+      "mutex_lock(&private->commit.lock)",
+      "DDP_MUTEX_LOCK_NESTED(&mtk_crtc->lock")),
+    (DRIVER, "mtk_atomic_nonblock_work",
+     ("drm_atomic_helper_wait_for_fences(drm, state, false)",
+      "mtk_atomic_wait_for_events(state)",
+      "mutex_lock(&private->commit.lock)",
+      "DDP_MUTEX_LOCK_NESTED(&mtk_crtc->lock",
+      "mtk_atomic_complete(private, state)",
+      "mutex_unlock(&private->commit.lock)",
+      "atomic_set_release(&private->nonblock_inflight, 0);",
+      "drm_atomic_state_put(state)")),
+    (DRIVER, "mtk_atomic_commit_nonblock",
+     ("if (mtk_atomic_event_pending(state) ||",
+      "atomic_cmpxchg(&private->nonblock_inflight, 0, 1) != 0) {",
+      "return -EBUSY;",
+      "job = kzalloc(sizeof(*job), GFP_KERNEL);",
+      "return -ENOMEM;",
+      "drm_atomic_helper_swap_state(state, true)",
+      "drm_atomic_state_get(state);",
+      "queue_work(private->nonblock_wq, &job->work)")),
+    (DRIVER, "mtk_drm_remove",
+     ("drm_dev_unregister(drm);",
+      "destroy_workqueue(private->nonblock_wq);",
+      "mtk_drm_kms_deinit(drm);",
+      "drm_dev_put(drm);")),
+    (PLANE, "mtk_plane_init",
+     ("drm_universal_plane_init(dev, &plane->base, possible_crtcs,",
+      "mtk_plane_attach_property(plane);",
+      "drm_plane_create_zpos_immutable_property(&plane->base, zpos);",
+      "drm_plane_create_alpha_property(&plane->base);",
+      "drm_plane_create_blend_mode_property(&plane->base,")),
+    (CRTC, "mtk_drm_crtc_atomic_begin",
+     ("vblank_ret = drm_crtc_vblank_get(crtc);",
+      "spin_lock_irqsave(&crtc->dev->event_lock, event_flags);",
+      "mtk_crtc->event = state->base.event;",
+      "state->base.event = NULL;",
+      "spin_unlock_irqrestore(&crtc->dev->event_lock, event_flags);")),
+    (CRTC, "mtk_drm_crtc_atomic_flush",
+     ("const bool standard_kms = mtk_crtc_is_standard_kms(crtc);",
+      "bool armed = false;",
+      "if (!standard_kms) {",
+      "mtk_crtc_gce_flush(crtc, ddp_cmdq_cb, cb_data, cmdq_handle)",
+      "armed = true;",
+      "mtk_crtc_arm_std_kms_vblank(crtc);",
+      "if (!armed && standard_kms)\n\t\tmtk_crtc_flush_pending_event(crtc, crtc_state);")),
+    (CRTC, "mtk_drm_crtc_duplicate_state",
+     ("hwc_active = IS_ERR_OR_NULL(priv) ||",
+      "if (hwc_active) {",
+      "state->prop_val[CRTC_PROP_PARTIAL_UPDATE_ENABLE] =",
+      "    !hwc_active)",
+      "state->prop_val[CRTC_PROP_DISP_MODE_IDX] =")),
+    (CRTC, "mtk_crtc_update_ddp_state",
+     ("mutex_lock(&mtk_drm->lyeblob_list_mutex);",
+      "standard_kms = mtk_crtc_is_standard_kms(crtc);",
+      "prop_lye_idx = crtc_state->prop_val[CRTC_PROP_LYE_IDX];",
+      "list_for_each_entry_safe(lyeblob_ids, next, &mtk_drm->lyeblob_head,",
+      "mutex_unlock(&mtk_drm->lyeblob_list_mutex);")),
+    (DRIVER, "mtk_drm_mark_hwc_session_locked",
+     ("if (!drm_is_primary_client(file_priv))",
+      "private = dev->dev_private;",
+      "lockdep_assert_held(&private->lyeblob_list_mutex);",
+      "smp_store_release(&private->mtk_hwc_file, file_priv);",
+      "if (claimed)")),
+    (DRIVER, "mtk_drm_postclose",
+     ("mutex_lock(&private->lyeblob_list_mutex);",
+      "if (private->mtk_hwc_file == file_priv) {",
+      "mtk_crtc_drop_hwc_lyeblobs_locked(private->crtc[0]);",
+      "smp_store_release(&private->mtk_hwc_file, NULL);",
+      "mutex_unlock(&private->lyeblob_list_mutex);",
+      "if (released)",
+      "drm_for_each_crtc(crtc, dev) {")),
+    (LAYERING, "mtk_layering_rule_ioctl",
+     ("if (!drm_is_primary_client(file_priv))",
+      "return -EACCES;",
+      "memset(disp_info_user->disp_caps, 0,",
+      "ret = layering_rule_start(disp_info_user, 0, dev, file_priv);")),
+    (LAYERING, "lye_add_blob_ids",
+     ("bool primary = !IS_ERR_OR_NULL(file_priv) &&",
+      "bool master = primary && drm_is_current_master(file_priv);",
+      "mutex_lock(&mtk_drm->lyeblob_list_mutex);",
+      "list_add_tail(&lyeblob_ids->list, &mtk_drm->lyeblob_head);",
+      "mtk_drm_mark_hwc_session_locked(drm_dev, file_priv, master);",
+      "mutex_unlock(&mtk_drm->lyeblob_list_mutex);")),
+    (CRTC, "mtk_drm_crtc_mode_check",
+     ("standard_kms = mtk_crtc_state_is_standard_kms(crtc, new_state);",
+      "seamless_vrefresh = standard_kms &&",
+      "mtk_crtc_find_disp_mode_idx(crtc,",
+      "new_mtk_state->prop_val[CRTC_PROP_DISP_MODE_IDX] = idx;",
+      "mtk_drm_crtc_avail_disp_mode(crtc,",
+      "copy_drm_disp_mode(mode, &new_state->adjusted_mode);",
+      "if (seamless_vrefresh) {",
+      "new_state->mode_changed = false;")),
+    (CRTC, "mtk_drm_crtc_finish_page_flip",
+     ("if (mtk_crtc->pending_needs_vblank) {",
+      "mtk_crtc->pending_needs_vblank = false;",
+      "if (mtk_crtc->event) {",
+      "spin_unlock_irqrestore(&crtc->dev->event_lock, flags);",
+      "wake_up_all(&mtk_crtc->event_wq);")),
+    (CRTC, "mtk_drm_crtc_wait_event_drain",
+     ("wait_event_timeout(mtk_crtc->event_wq,",
+      "mtk_crtc_flush_pending_event(crtc, NULL);")),
+    (CRTC, "mtk_drm_crtc_suspend",
+     ("mtk_crtc_flush_pending_event(crtc, crtc->state);",
+      "mtk_drm_crtc_disable(crtc, true, false);")),
+)
+
+SINGLE = (
+    (CRTC, "mtk_drm_crtc_atomic_begin", "pending_needs_vblank", 0),
+    (CRTC, "mtk_drm_crtc_atomic_begin", "event_has_vblank_ref = false", 1),
+    (CRTC, "mtk_drm_crtc_atomic_flush", "mtk_crtc_arm_std_kms_vblank(crtc)", 1),
+    (CRTC, "mtk_drm_crtc_atomic_flush", "mtk_crtc_is_standard_kms", 1),
+    (CRTC, "mtk_crtc_arm_std_kms_vblank", "pending_needs_vblank = true", 1),
+    (CRTC, "mtk_crtc_arm_std_kms_vblank", "spin_lock_irqsave(&crtc->dev->event_lock, flags)", 1),
+    (CRTC, "mtk_crtc_arm_std_kms_vblank", "mtk_crtc_is_standard_kms", 0),
+    (CRTC, "mtk_crtc_update_ddp_state", "mtk_crtc_is_standard_kms", 1),
+    (CRTC, "mtk_crtc_update_ddp_state", "mutex_lock(&mtk_drm->lyeblob_list_mutex)", 1),
+    (CRTC, "mtk_drm_hwc_session_active", "smp_load_acquire(&priv->mtk_hwc_file)", 1),
+    (CRTC, "mtk_drm_hwc_session_active", "list_empty(&priv->lyeblob_head)", 1),
+    (CRTC, "mtk_drm_hwc_session_active", "READ_ONCE", 0),
+    (CRTC, "mtk_crtc_state_has_hwc_metadata", "mtk_drm_hwc_session_active(priv)", 1),
+    (CRTC, "mtk_crtc_state_has_hwc_metadata", "READ_ONCE", 0),
+    (CRTC, "mtk_drm_crtc_duplicate_state", "hwc_active", 4),
+    (CRTC, "mtk_drm_crtc_duplicate_state", "CRTC_PROP_LYE_IDX", 0),
+    (CRTC, "mtk_drm_crtc_duplicate_state", "mtk_drm_hwc_session_active(priv)", 1),
+    (DRIVER, "mtk_drm_mark_hwc_session_locked", "drm_is_primary_client(file_priv)", 1),
+    (DRIVER, "mtk_drm_mark_hwc_session_locked", "lockdep_assert_held(&private->lyeblob_list_mutex)", 1),
+    (DRIVER, "mtk_drm_mark_hwc_session_locked", "mutex_lock(&private->lyeblob_list_mutex)", 0),
+    (DRIVER, "mtk_drm_mark_hwc_session_locked", "mutex_unlock(&private->lyeblob_list_mutex)", 0),
+    (DRIVER, "mtk_drm_mark_hwc_session_locked", "drm_is_current_master", 0),
+    (DRIVER, "mtk_drm_mark_hwc_session_locked", "smp_store_release(&private->mtk_hwc_file, file_priv)", 1),
+    (DRIVER, "mtk_drm_mark_hwc_session_locked", "WRITE_ONCE", 0),
+    (DRIVER, "mtk_drm_mark_hwc_session_locked", "READ_ONCE", 0),
+    (DRIVER, "mtk_drm_postclose", "smp_store_release(&private->mtk_hwc_file, NULL)", 1),
+    (DRIVER, "mtk_drm_postclose", "WRITE_ONCE(private->mtk_hwc_file", 0),
+    (DRIVER, "mtk_drm_postclose", "mtk_crtc_drop_hwc_lyeblobs_locked(private->crtc[0])", 1),
+    (DRIVER, "mtk_drm_postclose", "mutex_lock(&private->lyeblob_list_mutex)", 1),
+    (DRIVER, "mtk_drm_postclose", "mutex_unlock(&private->lyeblob_list_mutex)", 1),
+    (CRTC, "mtk_crtc_drop_hwc_lyeblobs_locked", "lockdep_assert_held(&mtk_drm->lyeblob_list_mutex)", 1),
+    (CRTC, "mtk_crtc_drop_hwc_lyeblobs_locked", "mutex_lock(&mtk_drm->lyeblob_list_mutex)", 0),
+    (CRTC, "mtk_crtc_drop_hwc_lyeblobs_locked", "mutex_unlock(&mtk_drm->lyeblob_list_mutex)", 0),
+    (LAYERING, "mtk_layering_rule_ioctl", "drm_is_primary_client(file_priv)", 1),
+    (LAYERING, "mtk_layering_rule_ioctl", "return -EACCES;", 1),
+    (LAYERING, "mtk_layering_rule_ioctl", "mtk_drm_mark_hwc_session_locked", 0),
+    (LAYERING, "lye_add_blob_ids", "mutex_lock(&mtk_drm->lyeblob_list_mutex)", 1),
+    (LAYERING, "lye_add_blob_ids", "mutex_unlock(&mtk_drm->lyeblob_list_mutex)", 1),
+    (LAYERING, "lye_add_blob_ids", "list_add_tail(&lyeblob_ids->list, &mtk_drm->lyeblob_head)", 1),
+    (LAYERING, "lye_add_blob_ids", "mtk_drm_mark_hwc_session_locked(drm_dev, file_priv, master)", 1),
+    (LAYERING, "lye_add_blob_ids", "drm_is_primary_client(file_priv)", 1),
+    (LAYERING, "lye_add_blob_ids", "drm_is_current_master(file_priv)", 1),
+    (LAYERING, "layering_rule_start", "lye_add_blob_ids", 1),
+    (CRTC, "mtk_drm_crtc_atomic_begin", "drm_crtc_vblank_get(crtc)", 1),
+    (CRTC, "mtk_drm_crtc_atomic_begin", "drm_crtc_vblank_put(crtc)", 0),
+    (CRTC, "mtk_drm_crtc_atomic_begin", "mtk_crtc_flush_pending_event", 0),
+    (CRTC, "mtk_drm_crtc_atomic_begin", "drm_crtc_send_vblank_event(crtc, mtk_crtc->event)", 0),
+    (CRTC, "mtk_drm_finish_page_flip", "pending_needs_vblank", 0),
+    (CRTC, "ddp_cmdq_cb", "pending_needs_vblank", 0),
+    (CRTC, "ddp_cmdq_cb_blocking", "pending_needs_vblank", 0),
+    (CRTC, "mtk_drm_crtc_atomic_flush", "mtk_crtc_flush_pending_event", 2),
+    (DRIVER, "mtk_atomic_commit_nonblock", "drm_atomic_state_get", 1),
+    (DRIVER, "mtk_atomic_nonblock_work", "drm_atomic_state_get", 1),
+    (DRIVER, "mtk_atomic_nonblock_work", "drm_atomic_state_put", 1),
+    (DRIVER, "mtk_atomic_commit_nonblock", "atomic_cmpxchg(&private->nonblock_inflight, 0, 1)", 1),
+    (DRIVER, "mtk_atomic_commit_nonblock", "atomic_set_release(&private->nonblock_inflight, 0)", 2),
+    (DRIVER, "mtk_atomic_commit_nonblock", "drm_atomic_helper_unprepare_planes(drm, state)", 3),
+    (DRIVER, "mtk_atomic_nonblock_work", "atomic_set_release(&private->nonblock_inflight, 0)", 1),
+    (DRIVER, "mtk_drm_remove", "destroy_workqueue(private->nonblock_wq)", 1),
+    (DRIVER, "mtk_drm_probe", "destroy_workqueue(private->nonblock_wq)", 1),
+    (CRTC, "mtk_drm_crtc_atomic_flush", "pending_needs_vblank = true", 1),
+)
+
+MUTATIONS = (
+    ("blocking-in-fence-wait", DRIVER,
+     "		return drm_atomic_helper_wait_for_fences(drm, state, true);\n",
+     "		return drm_atomic_helper_wait_for_fences(drm, state, false);\n"),
+    ("wait-fences-after-crtc-lock", DRIVER,
+     "	if (standard_kms) {\n		ret = mtk_atomic_wait_for_fences(drm, state, true);",
+     "	mutex_lock(&private->commit.lock);\n	if (standard_kms) {\n		ret = mtk_atomic_wait_for_fences(drm, state, true);"),
+    ("ungate-in-fence-wait", DRIVER,
+     "	if (standard_kms) {\n		ret = mtk_atomic_wait_for_fences",
+     "	if (true) {\n		ret = mtk_atomic_wait_for_fences"),
+    ("leak-planes-on-fence-error", DRIVER,
+     "			drm_atomic_helper_unprepare_planes(drm, state);\n", ""),
+    ("lye-idx-agnostic-commit", DRIVER,
+     "		if (mtk_crtc_state_has_hwc_metadata(crtc, crtc_state))\n			return false;\n\n	return true;\n",
+     "		if (false)\n			return false;\n\n	return true;\n"),
+    ("commit-ignores-hwc-session", DRIVER,
+     "		if (mtk_crtc_state_has_hwc_metadata(crtc, crtc_state))\n			return false;\n\n	return true;\n",
+     "		if (to_mtk_crtc_state(crtc_state)->prop_val[CRTC_PROP_LYE_IDX])\n			return false;\n\n	return true;\n"),
+    ("nonblock-for-legacy-hwc", DRIVER,
+     "		if (!mtk_crtc_state_is_standard_kms(crtc, crtc_state))\n			return false;\n		if (crtc_state->mode_changed",
+     "		if (false)\n			return false;\n		if (crtc_state->mode_changed"),
+    ("nonblock-ignores-hwc-session", DRIVER,
+     "		if (!mtk_crtc_state_is_standard_kms(crtc, crtc_state))\n			return false;\n		if (crtc_state->mode_changed",
+     "		if (to_mtk_crtc_state(crtc_state)->prop_val[CRTC_PROP_LYE_IDX])\n			return false;\n		if (crtc_state->mode_changed"),
+    ("never-mark-hwc-session", LAYERING,
+     "	if (primary)\n		mtk_drm_mark_hwc_session_locked(drm_dev, file_priv, master);\n", ""),
+    ("mark-hwc-session-outside-list-mutex", LAYERING,
+     "	list_add_tail(&lyeblob_ids->list, &mtk_drm->lyeblob_head);\n"
+     "	if (primary)\n		mtk_drm_mark_hwc_session_locked(drm_dev, file_priv, master);\n"
+     "	DRM_MMP_MARK(layering_blob, lyeblob_ids->lye_idx, lyeblob_ids->frame_weight);\n"
+     "	mutex_unlock(&mtk_drm->lyeblob_list_mutex);\n",
+     "	list_add_tail(&lyeblob_ids->list, &mtk_drm->lyeblob_head);\n"
+     "	DRM_MMP_MARK(layering_blob, lyeblob_ids->lye_idx, lyeblob_ids->frame_weight);\n"
+     "	mutex_unlock(&mtk_drm->lyeblob_list_mutex);\n"
+     "	if (primary)\n		mtk_drm_mark_hwc_session_locked(drm_dev, file_priv, master);\n"),
+    ("claim-hwc-session-before-blob-link", LAYERING,
+     "	list_add_tail(&lyeblob_ids->list, &mtk_drm->lyeblob_head);\n"
+     "	if (primary)\n		mtk_drm_mark_hwc_session_locked(drm_dev, file_priv, master);\n",
+     "	if (primary)\n		mtk_drm_mark_hwc_session_locked(drm_dev, file_priv, master);\n"
+     "	list_add_tail(&lyeblob_ids->list, &mtk_drm->lyeblob_head);\n"),
+    ("claim-hwc-session-unconditionally", LAYERING,
+     "	if (primary)\n		mtk_drm_mark_hwc_session_locked(drm_dev, file_priv, master);\n",
+     "	mtk_drm_mark_hwc_session_locked(drm_dev, file_priv, master);\n"),
+    ("claim-hwc-session-from-render-node", LAYERING,
+     "	bool primary = !IS_ERR_OR_NULL(file_priv) &&\n"
+     "		       drm_is_primary_client(file_priv);\n",
+     "	bool primary = !IS_ERR_OR_NULL(file_priv);\n"),
+    ("drop-hwc-master-check", LAYERING,
+     "	bool master = primary && drm_is_current_master(file_priv);\n",
+     "	bool master = primary;\n"),
+    ("evaluate-hwc-master-under-list-mutex", LAYERING,
+     "	mutex_lock(&mtk_drm->lyeblob_list_mutex);\n"
+     "	list_add_tail(&lyeblob_ids->list, &mtk_drm->lyeblob_head);\n"
+     "	if (primary)\n		mtk_drm_mark_hwc_session_locked(drm_dev, file_priv, master);\n",
+     "	mutex_lock(&mtk_drm->lyeblob_list_mutex);\n"
+     "	list_add_tail(&lyeblob_ids->list, &mtk_drm->lyeblob_head);\n"
+     "	if (primary)\n		mtk_drm_mark_hwc_session_locked(drm_dev, file_priv,\n"
+     "						drm_is_current_master(file_priv));\n"),
+    ("blob-append-drops-session-owner", LAYERING,
+     "	lye_add_blob_ids(&layering_info, lyeblob_ids, dev, crtc_num, crtc_mask,\n"
+     "			 file_priv);\n",
+     "	lye_add_blob_ids(&layering_info, lyeblob_ids, dev, crtc_num, crtc_mask,\n"
+     "			 NULL);\n"),
+    ("layering-ioctl-drops-session-owner", LAYERING,
+     "	ret = layering_rule_start(disp_info_user, 0, dev, file_priv);\n",
+     "	ret = layering_rule_start(disp_info_user, 0, dev, NULL);\n"),
+    ("layering-ioctl-accepts-render-node", LAYERING,
+     "	if (!drm_is_primary_client(file_priv))\n		return -EACCES;\n\n", ""),
+    ("layering-ioctl-warns-on-render-node", LAYERING,
+     "	if (!drm_is_primary_client(file_priv))\n		return -EACCES;\n",
+     "	if (!drm_is_primary_client(file_priv))\n"
+     "		DDPPR_ERR(\"%s: render node client\\n\", __func__);\n"),
+    ("reject-render-node-after-blob-append", LAYERING,
+     "	if (!drm_is_primary_client(file_priv))\n		return -EACCES;\n\n"
+     "	memset(disp_info_user->disp_caps, 0, sizeof(disp_info_user->disp_caps));\n"
+     "	ret = layering_rule_start(disp_info_user, 0, dev, file_priv);\n",
+     "	memset(disp_info_user->disp_caps, 0, sizeof(disp_info_user->disp_caps));\n"
+     "	ret = layering_rule_start(disp_info_user, 0, dev, file_priv);\n"
+     "	if (!drm_is_primary_client(file_priv))\n		return -EACCES;\n"),
+    ("mark-hwc-session-from-render-node", DRIVER,
+     "	if (!drm_is_primary_client(file_priv))\n		return;\n\n", ""),
+    ("mark-hwc-session-without-lock-assert", DRIVER,
+     "	lockdep_assert_held(&private->lyeblob_list_mutex);\n\n", ""),
+    ("mark-hwc-session-takes-list-mutex", DRIVER,
+     "	lockdep_assert_held(&private->lyeblob_list_mutex);\n",
+     "	mutex_lock(&private->lyeblob_list_mutex);\n"),
+    ("hijack-hwc-session-from-any-client", DRIVER,
+     "	if (file_priv && (private->mtk_hwc_file == NULL ||\n"
+     "			  private->mtk_hwc_file == file_priv ||\n"
+     "			  is_master)) {\n",
+     "	if (file_priv) {\n"),
+    ("mark-hwc-session-without-release-barrier", DRIVER,
+     "		smp_store_release(&private->mtk_hwc_file, file_priv);\n",
+     "		WRITE_ONCE(private->mtk_hwc_file, file_priv);\n"),
+    ("wedge-lyeblobs-after-hwc-exit", DRIVER,
+     "			mtk_crtc_drop_hwc_lyeblobs_locked(private->crtc[0]);\n", ""),
+    ("clear-hwc-session-before-draining-lyeblobs", DRIVER,
+     "			mtk_crtc_drop_hwc_lyeblobs_locked(private->crtc[0]);\n"
+     "			smp_store_release(&private->mtk_hwc_file, NULL);\n",
+     "			smp_store_release(&private->mtk_hwc_file, NULL);\n"
+     "			mtk_crtc_drop_hwc_lyeblobs_locked(private->crtc[0]);\n"),
+    ("drain-lyeblobs-outside-list-mutex", DRIVER,
+     "			mtk_crtc_drop_hwc_lyeblobs_locked(private->crtc[0]);\n"
+     "			smp_store_release(&private->mtk_hwc_file, NULL);\n"
+     "			released = true;\n		}\n"
+     "		mutex_unlock(&private->lyeblob_list_mutex);\n",
+     "			smp_store_release(&private->mtk_hwc_file, NULL);\n"
+     "			released = true;\n		}\n"
+     "		mutex_unlock(&private->lyeblob_list_mutex);\n"
+     "		mtk_crtc_drop_hwc_lyeblobs_locked(private->crtc[0]);\n"),
+    ("clear-hwc-session-without-list-mutex", DRIVER,
+     "		mutex_lock(&private->lyeblob_list_mutex);\n"
+     "		if (private->mtk_hwc_file == file_priv) {\n",
+     "		if (private->mtk_hwc_file == file_priv) {\n"
+     "			mutex_lock(&private->lyeblob_list_mutex);\n"),
+    ("clear-hwc-session-without-release-barrier", DRIVER,
+     "			smp_store_release(&private->mtk_hwc_file, NULL);\n",
+     "			WRITE_ONCE(private->mtk_hwc_file, NULL);\n"),
+    ("drop-lyeblob-drain-lock-assert", CRTC,
+     "	lockdep_assert_held(&mtk_drm->lyeblob_list_mutex);\n\n", ""),
+    ("leak-unlinked-lyeblob-entry", CRTC,
+     "\t\tif (!unlinked) {\n\t\t\tlist_del(&lyeblob_ids->list);\n\t\t\tkfree(lyeblob_ids);\n\t\t}\n", ""),
+    ("drop-lyeblobs-without-refcount-reset", CRTC,
+     "\t\tlyeblob_ids->ref_cnt = 0;\n", ""),
+    ("never-release-hwc-session", DRIVER,
+     "		if (private->mtk_hwc_file == file_priv) {\n", "		if (false) {\n"),
+    ("release-hwc-session-on-foreign-close", DRIVER,
+     "		if (private->mtk_hwc_file == file_priv) {\n", "		if (true) {\n"),
+    ("never-reset-hwc-session-on-init", DRIVER,
+     "	WRITE_ONCE(private->mtk_hwc_file, NULL);\n	spin_lock_init(&private->unreference.lock);\n",
+     "	spin_lock_init(&private->unreference.lock);\n"),
+    ("nonblock-across-modeset", DRIVER,
+     "		if (crtc_state->mode_changed || crtc_state->active_changed ||\n		    crtc_state->connectors_changed)\n			return false;\n",
+     ""),
+    ("nonblock-on-second-crtc", DRIVER,
+     "		if (drm_crtc_index(crtc) != 0)\n			return false;\n", ""),
+    ("nonblock-on-dual-pipe", DRIVER,
+     "		if (to_mtk_crtc(crtc)->is_dual_pipe)\n			return false;\n", ""),
+    ("nonblock-many-crtcs", DRIVER,
+     "	return count == 1;\n", "	return count >= 1;\n"),
+    ("nonblock-without-state-ref", DRIVER,
+     "	drm_atomic_state_get(state);\n	queue_work(private->nonblock_wq, &job->work);\n",
+     "	queue_work(private->nonblock_wq, &job->work);\n"),
+    ("nonblock-leaks-state", DRIVER,
+     "	drm_atomic_state_put(state);\n	kfree(job);\n", "	kfree(job);\n"),
+    ("nonblock-fences-under-lock", DRIVER,
+     "	ret = drm_atomic_helper_wait_for_fences(drm, state, false);\n	if (ret)\n		DDPPR_ERR(\"%s out-fence wait failed %d\\n\", __func__, ret);\n\n	mtk_atomic_wait_for_events(state);\n\n	mutex_lock(&private->commit.lock);\n",
+     "	mutex_lock(&private->commit.lock);\n	ret = drm_atomic_helper_wait_for_fences(drm, state, false);\n	if (ret)\n		DDPPR_ERR(\"%s out-fence wait failed %d\\n\", __func__, ret);\n\n	mtk_atomic_wait_for_events(state);\n"),
+    ("nonblock-skips-swap", DRIVER,
+     "	ret = drm_atomic_helper_swap_state(state, true);\n", "	ret = 0;\n"),
+    ("drop-nonblock-workqueue", DRIVER,
+     "	private->nonblock_wq = alloc_ordered_workqueue(\"mtk_drm_nonblock\",\n						      WQ_MEM_RECLAIM);\n",
+     "	private->nonblock_wq = NULL;\n"),
+    ("leak-nonblock-workqueue", DRIVER,
+     "	drm_dev_unregister(drm);\n\n	if (private->nonblock_wq) {\n		destroy_workqueue(private->nonblock_wq);\n		private->nonblock_wq = NULL;\n	}\n\n",
+     "	drm_dev_unregister(drm);\n"),
+    ("drop-pending-commit-drain", DRIVER,
+     "	if (standard_kms)\n		mtk_atomic_wait_for_events(state);\n\n	mutex_lock(&private->commit.lock);\n",
+     "	mutex_lock(&private->commit.lock);\n"),
+    ("drop-nonblock-flush", DRIVER,
+     "	if (private->nonblock_wq)\n		flush_workqueue(private->nonblock_wq);\n", ""),
+    ("drop-zpos-property", PLANE,
+     "	err = drm_plane_create_zpos_immutable_property(&plane->base, zpos);\n", "	err = 0;\n"),
+    ("drop-alpha-property", PLANE,
+     "	err = drm_plane_create_alpha_property(&plane->base);\n", "	err = 0;\n"),
+    ("drop-blend-property", PLANE,
+     "	err = drm_plane_create_blend_mode_property(&plane->base,\n						   MTK_DRM_STD_KMS_BLEND_MODES);\n",
+     "	err = 0;\n"),
+    ("attach-properties-after-standard-ones", PLANE,
+     "	mtk_plane_attach_property(plane);\n\n	err = drm_plane_create_zpos_immutable_property(&plane->base, zpos);",
+     "	err = drm_plane_create_zpos_immutable_property(&plane->base, zpos);"),
+    ("drop-plane-reset-defaults", PLANE,
+     "	__drm_atomic_helper_plane_reset(plane, &state->base);\n", "	state->base.plane = plane;\n"),
+    ("drop-premultiplied-mapping", PLANE,
+     "		state->pending.modifier |= (uint64_t)MTK_FMT_PREMULTIPLIED;\n", "		state->pending.modifier |= 0;\n"),
+    ("drop-plane-alpha-mapping", PLANE,
+     "	state->pending.prop_val[PLANE_PROP_PLANE_ALPHA] = base->alpha >> 8;\n", ""),
+    ("ungate-standard-blending", PLANE,
+     "	if (mtk_crtc_is_standard_kms(crtc))\n		mtk_plane_apply_standard_blending",
+     "	if (true)\n		mtk_plane_apply_standard_blending"),
+    ("blend-ignores-hwc-session", PLANE,
+     "	if (mtk_crtc_is_standard_kms(crtc))\n		mtk_plane_apply_standard_blending",
+     "	if (crtc_state->prop_val[CRTC_PROP_LYE_IDX] == 0)\n		mtk_plane_apply_standard_blending"),
+    ("accept-seventh-plane", PLANE,
+     "		if (to_crtc_plane_index(plane->index) >=\n		    PRIMARY_OVL_PHY_LAYER_NR) {",
+     "		if (to_crtc_plane_index(plane->index) >=\n		    OVL_LAYER_NR) {"),
+    ("warn-instead-of-rejecting-plane", PLANE,
+     "			       PRIMARY_OVL_PHY_LAYER_NR);\n			return -EINVAL;\n",
+     "			       PRIMARY_OVL_PHY_LAYER_NR);\n"),
+    ("accept-pixel-none-with-plane-alpha", PLANE,
+     "		    (new_state->alpha != DRM_BLEND_ALPHA_OPAQUE ||\n",
+     "		    (false ||\n"),
+    ("accept-pixel-none-without-opaque-twin", PLANE,
+     "		     mtk_plane_opaque_format(fb->format->format) ==\n		     fb->format->format)) {",
+     "		     false)) {"),
+    ("warn-instead-of-rejecting-blend", PLANE,
+     "			       new_state->alpha);\n			return -EINVAL;\n",
+     "			       new_state->alpha);\n"),
+    ("keep-stale-comp-state-on-duplicate", PLANE,
+     "	if (old_state->base.crtc &&\n	    mtk_crtc_is_standard_kms(old_state->base.crtc))\n		memset(&state->comp_state, 0, sizeof(state->comp_state));\n	else\n		state->comp_state = old_state->comp_state;\n",
+     "	state->comp_state = old_state->comp_state;\n"),
+    ("spam-on-empty-crtc-state", PLANE,
+     "			DDPINFO(\"%s, empty crtc state\\n\", __func__);\n",
+     "			DDPPR_ERR(\"%s, empty crtc state\\n\", __func__);\n"),
+    ("spam-on-plane-index-reject", PLANE,
+     "			DDPDBG(\"plane %u: index %u exceeds %ld hardware OVL layers in standard KMS mode\\n\",",
+     "			DDPPR_ERR(\"plane %u: index %u exceeds %ld hardware OVL layers in standard KMS mode\\n\","),
+    ("lye-idx-agnostic-crtc", CRTC,
+     "	return !mtk_crtc_state_has_hwc_metadata(crtc, crtc_state);\n", "	return true;\n"),
+    ("lye-idx-only-standard-kms", CRTC,
+     "	if (mtk_drm_hwc_session_active(priv))\n		return true;\n\n"
+     "	if (IS_ERR_OR_NULL(crtc_state))\n		return true;\n\n"
+     "	return mtk_crtc_state_hwc_props(to_mtk_crtc_state(crtc_state));\n",
+     "	if (IS_ERR_OR_NULL(crtc_state))\n		return true;\n\n"
+     "	return to_mtk_crtc_state(crtc_state)->prop_val[CRTC_PROP_LYE_IDX] != 0;\n"),
+    ("ignore-hwc-session-entirely", CRTC,
+     "	if (mtk_drm_hwc_session_active(priv))\n		return true;\n\n", ""),
+    ("ignore-hwc-session-owner", CRTC,
+     "	return priv && (smp_load_acquire(&priv->mtk_hwc_file) != NULL ||\n"
+     "			!list_empty(&priv->lyeblob_head));\n",
+     "	return priv && !list_empty(&priv->lyeblob_head);\n"),
+    ("ignore-queued-lyeblobs", CRTC,
+     "	return priv && (smp_load_acquire(&priv->mtk_hwc_file) != NULL ||\n"
+     "			!list_empty(&priv->lyeblob_head));\n",
+     "	return priv && smp_load_acquire(&priv->mtk_hwc_file) != NULL;\n"),
+    ("read-hwc-session-without-acquire-barrier", CRTC,
+     "	return priv && (smp_load_acquire(&priv->mtk_hwc_file) != NULL ||\n"
+     "			!list_empty(&priv->lyeblob_head));\n",
+     "	return priv && (READ_ONCE(priv->mtk_hwc_file) != NULL ||\n"
+     "			!list_empty(&priv->lyeblob_head));\n"),
+    ("trust-null-private-in-session-check", CRTC,
+     "	return priv && (smp_load_acquire(&priv->mtk_hwc_file) != NULL ||\n"
+     "			!list_empty(&priv->lyeblob_head));\n",
+     "	return smp_load_acquire(&priv->mtk_hwc_file) != NULL ||\n"
+     "			!list_empty(&priv->lyeblob_head);\n"),
+    ("trust-null-private-as-standard-kms", CRTC,
+     "	priv = crtc->dev->dev_private;\n	if (IS_ERR_OR_NULL(priv))\n		return true;\n",
+     "	priv = crtc->dev->dev_private;\n	if (IS_ERR_OR_NULL(priv))\n		return false;\n"),
+    ("trust-missing-state-as-standard-kms", CRTC,
+     "	if (IS_ERR_OR_NULL(crtc_state))\n		return true;\n\n"
+     "	return mtk_crtc_state_hwc_props(to_mtk_crtc_state(crtc_state));\n",
+     "	return mtk_crtc_state_hwc_props(to_mtk_crtc_state(crtc_state));\n"),
+    ("ignore-present-fence-metadata", CRTC,
+     "	CRTC_PROP_PRES_FENCE_IDX,\n", ""),
+    ("ignore-sf-present-fence-metadata", CRTC,
+     "	CRTC_PROP_SF_PRES_FENCE_IDX,\n", ""),
+    ("ignore-user-scen-metadata", CRTC,
+     "	CRTC_PROP_USER_SCEN,\n", ""),
+    ("ignore-doze-active-metadata", CRTC,
+     "	CRTC_PROP_DOZE_ACTIVE,\n", ""),
+    ("ignore-output-enable-metadata", CRTC,
+     "	CRTC_PROP_OUTPUT_ENABLE,\n", ""),
+    ("ignore-output-fb-metadata", CRTC,
+     "	CRTC_PROP_OUTPUT_FB_ID,\n", ""),
+    ("ignore-overlap-layer-metadata", CRTC,
+     "	CRTC_PROP_OVERLAP_LAYER_NUM,\n", ""),
+    ("misread-mode-idx-as-hwc-metadata", CRTC,
+     "	CRTC_PROP_LYE_IDX,\n	CRTC_PROP_PRES_FENCE_IDX,\n",
+     "	CRTC_PROP_LYE_IDX,\n	CRTC_PROP_DISP_MODE_IDX,\n	CRTC_PROP_PRES_FENCE_IDX,\n"),
+    ("misread-aosp-ccorr-as-hwc-metadata", CRTC,
+     "	CRTC_PROP_PARTIAL_UPDATE_ENABLE,\n};",
+     "	CRTC_PROP_PARTIAL_UPDATE_ENABLE,\n	CRTC_PROP_AOSP_CCORR_LINEAR,\n};"),
+    ("short-circuit-metadata-prop-scan", CRTC,
+     "		if (state->prop_val[mtk_crtc_hwc_props[i]])\n			return true;\n",
+     "		if (false)\n			return true;\n"),
+    ("state-classifier-ignores-crtc-index", CRTC,
+     "	mtk_crtc = to_mtk_crtc(crtc);\n	if (drm_crtc_index(crtc) != 0 || mtk_crtc->is_dual_pipe)\n		return false;\n",
+     "	mtk_crtc = to_mtk_crtc(crtc);\n	if (mtk_crtc->is_dual_pipe)\n		return false;\n"),
+    ("allow-dual-pipe-standard-kms", CRTC,
+     "	if (drm_crtc_index(crtc) != 0 || mtk_crtc->is_dual_pipe)\n", "	if (drm_crtc_index(crtc) != 0)\n"),
+    ("crtc-classifier-reads-stale-state", CRTC,
+     "	return mtk_crtc_state_is_standard_kms(crtc, crtc->state);\n", "	return true;\n"),
+    ("drop-ovl-upper-bound", CRTC,
+     "		if (layer_num <= 0 || plane_index >= (unsigned int)layer_num)\n			return NULL;\n",
+     "		if (layer_num <= 0)\n			return NULL;\n"),
+    ("drop-first-ovl-type-check", CRTC,
+     "	comp = mtk_crtc_get_comp(crtc, 0, 0);\n	if (!comp || mtk_ddp_comp_get_type(comp->id) != MTK_DISP_OVL)\n		return NULL;",
+     "	comp = mtk_crtc_get_comp(crtc, 0, 0);\n	if (!comp)\n		return NULL;"),
+    ("drop-second-ovl-type-check", CRTC,
+     "		comp = mtk_crtc_get_comp(crtc, 0, 1);\n		if (!comp || mtk_ddp_comp_get_type(comp->id) != MTK_DISP_OVL)\n			return NULL;",
+     "		comp = mtk_crtc_get_comp(crtc, 0, 1);\n		if (!comp)\n			return NULL;"),
+    ("drop-ovl-layer-bound-assert", CRTC,
+     "	BUILD_BUG_ON(PRIMARY_OVL_PHY_LAYER_NR > OVL_LAYER_NR);\n", ""),
+    ("raw-plane-index-on-update", CRTC,
+     "				mtk_ddp_comp_layer_config(comp, ovl_idx, plane_state,\n",
+     "				mtk_ddp_comp_layer_config(comp, plane_index, plane_state,\n"),
+    ("conditional-layer-off", CRTC,
+     "		} else if (mtk_crtc_is_standard_kms(crtc)) {",
+     "		} else if (!plane_state->crtc && mtk_crtc_is_standard_kms(crtc)) {"),
+    ("raw-plane-index-on-disable", CRTC,
+     "				mtk_ddp_comp_layer_off(ovl, ovl_idx, 0,\n",
+     "				mtk_ddp_comp_layer_off(ovl, plane_index, 0,\n"),
+    ("leave-clipped-plane-on-screen", CRTC,
+     "	} else if (!plane_state->pending.enable && !need_skip &&\n		   plane_state->comp_state.comp_id == 0 &&\n		   mtk_crtc_is_standard_kms(crtc)) {\n		unsigned int ovl_idx = 0;\n\n		comp = mtk_crtc_std_kms_ovl(crtc, plane_index, &ovl_idx);\n		if (comp)\n			mtk_ddp_comp_layer_off(comp, ovl_idx, 0, cmdq_handle);\n		else\n			DDPPR_ERR(\"%s: no OVL window for plane %u\\n\",\n				__func__, plane_index);\n",
+     ""),
+    ("keep-stale-comp-state-on-update", CRTC,
+     "	mtk_crtc_std_kms_drop_comp_state(crtc, plane_state);\n\n	if (comp && !need_skip)\n", "	if (comp && !need_skip)\n"),
+    ("keep-stale-comp-state-on-disable", CRTC,
+     "	mtk_crtc_std_kms_drop_comp_state(crtc, plane_state);\n	DDPINFO(\"%s+ plane_id:%d, comp_id:%d, comp_id:%d\\n\", __func__,\n",
+     "	DDPINFO(\"%s+ plane_id:%d, comp_id:%d, comp_id:%d\\n\", __func__,\n"),
+    ("drop-comp-state-for-legacy-hwc", CRTC,
+     "	if (!mtk_crtc_is_standard_kms(crtc))\n		return;\n\n	DDPDBG(", "	DDPDBG("),
+    ("replay-stale-lyeblob", CRTC,
+     "		if (standard_kms)\n			break;\n", ""),
+    ("drop-mode-idx-derivation", CRTC,
+     "			new_mtk_state->prop_val[CRTC_PROP_DISP_MODE_IDX] = idx;\n", ""),
+    ("derive-mode-idx-over-userspace", CRTC,
+     "	    !new_mtk_state->mode_idx_set) {\n", "	    true) {\n"),
+    ("skip-derivation-when-idx-matches", CRTC,
+     "	    !new_mtk_state->mode_idx_set) {\n",
+     "	    old_mtk_state->prop_val[CRTC_PROP_DISP_MODE_IDX] ==\n	    new_mtk_state->prop_val[CRTC_PROP_DISP_MODE_IDX]) {\n"),
+    ("never-mark-mode-idx-written", CRTC,
+     "			if (i == CRTC_PROP_DISP_MODE_IDX)\n				crtc_state->mode_idx_set = true;\n", ""),
+    ("carry-mode-idx-written-across-frames", CRTC,
+     "		state->mode_idx_set = false;\n", ""),
+    ("drop-mode-idx-preservation", CRTC,
+     "		if (mtk_crtc->res_switch || mtk_crtc->skip_unnecessary_switch ||\n		    !hwc_active)\n",
+     "		if (mtk_crtc->res_switch || mtk_crtc->skip_unnecessary_switch)\n"),
+    ("mode-idx-carried-by-lye-idx-only", CRTC,
+     "		    !hwc_active)\n",
+     "		    old_state->prop_val[CRTC_PROP_LYE_IDX] == 0)\n"),
+    ("carry-hwc-metadata-after-hwc-exit", CRTC,
+     "		if (hwc_active) {\n", "		if (true) {\n"),
+    ("wedge-doze-active-after-hwc-exit", CRTC,
+     "		if (hwc_active) {\n"
+     "			state->prop_val[CRTC_PROP_DOZE_ACTIVE] =\n"
+     "				old_state->prop_val[CRTC_PROP_DOZE_ACTIVE];\n"
+     "			state->prop_val[CRTC_PROP_PRES_FENCE_IDX] =\n"
+     "				old_state->prop_val[CRTC_PROP_PRES_FENCE_IDX];\n"
+     "			state->prop_val[CRTC_PROP_PARTIAL_UPDATE_ENABLE] =\n"
+     "				old_state->prop_val[CRTC_PROP_PARTIAL_UPDATE_ENABLE];\n"
+     "		}\n",
+     "		state->prop_val[CRTC_PROP_DOZE_ACTIVE] =\n"
+     "			old_state->prop_val[CRTC_PROP_DOZE_ACTIVE];\n"
+     "		if (hwc_active) {\n"
+     "			state->prop_val[CRTC_PROP_PRES_FENCE_IDX] =\n"
+     "				old_state->prop_val[CRTC_PROP_PRES_FENCE_IDX];\n"
+     "			state->prop_val[CRTC_PROP_PARTIAL_UPDATE_ENABLE] =\n"
+     "				old_state->prop_val[CRTC_PROP_PARTIAL_UPDATE_ENABLE];\n"
+     "		}\n"),
+    ("wedge-present-fence-after-hwc-exit", CRTC,
+     "		if (hwc_active) {\n"
+     "			state->prop_val[CRTC_PROP_DOZE_ACTIVE] =\n"
+     "				old_state->prop_val[CRTC_PROP_DOZE_ACTIVE];\n"
+     "			state->prop_val[CRTC_PROP_PRES_FENCE_IDX] =\n"
+     "				old_state->prop_val[CRTC_PROP_PRES_FENCE_IDX];\n"
+     "			state->prop_val[CRTC_PROP_PARTIAL_UPDATE_ENABLE] =\n"
+     "				old_state->prop_val[CRTC_PROP_PARTIAL_UPDATE_ENABLE];\n"
+     "		}\n",
+     "		state->prop_val[CRTC_PROP_PRES_FENCE_IDX] =\n"
+     "			old_state->prop_val[CRTC_PROP_PRES_FENCE_IDX];\n"
+     "		if (hwc_active) {\n"
+     "			state->prop_val[CRTC_PROP_DOZE_ACTIVE] =\n"
+     "				old_state->prop_val[CRTC_PROP_DOZE_ACTIVE];\n"
+     "			state->prop_val[CRTC_PROP_PARTIAL_UPDATE_ENABLE] =\n"
+     "				old_state->prop_val[CRTC_PROP_PARTIAL_UPDATE_ENABLE];\n"
+     "		}\n"),
+    ("wedge-partial-update-after-hwc-exit", CRTC,
+     "		if (hwc_active) {\n"
+     "			state->prop_val[CRTC_PROP_DOZE_ACTIVE] =\n"
+     "				old_state->prop_val[CRTC_PROP_DOZE_ACTIVE];\n"
+     "			state->prop_val[CRTC_PROP_PRES_FENCE_IDX] =\n"
+     "				old_state->prop_val[CRTC_PROP_PRES_FENCE_IDX];\n"
+     "			state->prop_val[CRTC_PROP_PARTIAL_UPDATE_ENABLE] =\n"
+     "				old_state->prop_val[CRTC_PROP_PARTIAL_UPDATE_ENABLE];\n"
+     "		}\n",
+     "		state->prop_val[CRTC_PROP_PARTIAL_UPDATE_ENABLE] =\n"
+     "			old_state->prop_val[CRTC_PROP_PARTIAL_UPDATE_ENABLE];\n"
+     "		if (hwc_active) {\n"
+     "			state->prop_val[CRTC_PROP_DOZE_ACTIVE] =\n"
+     "				old_state->prop_val[CRTC_PROP_DOZE_ACTIVE];\n"
+     "			state->prop_val[CRTC_PROP_PRES_FENCE_IDX] =\n"
+     "				old_state->prop_val[CRTC_PROP_PRES_FENCE_IDX];\n"
+     "		}\n"),
+    ("trust-null-private-in-duplicate-state", CRTC,
+     "		hwc_active = IS_ERR_OR_NULL(priv) ||\n"
+     "			mtk_drm_hwc_session_active(priv);\n",
+     "		hwc_active = mtk_drm_hwc_session_active(priv);\n"),
+    ("blank-panel-on-vrefresh-switch", CRTC,
+     "	if (seamless_vrefresh) {\n", "	if (false) {\n"),
+    ("seamless-across-resolution-change", CRTC,
+     "		old_state->mode.hdisplay == new_state->mode.hdisplay &&\n		old_state->mode.vdisplay == new_state->mode.vdisplay &&\n", ""),
+    ("seamless-while-inactive", CRTC,
+     "		new_state->mode_changed && old_state->active &&\n		new_state->active && !new_state->connectors_changed &&\n		!new_state->active_changed &&\n",
+     "		new_state->mode_changed &&\n"),
+    ("seamless-for-legacy-hwc", CRTC,
+     "	seamless_vrefresh = standard_kms &&\n",
+     "	seamless_vrefresh = true &&\n"),
+    ("mode-check-ignores-hwc-session", CRTC,
+     "	standard_kms = mtk_crtc_state_is_standard_kms(crtc, new_state);\n",
+     "	standard_kms = new_mtk_state->prop_val[CRTC_PROP_LYE_IDX] == 0;\n"),
+    ("derive-mode-idx-for-legacy-hwc", CRTC,
+     "	if (new_state->mode_changed && standard_kms &&\n",
+     "	if (new_state->mode_changed &&\n"),
+    ("ignore-mode-changed", CRTC,
+     "	if (new_state->mode_changed && standard_kms &&\n", "	if (false &&\n"),
+    ("unbounded-mode-search", CRTC,
+     "	if (!mtk_crtc->avail_modes)\n		return UINT_MAX;\n\n	for (i = 0; i < mtk_crtc->avail_modes_num; i++) {\n",
+     "	for (i = 0; i < UINT_MAX; i++) {\n"),
+    ("flush-in-flight-event-in-begin", CRTC,
+     "		spin_lock_irqsave(&crtc->dev->event_lock, event_flags);\n		if (vblank_ret != 0 && standard_kms) {",
+     "		if (mtk_crtc->event)\n			mtk_crtc_flush_pending_event(crtc, NULL);\n		spin_lock_irqsave(&crtc->dev->event_lock, event_flags);\n		if (vblank_ret != 0 && standard_kms) {"),
+    ("install-event-without-lock", CRTC,
+     "		spin_lock_irqsave(&crtc->dev->event_lock, event_flags);\n", ""),
+    ("double-vblank-get", CRTC,
+     "		vblank_ret = drm_crtc_vblank_get(crtc);\n",
+     "		vblank_ret = drm_crtc_vblank_get(crtc);\n		drm_crtc_vblank_get(crtc);\n"),
+    ("unconditional-vblank-put", CRTC,
+     "			if (mtk_crtc->event_has_vblank_ref) {\n				drm_crtc_vblank_put(crtc);\n				mtk_crtc->event_has_vblank_ref = false;\n			}\n",
+     "			drm_crtc_vblank_put(crtc);\n"),
+    ("check-pending-vblank-outside-lock", CRTC,
+     "	spin_lock_irqsave(&crtc->dev->event_lock, flags);\n	if (mtk_crtc->pending_needs_vblank) {\n		mtk_crtc->pending_needs_vblank = false;\n",
+     "	if (!mtk_crtc->pending_needs_vblank)\n		return;\n	mtk_crtc->pending_needs_vblank = false;\n	spin_lock_irqsave(&crtc->dev->event_lock, flags);\n	if (true) {\n"),
+    ("never-wake-event-waiters", CRTC,
+     "	if (sent)\n		wake_up_all(&mtk_crtc->event_wq);\n}\n\nstatic void mtk_crtc_flush_pending_event",
+     "}\n\nstatic void mtk_crtc_flush_pending_event"),
+    ("unbounded-event-drain", CRTC,
+     "	if (wait_event_timeout(mtk_crtc->event_wq,\n			       !READ_ONCE(mtk_crtc->event),\n			       msecs_to_jiffies(MTK_CRTC_EVENT_DRAIN_MS)) > 0)\n		return;\n",
+     "	wait_event(mtk_crtc->event_wq, !READ_ONCE(mtk_crtc->event));\n	return;\n"),
+    ("never-flush-wedged-event", CRTC,
+     "	mtk_crtc_flush_pending_event(crtc, NULL);\n}\n\nstatic void mtk_drm_finish_page_flip",
+     "}\n\nstatic void mtk_drm_finish_page_flip"),
+    ("strand-event-on-screen-off", CRTC,
+     "	if (crtc->state && !crtc->state->active)\n		mtk_crtc_flush_pending_event(crtc, crtc->state);\n\n", ""),
+    ("strand-event-on-skipped-frame", CRTC,
+     "\t\tmtk_crtc_flush_pending_event(crtc, crtc_state);\n\t\treturn;\n",
+     "\t\treturn;\n"),
+    ("strand-event-on-flush-error", CRTC,
+     "	if (!armed && standard_kms)\n		mtk_crtc_flush_pending_event(crtc, crtc_state);\n", ""),
+    ("arm-event-before-gce-flush", CRTC,
+     "	bool armed = false;\n", "	bool armed = true;\n"),
+    ("arm-standard-kms-vblank-in-begin", CRTC,
+     "			mtk_crtc->event_has_vblank_ref = vblank_ret == 0;\n",
+     "			mtk_crtc->event_has_vblank_ref = vblank_ret == 0;\n"
+     "			if (standard_kms)\n				mtk_crtc->pending_needs_vblank = true;\n"),
+    ("never-arm-standard-kms-vblank", CRTC,
+     "	armed = true;\n	if (standard_kms)\n		mtk_crtc_arm_std_kms_vblank(crtc);\n",
+     "	armed = true;\n"),
+    ("arm-vblank-for-legacy-hwc", CRTC,
+     "	armed = true;\n	if (standard_kms)\n		mtk_crtc_arm_std_kms_vblank(crtc);\n",
+     "	armed = true;\n	mtk_crtc_arm_std_kms_vblank(crtc);\n"),
+    ("reevaluate-standard-kms-before-arming", CRTC,
+     "	armed = true;\n	if (standard_kms)\n		mtk_crtc_arm_std_kms_vblank(crtc);\n",
+     "	armed = true;\n	if (mtk_crtc_is_standard_kms(crtc))\n		mtk_crtc_arm_std_kms_vblank(crtc);\n"),
+    ("reevaluate-standard-kms-mid-flush", CRTC,
+     "	if (!standard_kms) {\n		unsigned long flush_flags;\n",
+     "	if (!mtk_crtc_is_standard_kms(crtc)) {\n		unsigned long flush_flags;\n"),
+    ("reevaluate-standard-kms-on-flush-error", CRTC,
+     "	if (!armed && standard_kms)\n", "	if (!armed && mtk_crtc_is_standard_kms(crtc))\n"),
+    ("classify-standard-kms-after-skipped-frame", CRTC,
+     "	struct cmdq_pkt *cmdq_handle = state->cmdq_handle;\n"
+     "	const bool standard_kms = mtk_crtc_is_standard_kms(crtc);\n",
+     "	struct cmdq_pkt *cmdq_handle = state->cmdq_handle;\n"),
+    ("classify-before-lyeblob-list-mutex", CRTC,
+     "	mutex_lock(&mtk_drm->lyeblob_list_mutex);\n"
+     "	standard_kms = mtk_crtc_is_standard_kms(crtc);\n",
+     "	standard_kms = mtk_crtc_is_standard_kms(crtc);\n"
+     "	mutex_lock(&mtk_drm->lyeblob_list_mutex);\n"),
+    ("clear-vblank-ref-with-live-event", CRTC,
+     "			if (!mtk_crtc->event)\n				mtk_crtc->event_has_vblank_ref = false;\n",
+     "			mtk_crtc->event_has_vblank_ref = false;\n"),
+    ("arm-standard-kms-vblank-before-cmdq-submit", CRTC,
+     "#ifndef DRM_CMDQ_DISABLE\n#ifdef MTK_DRM_CMDQ_ASYNC\n"
+     "	ret = mtk_crtc_gce_flush(crtc, ddp_cmdq_cb, cb_data, cmdq_handle);\n",
+     "	if (standard_kms)\n		mtk_crtc_arm_std_kms_vblank(crtc);\n"
+     "#ifndef DRM_CMDQ_DISABLE\n#ifdef MTK_DRM_CMDQ_ASYNC\n"
+     "	ret = mtk_crtc_gce_flush(crtc, ddp_cmdq_cb, cb_data, cmdq_handle);\n"),
+    ("arm-standard-kms-vblank-without-event-lock", CRTC,
+     "	spin_lock_irqsave(&crtc->dev->event_lock, flags);\n"
+     "	if (mtk_crtc->event)\n		mtk_crtc->pending_needs_vblank = true;\n"
+     "	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);\n",
+     "	if (mtk_crtc->event)\n		mtk_crtc->pending_needs_vblank = true;\n"),
+    ("arm-standard-kms-vblank-without-event", CRTC,
+     "	if (mtk_crtc->event)\n		mtk_crtc->pending_needs_vblank = true;\n"
+     "	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);\n",
+     "	mtk_crtc->pending_needs_vblank = true;\n"
+     "	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);\n"),
+    ("warn-on-standard-kms", CRTC,
+     "		if (!standard_kms &&\n		    mtk_crtc_check_valid_commit(crtc, crtc_state) == false) {",
+     "		if (mtk_crtc_check_valid_commit(crtc, crtc_state) == false) {"),
+    ("hardcode-hrt-weight", CRTC,
+     "		if (standard_kms)\n			pan_disp_frame_weight =\n				mtk_crtc_std_kms_frame_weight(crtc);\n", ""),
+    ("unbounded-hrt-layer-count", CRTC,
+     "	for (i = 0; i < mtk_crtc->layer_nr && i < PRIMARY_OVL_PHY_LAYER_NR; i++) {\n",
+     "	for (i = 0; i < mtk_crtc->layer_nr; i++) {\n"),
+    ("zero-hrt-bandwidth", CRTC,
+     "	return active * 100;\n", "	return 4;\n"),
+    ("nonblock-without-inflight-guard", DRIVER,
+     "	if (mtk_atomic_event_pending(state) ||\n	    atomic_cmpxchg(&private->nonblock_inflight, 0, 1) != 0) {\n		drm_atomic_helper_unprepare_planes(drm, state);\n		return -EBUSY;\n	}\n\n",
+     ""),
+    ("nonblock-ignores-live-event", DRIVER,
+     "	if (mtk_atomic_event_pending(state) ||\n", "	if (false ||\n"),
+    ("nonblock-event-scan-skips-crtcs", DRIVER,
+     "		if (READ_ONCE(to_mtk_crtc(crtc)->event))\n			return true;\n", ""),
+    ("leak-planes-on-nonblock-busy", DRIVER,
+     "		drm_atomic_helper_unprepare_planes(drm, state);\n		return -EBUSY;\n",
+     "		return -EBUSY;\n"),
+    ("leak-inflight-on-alloc-failure", DRIVER,
+     "	if (!job) {\n		atomic_set_release(&private->nonblock_inflight, 0);\n		drm_atomic_helper_unprepare_planes(drm, state);\n		return -ENOMEM;\n	}\n",
+     "	if (!job)\n		return -ENOMEM;\n"),
+    ("leak-inflight-on-swap-failure", DRIVER,
+     "		kfree(job);\n		atomic_set_release(&private->nonblock_inflight, 0);\n		drm_atomic_helper_unprepare_planes(drm, state);\n		return ret;\n",
+     "		kfree(job);\n		return ret;\n"),
+    ("release-inflight-before-commit-completes", DRIVER,
+     "	mutex_unlock(&private->commit.lock);\n\n	atomic_set_release(&private->nonblock_inflight, 0);\n",
+     "	atomic_set_release(&private->nonblock_inflight, 0);\n	mutex_unlock(&private->commit.lock);\n"),
+    ("never-release-inflight", DRIVER,
+     "	mutex_unlock(&private->commit.lock);\n\n	atomic_set_release(&private->nonblock_inflight, 0);\n",
+     "	mutex_unlock(&private->commit.lock);\n"),
+    ("drop-nonblock-inflight-init", DRIVER,
+     "	atomic_set(&private->nonblock_inflight, 0);\n", ""),
+    ("nonblock-across-mode-idx-change", DRIVER,
+     "		if (to_mtk_crtc_state(old_crtc_state)->prop_val[CRTC_PROP_DISP_MODE_IDX] !=\n		    to_mtk_crtc_state(crtc_state)->prop_val[CRTC_PROP_DISP_MODE_IDX])\n			return false;\n",
+     ""),
+    ("leak-workqueue-on-probe-failure", DRIVER,
+     "err_wq:\n	if (private->nonblock_wq) {\n		destroy_workqueue(private->nonblock_wq);\n		private->nonblock_wq = NULL;\n	}\n	return ret;\n",
+     "	return ret;\n"),
+    ("destroy-workqueue-after-kms-deinit", DRIVER,
+     "	drm_dev_unregister(drm);\n\n	if (private->nonblock_wq) {\n		destroy_workqueue(private->nonblock_wq);\n		private->nonblock_wq = NULL;\n	}\n\n	mtk_drm_kms_deinit(drm);\n	drm_dev_put(drm);\n",
+     "	drm_dev_unregister(drm);\n	mtk_drm_kms_deinit(drm);\n	drm_dev_put(drm);\n\n	if (private->nonblock_wq) {\n		destroy_workqueue(private->nonblock_wq);\n		private->nonblock_wq = NULL;\n	}\n"),
+    ("plane-check-ignores-hwc-session", PLANE,
+     "	if (mtk_crtc_state_is_standard_kms(new_state->crtc, crtc_state)) {\n",
+     "	if (to_mtk_crtc_state(crtc_state)->prop_val[CRTC_PROP_LYE_IDX] == 0) {\n"),
+    ("ungate-plane-check", PLANE,
+     "	if (mtk_crtc_state_is_standard_kms(new_state->crtc, crtc_state)) {\n",
+     "	if (true) {\n"),
+    ("accept-plane-alpha-on-padded-format", PLANE,
+     "		if (new_state->alpha != DRM_BLEND_ALPHA_OPAQUE &&\n		    mtk_plane_format_padded_alpha(fb->format->format)) {\n",
+     "		if (false) {\n"),
+    ("padded-alpha-misses-bgrx", PLANE,
+     "	case DRM_FORMAT_BGRX8888:\n		return true;\n", "		return true;\n"),
+    ("warn-instead-of-rejecting-padded-alpha", PLANE,
+     "			       &fb->format->format);\n			return -EINVAL;\n",
+     "			       &fb->format->format);\n"),
+    ("pending-vblank-without-event-lock", CRTC,
+     "	if (!standard_kms) {\n		unsigned long flush_flags;\n\n		spin_lock_irqsave(&crtc->dev->event_lock, flush_flags);\n		if (mtk_crtc->event)\n			mtk_crtc->pending_needs_vblank = true;\n		spin_unlock_irqrestore(&crtc->dev->event_lock, flush_flags);\n	}\n",
+     "	if (mtk_crtc->event)\n		mtk_crtc->pending_needs_vblank = true;\n"),
+    ("arm-standard-kms-vblank-twice", CRTC,
+     "	if (!standard_kms) {\n		unsigned long flush_flags;\n",
+     "	if (true) {\n		unsigned long flush_flags;\n"),
+    ("nonblock-fields-mid-private-struct", DRIVER_H,
+     "	unsigned int seg_id;\n\n	struct workqueue_struct *nonblock_wq;\n	atomic_t nonblock_inflight;\n	struct drm_file *mtk_hwc_file;\n};",
+     "	struct workqueue_struct *nonblock_wq;\n	atomic_t nonblock_inflight;\n	struct drm_file *mtk_hwc_file;\n	unsigned int seg_id;\n};"),
+    ("hwc-session-owner-mid-private-struct", DRIVER_H,
+     "	atomic_t nonblock_inflight;\n	struct drm_file *mtk_hwc_file;\n};",
+     "	struct drm_file *mtk_hwc_file;\n	atomic_t nonblock_inflight;\n};"),
+    ("event-fields-mid-crtc-struct", CRTC_H,
+     "	bool resume_frame;\n	unsigned int hwvsync_en;\n	struct drm_file *hwvsync_owner;\n	bool event_has_vblank_ref;\n	wait_queue_head_t event_wq;\n};",
+     "	bool event_has_vblank_ref;\n	wait_queue_head_t event_wq;\n	bool resume_frame;\n	unsigned int hwvsync_en;\n	struct drm_file *hwvsync_owner;\n};"),
+    ("mode-idx-mid-crtc-state-struct", CRTC_H,
+     "	bool doze_changed;\n	bool mode_idx_set;\n};",
+     "	bool mode_idx_set;\n	bool doze_changed;\n};"),
+)
+
+
+PRESERVED = (
+    (DRIVER, "mtk_atomic_complete", (
+        "if (mtk_atomic_skip_config(state)) {",
+        "drm_atomic_helper_commit_modeset_disables(drm, state);",
+        "drm_atomic_helper_commit_modeset_enables(drm, state);")),
+    (DRIVER, "mtk_atomic_commit", (
+        "flush_work(&private->commit.work);",
+        "ret = drm_atomic_helper_swap_state(state, 0);",
+        "mtk_atomic_complete(private, state);")),
+    (PLANE, "mtk_plane_atomic_update", (
+        "for (i = 0; i < PLANE_PROP_MAX; i++)\n\t\tstate->pending.prop_val[i] = state->prop_val[i];",
+        "wmb(); /* Make sure the above parameters are set before update */",
+        "state->pending.dirty = true;")),
+    (PLANE, "mtk_plane_atomic_check", (
+        "if (mtk_crtc->res_switch && (drm_crtc_index(new_state->crtc) == 0)) {",
+        "return drm_atomic_helper_check_plane_state(")),
+    (CRTC, "mtk_drm_crtc_plane_update", (
+        "comp = mtk_crtc_get_plane_comp(crtc, plane_state);\n\t\t\tif (comp)\n\t\t\t\tmtk_ddp_comp_layer_config(comp, plane_index, plane_state,",
+        "if (mtk_crtc->is_dual_pipe) {")),
+    (CRTC, "mtk_drm_crtc_plane_disable", (
+        "if (comp_state->comp_id) {",
+        "if (!state->crtc && comp) {",
+        "mtk_ddp_comp_layer_off(comp, plane->index, 0, cmdq_handle);")),
+    (CRTC, "mtk_drm_crtc_atomic_begin", (
+        "mtk_crtc->event = state->base.event;",
+        "state->base.event = NULL;",
+        "DRM_ERROR(\"new event while there is still a pending event\\n\");")),
+    (CRTC, "mtk_crtc_update_ddp_state", (
+        "mtk_crtc_update_hrt_state(crtc, lyeblob_ids->frame_weight,",
+        "mtk_crtc_update_hrt_state(crtc, pan_disp_frame_weight, NULL,")),
+    (CRTC, "mtk_drm_crtc_mode_check", (
+        "if (mtk_crtc->res_switch || mtk_crtc->skip_unnecessary_switch) {",
+        "copy_drm_disp_mode(mode, &new_state->mode);")),
+)
+
+
+def definition(source, name):
+    pattern = r"^(?:[A-Za-z_][\w \t\*]*?\b)?" + re.escape(name) + r"\s*\("
+    for match in re.finditer(pattern, source, re.M):
+        cursor = source.index("(", match.start())
+        depth = 1
+        cursor += 1
+        while depth:
+            depth += (source[cursor] == "(") - (source[cursor] == ")")
+            cursor += 1
+        while source[cursor] in " \t\n":
+            cursor += 1
+        if source[cursor] == "{":
+            return match.start(), cursor
+    raise ValueError("missing function: " + name)
+
+
+def function(source, name):
+    start, opening = definition(source, name)
+    depth = 1
+    end = opening + 1
+    while depth:
+        depth += (source[end] == "{") - (source[end] == "}")
+        end += 1
+    return source[start:end]
+
+
+def structure(source, name):
+    match = re.search(r"^" + re.escape(name) + r" \{", source, re.M)
+    if not match:
+        raise ValueError("missing structure: " + name)
+    opening = source.index("{", match.start())
+    depth = 1
+    end = opening + 1
+    while depth:
+        depth += (source[end] == "{") - (source[end] == "}")
+        end += 1
+    return source[match.start():end]
+
+
+def strip_comments(text):
+    return re.sub(r"//[^\n]*", " ", re.sub(r"/\*.*?\*/", " ", text, flags=re.S))
+
+
+def check_invariants(sources):
+    for name, target, snippets in REQUIRED:
+        body = function(sources[name], target)
+        for snippet in snippets:
+            if snippet not in body:
+                raise ValueError(f"{name}:{target} lost invariant: {snippet.strip()}")
+    for name, target, field in HEADER_FIELDS:
+        if field not in structure(sources[name], target):
+            raise ValueError(f"{name}:{target} lost field: {field}")
+    for name, target, tail in HEADER_TAILS:
+        if not structure(sources[name], target).endswith(tail):
+            raise ValueError(f"{name}:{target} does not keep the mindone fields at its end")
+    for name, target, sequence in ORDERED:
+        body = function(sources[name], target)
+        position = -1
+        for snippet in sequence:
+            if snippet not in body:
+                raise ValueError(f"{name}:{target} lost ordered step: {snippet.strip()}")
+            found = body.index(snippet)
+            if found <= position:
+                raise ValueError(f"{name}:{target} out of order at: {snippet.strip()}")
+            position = found
+    for name, target, snippet, expected in SINGLE:
+        body = strip_comments(function(sources[name], target))
+        if body.count(snippet) != expected:
+            raise ValueError(f"{name}:{target} expects {expected} x {snippet}, found {body.count(snippet)}")
+    blend = re.search(r"#define MTK_DRM_STD_KMS_BLEND_MODES(.*?)\n\n", sources[PLANE], re.S)
+    if not blend:
+        raise ValueError("missing MTK_DRM_STD_KMS_BLEND_MODES")
+    for mode in ("DRM_MODE_BLEND_PIXEL_NONE", "DRM_MODE_BLEND_PREMULTI", "DRM_MODE_BLEND_COVERAGE"):
+        if "BIT(" + mode + ")" not in blend.group(1):
+            raise ValueError("blend mode mask lost " + mode)
+    if not re.search(r"^#define MTK_CRTC_EVENT_DRAIN_MS \d+U$", sources[CRTC], re.M):
+        raise ValueError("missing bounded MTK_CRTC_EVENT_DRAIN_MS")
+    table = re.search(r"mtk_crtc_hwc_props\[\] = \{(.*?)\n\};", sources[CRTC], re.S)
+    if not table:
+        raise ValueError("missing mtk_crtc_hwc_props table")
+    classified = re.findall(r"\n\t(CRTC_PROP_\w+),", table.group(1))
+    for prop in HWC_METADATA_PROPS:
+        if prop not in classified:
+            raise ValueError("MTK HWC metadata property not classified: " + prop)
+    for prop in ("CRTC_PROP_DISP_MODE_IDX", "CRTC_PROP_COLOR_TRANSFORM",
+                 "CRTC_PROP_HBM_ENABLE", "CRTC_PROP_HDR_ENABLE",
+                 "CRTC_PROP_DYNAMIC_WCG_OFF", "CRTC_PROP_WCG_BY_COLOR_MODE",
+                 "CRTC_PROP_AOSP_CCORR_LINEAR"):
+        if prop in classified:
+            raise ValueError("standard-KMS property misread as MTK HWC: " + prop)
+    legacy = (
+        (PLANE, "mtk_plane_atomic_update", "mtk_plane_apply_standard_blending"),
+        (PLANE, "mtk_plane_atomic_check", "PRIMARY_OVL_PHY_LAYER_NR"),
+        (PLANE, "mtk_plane_atomic_check", "DRM_MODE_BLEND_PIXEL_NONE"),
+        (PLANE, "mtk_plane_duplicate_state", "memset(&state->comp_state"),
+        (CRTC, "mtk_drm_crtc_plane_update", "mtk_crtc_std_kms_ovl"),
+        (CRTC, "mtk_drm_crtc_plane_disable", "mtk_crtc_std_kms_ovl"),
+        (CRTC, "mtk_crtc_std_kms_drop_comp_state", "plane_state->comp_state.comp_id = 0;"),
+        (CRTC, "mtk_crtc_update_ddp_state", "mtk_crtc_std_kms_frame_weight"),
+        (CRTC, "mtk_drm_crtc_atomic_flush",
+         "mtk_crtc_flush_pending_event(crtc, crtc_state);\n#ifdef DRM_CMDQ_DISABLE"),
+        (CRTC, "mtk_drm_crtc_atomic_flush", "mtk_crtc_arm_std_kms_vblank"),
+        (CRTC, "mtk_drm_crtc_mode_check", "new_state->mode_changed = false;"),
+        (DRIVER, "mtk_atomic_commit", "mtk_atomic_wait_for_fences(drm, state, true)"),
+        (DRIVER, "mtk_atomic_commit", "mtk_atomic_commit_nonblock(drm, state)"),
+    )
+    for name, target, marker in legacy:
+        body = function(sources[name], target)
+        head = body[:body.index(marker)]
+        if max(head.rfind(gate) for gate in STD_KMS_GATES) < 0:
+            raise ValueError(f"{name}:{target} applies {marker} without a standard-KMS gate")
+    for name, target, snippets in PRESERVED:
+        body = function(sources[name], target)
+        for snippet in snippets:
+            if snippet not in body:
+                raise ValueError(f"{name}:{target} changed the proprietary-HWC path: {snippet.strip()}")
+
+
+def canonical_header(directory, header, text):
+    allowed = HEADER_EXCEPTIONS.get((directory, header))
+    if allowed and allowed[0] in text:
+        return text.replace(allowed[0], allowed[1], 1)
+    return text
+
+
+def read_header_copies(modules):
+    copies = {}
+    for directory in HEADER_COPIES:
+        for header in HEADERS:
+            path = modules / directory / header
+            if not path.is_file():
+                raise ValueError(f"missing header copy: {directory}/{header}")
+            copies[(directory, header)] = path.read_text()
+    return copies
+
+
+def check_header_sync(copies):
+    reference = HEADER_COPIES[0]
+    for header in HEADERS:
+        base = canonical_header(reference, header, copies[(reference, header)])
+        for directory in HEADER_COPIES[1:]:
+            if canonical_header(directory, header, copies[(directory, header)]) != base:
+                raise ValueError(
+                    f"header drift: {directory}/{header} differs from {reference}/{header}")
+    for header, target, tail in HEADER_TAILS:
+        for directory in HEADER_COPIES:
+            if not structure(copies[(directory, header)], target).endswith(tail):
+                raise ValueError(
+                    f"{directory}/{header}:{target} does not keep the mindone fields at its end")
+
+
+def check_symbols(symvers, sources, headers):
+    exported = set()
+    for line in symvers.read_text(errors="replace").split("\n"):
+        fields = line.split("\t")
+        if len(fields) >= 2:
+            exported.add(fields[1])
+    for name in KMI:
+        if name not in exported:
+            raise ValueError("GKI symbol missing from vmlinux.symvers: " + name)
+    print("PASS %d required KMI symbols present in %s" % (len(KMI), symvers.parent.name))
+    if headers is None:
+        print("SKIP module-wide KMI scan: no include/drm in any known kernel tree")
+        return
+    text = "\n".join(path.read_text(errors="replace") for path in headers)
+    inline = set(re.findall(r"static\s+(?:__always_)?inline\b[^;{()]*?\b([a-z_]\w*)\s*\(", text, re.S))
+    macro = set(re.findall(r"^#\s*define\s+([A-Za-z_]\w*)", text, re.M))
+    used, defined = set(), set()
+    for path in sources:
+        body = path.read_text(errors="replace")
+        defined |= set(re.findall(r"^(?:static\s+)?[A-Za-z_][\w \t\*]*?\b((?:__)?(?:drm|dma_fence)_[a-z0-9_]+)\s*\(", body, re.M))
+        used |= set(re.findall(r"\b((?:__)?(?:drm|dma_fence)_[a-z0-9_]+)\s*\(", strip_comments(body)))
+    unresolved = sorted(name for name in used
+                        if name not in exported and name not in defined
+                        and name not in inline and name not in macro)
+    if unresolved:
+        raise ValueError("unresolved GKI symbols: " + ", ".join(unresolved))
+    print("PASS %d DRM/fence symbols used by mediatek_drm_v2 resolve against the prebuilt GKI" % len(used))
+
+
+def find_symvers(tree):
+    for root in (tree / "gki-prebuilt", tree.parent / "gki-prebuilt"):
+        if root.is_dir():
+            found = sorted(root.glob("android17-6.18-*/*/vmlinux.symvers"))
+            if found:
+                return found[-1]
+    return None
+
+
+def find_kernel(tree):
+    for root in (tree, tree / "ack-6.18", tree.parent / "ack-6.18"):
+        if (root / "include/drm").is_dir():
+            return root
+    return None
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Require standard DRM atomic KMS compliance in mediatek_drm_v2 without changing proprietary-HWC behaviour")
+    parser.add_argument("kernel_tree", type=Path)
+    parser.add_argument("--symvers", type=Path)
+    args = parser.parse_args()
+    modules = args.kernel_tree / "mindone/modules"
+    base = modules / "mediatek_drm_v2"
+    sources = {name: (base / name).read_text() for name in SOURCES + HEADERS}
+    check_invariants(sources)
+    copies = read_header_copies(modules)
+    check_header_sync(copies)
+    print("PASS %d shared DRM headers identical across %d module copies" % (
+        len(HEADERS), len(HEADER_COPIES)))
+    drifted = 0
+    for name, directory, header, before, after in HEADER_SYNC_MUTATIONS:
+        if copies[(directory, header)].count(before) != 1:
+            raise ValueError("ambiguous header drift: " + name)
+        mutated = dict(copies)
+        mutated[(directory, header)] = copies[(directory, header)].replace(before, after, 1)
+        try:
+            check_header_sync(mutated)
+        except ValueError as error:
+            print("PASS rejected %s: %s" % (name, error))
+            drifted += 1
+            continue
+        raise RuntimeError("header drift accepted: " + name)
+    print("PASS rejected all %d shared-header drifts" % drifted)
+    print("PASS %d standard-KMS invariants, %d ordering constraints and %d occurrence counts" % (
+        sum(len(entry[2]) for entry in REQUIRED) + len(HEADER_FIELDS),
+        sum(len(entry[2]) for entry in ORDERED), len(SINGLE)))
+    rejected = 0
+    for name, target, before, after in MUTATIONS:
+        if sources[target].count(before) != 1:
+            raise ValueError("ambiguous mutation: " + name)
+        mutated = dict(sources)
+        mutated[target] = sources[target].replace(before, after, 1)
+        try:
+            check_invariants(mutated)
+        except ValueError as error:
+            print("PASS rejected %s: %s" % (name, error))
+            rejected += 1
+            continue
+        raise RuntimeError("mutation accepted: " + name)
+    print("PASS rejected all %d standard-KMS mutations" % rejected)
+    symvers = args.symvers or find_symvers(args.kernel_tree.resolve())
+    if symvers is None or not symvers.exists():
+        raise ValueError("no prebuilt GKI vmlinux.symvers under gki-prebuilt/android17-6.18-*/*/; pass --symvers")
+    headers = None
+    kernel = find_kernel(args.kernel_tree.resolve())
+    if kernel is not None:
+        headers = sorted(path for directory in ("include/drm", "include/linux", "include/uapi/drm")
+                         for path in (kernel / directory).rglob("*.h"))
+    check_symbols(symvers, sorted(base.rglob("*.c")), headers)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

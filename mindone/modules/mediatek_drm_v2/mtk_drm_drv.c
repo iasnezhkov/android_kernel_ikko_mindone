@@ -28,6 +28,7 @@
 #include <linux/kmemleak.h>
 #include <uapi/linux/sched/types.h>
 #include <drm/drm_auth.h>
+#include <drm/drm_file.h>
 #include <drm/drm_print.h>
 
 #include <drm/drm_ioctl.h>
@@ -304,6 +305,12 @@ static void __attribute__((unused)) mtk_atomic_schedule(struct mtk_drm_private *
 	schedule_work(&private->commit.work);
 }
 
+struct mtk_atomic_nonblock {
+	struct work_struct work;
+	struct mtk_drm_private *private;
+	struct drm_atomic_state *state;
+};
+
 static bool mtk_atomic_skip_config(struct drm_atomic_state *state)
 {
 	struct drm_crtc *crtc;
@@ -322,14 +329,34 @@ static bool mtk_atomic_skip_config(struct drm_atomic_state *state)
 	return false;
 }
 
-static void mtk_atomic_wait_for_fences(struct drm_atomic_state *state)
+static bool mtk_atomic_is_standard_kms(struct drm_atomic_state *state)
+{
+	struct drm_crtc *crtc;
+	struct drm_crtc_state *crtc_state;
+	int i;
+
+	for_each_new_crtc_in_state(state, crtc, crtc_state, i)
+		if (mtk_crtc_state_has_hwc_metadata(crtc, crtc_state))
+			return false;
+
+	return true;
+}
+
+static int mtk_atomic_wait_for_fences(struct drm_device *drm,
+				      struct drm_atomic_state *state,
+				      bool pre_lock)
 {
 	struct drm_plane *plane;
 	struct drm_plane_state *plane_state;
 	int i;
 
+	if (pre_lock)
+		return drm_atomic_helper_wait_for_fences(drm, state, true);
+
 	for_each_old_plane_in_state(state, plane, plane_state, i)
 		mtk_fb_wait(plane->state->fb);
+
+	return 0;
 }
 
 #define UNIT 32768
@@ -1497,7 +1524,7 @@ static void mtk_atomic_complete(struct mtk_drm_private *private,
 			DRM_PLANE_COMMIT_ACTIVE_ONLY);
 		return;
 	}
-	mtk_atomic_wait_for_fences(state);
+	mtk_atomic_wait_for_fences(drm, state, false);
 
 	/*
 	 * Mediatek drm supports runtime PM, so plane registers cannot be
@@ -1595,6 +1622,135 @@ static int mtk_atomic_check(struct drm_device *dev,
 	return ret;
 }
 
+static void mtk_atomic_wait_for_events(struct drm_atomic_state *state)
+{
+	struct drm_crtc *crtc;
+	struct drm_crtc_state *crtc_state;
+	int i;
+
+	for_each_new_crtc_in_state(state, crtc, crtc_state, i)
+		mtk_drm_crtc_wait_event_drain(crtc);
+}
+
+static bool mtk_atomic_nonblock_ready(struct drm_atomic_state *state)
+{
+	struct drm_crtc *crtc;
+	struct drm_crtc_state *old_crtc_state, *crtc_state;
+	int i, count = 0;
+
+	for_each_oldnew_crtc_in_state(state, crtc, old_crtc_state, crtc_state, i) {
+		if (drm_crtc_index(crtc) != 0)
+			return false;
+		if (to_mtk_crtc(crtc)->is_dual_pipe)
+			return false;
+		if (!mtk_crtc_state_is_standard_kms(crtc, crtc_state))
+			return false;
+		if (crtc_state->mode_changed || crtc_state->active_changed ||
+		    crtc_state->connectors_changed)
+			return false;
+		if (to_mtk_crtc_state(old_crtc_state)->prop_val[CRTC_PROP_DISP_MODE_IDX] !=
+		    to_mtk_crtc_state(crtc_state)->prop_val[CRTC_PROP_DISP_MODE_IDX])
+			return false;
+		count++;
+	}
+
+	return count == 1;
+}
+
+static bool mtk_atomic_event_pending(struct drm_atomic_state *state)
+{
+	struct drm_crtc *crtc;
+	struct drm_crtc_state *crtc_state;
+	int i;
+
+	for_each_new_crtc_in_state(state, crtc, crtc_state, i)
+		if (READ_ONCE(to_mtk_crtc(crtc)->event))
+			return true;
+
+	return false;
+}
+
+static void mtk_atomic_nonblock_work(struct work_struct *work)
+{
+	struct mtk_atomic_nonblock *job =
+		container_of(work, struct mtk_atomic_nonblock, work);
+	struct mtk_drm_private *private = job->private;
+	struct drm_atomic_state *state = job->state;
+	struct drm_device *drm = state->dev;
+	struct mtk_drm_crtc *mtk_crtc;
+	uint32_t crtc_mask;
+	int i, ret;
+
+	ret = drm_atomic_helper_wait_for_fences(drm, state, false);
+	if (ret)
+		DDPPR_ERR("%s out-fence wait failed %d\n", __func__, ret);
+
+	mtk_atomic_wait_for_events(state);
+
+	mutex_lock(&private->commit.lock);
+	crtc_mask = mtk_atomic_crtc_mask(drm, state);
+	for (i = 0; i < MAX_CRTC; i++) {
+		if (!(crtc_mask >> i & 0x1))
+			continue;
+		mtk_crtc = to_mtk_crtc(private->crtc[i]);
+		DDP_MUTEX_LOCK_NESTED(&mtk_crtc->lock, i, __func__, __LINE__);
+	}
+
+	drm_atomic_state_get(state);
+	mtk_atomic_complete(private, state);
+
+	for (i = MAX_CRTC - 1; i >= 0; i--) {
+		if (!(crtc_mask >> i & 0x1))
+			continue;
+		mtk_crtc = to_mtk_crtc(private->crtc[i]);
+		DDP_MUTEX_UNLOCK_NESTED(&mtk_crtc->lock, i, __func__, __LINE__);
+	}
+	mutex_unlock(&private->commit.lock);
+
+	atomic_set_release(&private->nonblock_inflight, 0);
+
+	drm_atomic_state_put(state);
+	kfree(job);
+}
+
+static int mtk_atomic_commit_nonblock(struct drm_device *drm,
+				      struct drm_atomic_state *state)
+{
+	struct mtk_drm_private *private = drm->dev_private;
+	struct mtk_atomic_nonblock *job;
+	int ret;
+
+	if (mtk_atomic_event_pending(state) ||
+	    atomic_cmpxchg(&private->nonblock_inflight, 0, 1) != 0) {
+		drm_atomic_helper_unprepare_planes(drm, state);
+		return -EBUSY;
+	}
+
+	job = kzalloc(sizeof(*job), GFP_KERNEL);
+	if (!job) {
+		atomic_set_release(&private->nonblock_inflight, 0);
+		drm_atomic_helper_unprepare_planes(drm, state);
+		return -ENOMEM;
+	}
+
+	ret = drm_atomic_helper_swap_state(state, true);
+	if (ret) {
+		DDPPR_ERR("%s swap state failed %d\n", __func__, ret);
+		kfree(job);
+		atomic_set_release(&private->nonblock_inflight, 0);
+		drm_atomic_helper_unprepare_planes(drm, state);
+		return ret;
+	}
+
+	job->private = private;
+	job->state = state;
+	INIT_WORK(&job->work, mtk_atomic_nonblock_work);
+	drm_atomic_state_get(state);
+	queue_work(private->nonblock_wq, &job->work);
+
+	return 0;
+}
+
 static int mtk_atomic_commit(struct drm_device *drm,
 			     struct drm_atomic_state *state, bool async)
 {
@@ -1602,6 +1758,7 @@ static int mtk_atomic_commit(struct drm_device *drm,
 	uint32_t crtc_mask;
 	struct drm_crtc *crtc;
 	struct mtk_drm_crtc *mtk_crtc;
+	bool standard_kms;
 	int ret, i = 0;
 	int index;
 
@@ -1610,6 +1767,29 @@ static int mtk_atomic_commit(struct drm_device *drm,
 	if (ret) {
 		return ret;
 	}
+
+	standard_kms = mtk_atomic_is_standard_kms(state);
+
+	if (async && standard_kms && private->nonblock_wq &&
+	    mtk_atomic_nonblock_ready(state)) {
+		DDP_PROFILE("[PROFILE] %s nonblock\n", __func__);
+		return mtk_atomic_commit_nonblock(drm, state);
+	}
+
+	if (standard_kms) {
+		ret = mtk_atomic_wait_for_fences(drm, state, true);
+		if (ret) {
+			DDPPR_ERR("%s in-fence wait failed %d\n", __func__, ret);
+			drm_atomic_helper_unprepare_planes(drm, state);
+			return ret;
+		}
+	}
+
+	if (private->nonblock_wq)
+		flush_workqueue(private->nonblock_wq);
+
+	if (standard_kms)
+		mtk_atomic_wait_for_events(state);
 
 	mutex_lock(&private->commit.lock);
 	flush_work(&private->commit.work);
@@ -5143,9 +5323,55 @@ static int mtk_drm_ioctl_mml_ctrl(struct drm_device *dev, void *data,
 	}
 }
 
+void mtk_drm_mark_hwc_session_locked(struct drm_device *dev,
+				     struct drm_file *file_priv,
+				     bool is_master)
+{
+	struct mtk_drm_private *private;
+	bool claimed = false;
+
+	if (IS_ERR_OR_NULL(dev) || IS_ERR_OR_NULL(file_priv))
+		return;
+
+	if (!drm_is_primary_client(file_priv))
+		return;
+
+	private = dev->dev_private;
+	if (IS_ERR_OR_NULL(private))
+		return;
+
+	lockdep_assert_held(&private->lyeblob_list_mutex);
+
+	if (file_priv && (private->mtk_hwc_file == NULL ||
+			  private->mtk_hwc_file == file_priv ||
+			  is_master)) {
+		claimed = private->mtk_hwc_file != file_priv;
+		smp_store_release(&private->mtk_hwc_file, file_priv);
+	}
+
+	if (claimed)
+		DDPMSG("%s: MTK HWC session owner %p\n", __func__, file_priv);
+}
+
 static void mtk_drm_postclose(struct drm_device *dev, struct drm_file *file_priv)
 {
 	struct drm_crtc *crtc;
+	struct mtk_drm_private *private = dev->dev_private;
+	bool released = false;
+
+	if (!IS_ERR_OR_NULL(private)) {
+		mutex_lock(&private->lyeblob_list_mutex);
+		if (private->mtk_hwc_file == file_priv) {
+			mtk_crtc_drop_hwc_lyeblobs_locked(private->crtc[0]);
+			smp_store_release(&private->mtk_hwc_file, NULL);
+			released = true;
+		}
+		mutex_unlock(&private->lyeblob_list_mutex);
+	}
+
+	if (released)
+		DDPMSG("%s: MTK HWC session owner %p released\n",
+			__func__, file_priv);
 
 	drm_for_each_crtc(crtc, dev) {
 		struct mtk_drm_crtc *mtk_crtc = to_mtk_crtc(crtc);
@@ -5663,6 +5889,7 @@ static int mtk_drm_kms_init(struct drm_device *drm)
 	INIT_WORK(&private->unreference.work, mtk_unreference_work);
 	INIT_LIST_HEAD(&private->unreference.list);
 	INIT_LIST_HEAD(&private->lyeblob_head);
+	WRITE_ONCE(private->mtk_hwc_file, NULL);
 	spin_lock_init(&private->unreference.lock);
 	mutex_init(&private->commit.lock);
 	mutex_init(&private->lyeblob_list_mutex);
@@ -6904,6 +7131,12 @@ static int mtk_drm_probe(struct platform_device *pdev)
 
 	mutex_init(&private->commit.lock);
 	INIT_WORK(&private->commit.work, mtk_atomic_work);
+	private->nonblock_wq = alloc_ordered_workqueue("mtk_drm_nonblock",
+						      WQ_MEM_RECLAIM);
+	if (!private->nonblock_wq)
+		DDPPR_ERR("%s: no nonblock workqueue, commits stay blocking\n",
+			__func__);
+	atomic_set(&private->nonblock_inflight, 0);
 
 	mtk_drm_helper_init(dev, &private->helper_opt);
 
@@ -6942,7 +7175,7 @@ static int mtk_drm_probe(struct platform_device *pdev)
 		ret = PTR_ERR(private->config_regs);
 		dev_err(dev, "Failed to ioremap mmsys-config resource: %d\n",
 			ret);
-		return ret;
+		goto err_wq;
 	}
 	private->config_regs_pa = mem->start;
 
@@ -6956,7 +7189,7 @@ static int mtk_drm_probe(struct platform_device *pdev)
 			ret = PTR_ERR(private->side_config_regs);
 			dev_err(dev, "Failed to ioremap mmsys-config resource: %d\n",
 				ret);
-			return ret;
+			goto err_wq;
 		}
 		private->side_config_regs_pa = mem->start;
 	}
@@ -6993,7 +7226,8 @@ SKIP_SIDE_DISP:
 				dev_err(dev, "Waiting for infra-ao-mem device %s\n",
 					private->mutex_node->full_name);
 				of_node_put(infra_node);
-				return -EPROBE_DEFER;
+				ret = -EPROBE_DEFER;
+				goto err_wq;
 			}
 			infra_dev = get_device(&infra_pdev->dev);
 			infra_mem = platform_get_resource(infra_pdev, IORESOURCE_MEM, 0);
@@ -7168,6 +7402,11 @@ err_node:
 	of_node_put(private->mutex_node);
 	for (i = 0; i < DDP_COMPONENT_ID_MAX; i++)
 		of_node_put(private->comp_node[i]);
+err_wq:
+	if (private->nonblock_wq) {
+		destroy_workqueue(private->nonblock_wq);
+		private->nonblock_wq = NULL;
+	}
 	return ret;
 }
 
@@ -7189,6 +7428,12 @@ static void mtk_drm_remove(struct platform_device *pdev)
 	int i;
 
 	drm_dev_unregister(drm);
+
+	if (private->nonblock_wq) {
+		destroy_workqueue(private->nonblock_wq);
+		private->nonblock_wq = NULL;
+	}
+
 	mtk_drm_kms_deinit(drm);
 	drm_dev_put(drm);
 

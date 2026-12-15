@@ -53,6 +53,10 @@
 	status = "disabled";
 };
 
+&camera_main_ois {
+	status = "okay";
+};
+
 &{/} {
 	mindone_vcamio_reg: regulator-vcamio {
 		compatible = "regulator-fixed";
@@ -129,13 +133,13 @@
 		reset-gpios = <&pio 15 GPIO_ACTIVE_HIGH>;
 		vcama-gpios = <&pio 19 GPIO_ACTIVE_HIGH>;
 		vcamd-gpios = <&pio 21 GPIO_ACTIVE_HIGH>;
-		vcama1-supply = <&mt6358_vcama1_reg>;
 		vcamio-supply = <&mindone_vcamio_reg>;
 		vcamaf-supply = <&mindone_vcamaf_reg>;
 		orientation = <1>;
 		rotation = <0>;
 		lens-focus = <&mindone_dw9800w>;
 		flash-leds = <&mindone_flash>;
+		mindone,ois = <&camera_main_ois>;
 		nvmem-cells = <&imx766_otp_valid>, <&imx766_qsc>;
 		nvmem-cell-names = "otp_valid", "qsc";
 		status = "okay";
@@ -237,14 +241,18 @@
 			clocks = <&camsys_main_clk CLK_CAM_M_CAM>,
 				 <&camsys_main_clk CLK_CAM_M_CAMTG>,
 				 <&camsys_main_clk CLK_CAM_M_CAMSV1>,
+				 <&camsys_main_clk CLK_CAM_M_CAMSV2>,
+				 <&camsys_main_clk CLK_CAM_M_CAMSV3>,
 				 <&camsys_main_clk CLK_CAM_M_LARB13>,
+				 <&camsys_main_clk CLK_CAM_M_LARB14>,
 				 <&camsys_main_clk CLK_CAM_M_SENINF>,
 				 <&camsys_main_clk CLK_CAM_M_CAM2MM_GALS>,
 				 <&topckgen_clk CLK_TOP_CAMTM_SEL>,
 				 <&camsys_rawa_clk CLK_CAM_RA_LARBX>,
 				 <&camsys_rawa_clk CLK_CAM_RA_CAM>,
 				 <&camsys_rawa_clk CLK_CAM_RA_CAMTG>;
-			clock-names = "cam", "camtg", "camsv1", "larb13",
+			clock-names = "cam", "camtg", "camsv1", "camsv2",
+				      "camsv3", "larb13", "larb14",
 				      "seninf", "cam2mm_gals", "camtm",
 				      "rawa_larbx", "rawa_cam", "rawa_camtg";
 			status = "okay";

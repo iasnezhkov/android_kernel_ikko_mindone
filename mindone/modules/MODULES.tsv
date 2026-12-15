@@ -58,6 +58,7 @@ flashlights-dummy-gpio	flashlights-dummy-gpio.ko	ddk	yes	vendor_dlkm	flashlights
 ged	ged.ko	ddk	yes	vendor_dlkm	ged
 gps_drv_stp	gps_drv_stp.ko	ddk	yes	vendor_dlkm	gps_drv_stp
 gps_pwr	gps_pwr.ko	ddk	yes	vendor_dlkm	gps_pwr
+gpu_sched	gpu-sched.ko	ddk	no	-	panfrost_mt6789
 gz_ipc_mod	gz_ipc_mod.ko	ddk	yes	vendor_dlkm	gz_ipc_mod
 gz_irq_mod	gz_irq_mod.ko	ddk	yes	vendor_dlkm	gz_irq_mod
 gz_main_mod	gz_main_mod.ko	ddk	yes	vendor_dlkm	gz_main_mod
@@ -155,6 +156,7 @@ mtk_pm_domains_ack	mtk-pm-domains.ko	ddk	yes	vendor_dlkm,recovery	mtk_pm_domains
 mtk_pmic_keys	mtk_pmic_keys.ko	ddk	yes	vendor_dlkm,recovery	mtk_pmic_keys
 mtk_pmic_wrap_ack	mtk-pmic-wrap.ko	ddk	yes	vendor_boot,recovery	mtk_pmic_wrap_ack
 mtk_qos	mtk_qos.ko	ddk	yes	vendor_dlkm	mtk_qos
+mtk_regulator_coupler_mt6789	mtk_regulator_coupler_mt6789.ko	ddk	no	-	mtk_regulator_coupler_mt6789
 mtk_rpmsg_mbox	mtk_rpmsg_mbox.ko	ddk	yes	vendor_dlkm,recovery	mtk_rpmsg_mbox
 mtk_scp_vow	mtk_scp_vow.ko	ddk	yes	vendor_dlkm	mtk_scp_vow
 mtk_sec_heap	mtk_sec_heap.ko	ddk	yes	vendor_dlkm	mtk_sec_heap
@@ -177,6 +179,7 @@ nvmem_mtk_devinfo	nvmem_mtk_devinfo.ko	ddk	yes	vendor_boot,recovery	nvmem_mtk_de
 ois_mindone	ois_mindone.ko	ddk	yes	vendor_dlkm	ois_mindone
 panel-sd5302h-fhd1240-dsi-vdo-amoled-ocp2133	panel-sd5302h-fhd1240-dsi-vdo-amoled-ocp2133.ko	ddk	yes	vendor_dlkm,recovery	panel_control,panel_sd5302h_fhd1240_dsi_vdo_amoled_ocp2133_61
 panel_ch13721c_fhd_dsi_vdo_amoled_ocp2133	panel_ch13721c_fhd_dsi_vdo_amoled_ocp2133.ko	ddk	yes	vendor_dlkm,recovery	panel_ch13721c_fhd_dsi_vdo_amoled_ocp2133,panel_control
+panfrost_mt6789	panfrost_mt6789.ko	ddk	no	-	panfrost_mt6789
 phy-generic	phy-generic.ko	in-tree	yes	vendor_dlkm,recovery	-
 phy_mtk_tphy	phy_mtk_tphy.ko	ddk	yes	vendor_dlkm,recovery	phy_mtk_tphy
 pinctrl-mtk-common-v2	pinctrl-mtk-common-v2.ko	in-tree	yes	vendor_boot,recovery	-

@@ -189,6 +189,10 @@ struct mtk_drm_private {
 	wait_queue_head_t signal_mml_job_done_wq;
 
 	unsigned int seg_id;
+
+	struct workqueue_struct *nonblock_wq;
+	atomic_t nonblock_inflight;
+	struct drm_file *mtk_hwc_file;
 };
 
 struct mtk_drm_property {
@@ -310,8 +314,10 @@ extern struct platform_driver mtk_disp_cm_driver;
 extern struct platform_driver mtk_disp_spr_driver;
 extern struct lcm_fps_ctx_t lcm_fps_ctx[MAX_CRTC];
 extern struct platform_driver mtk_disp_merge_driver;
+#if IS_ENABLED(CONFIG_DRM_MEDIATEK_DP)
 extern struct platform_driver mtk_dp_tx_driver;
 extern struct platform_driver mtk_dp_intf_driver;
+#endif
 extern struct platform_driver mtk_disp_y2r_driver;
 extern struct platform_driver mtk_disp_dlo_async_driver;
 extern struct platform_driver mtk_disp_dli_async_driver;
@@ -348,6 +354,9 @@ size_t mtk_gce_get_dummy_table(unsigned int mmsys_id, struct dummy_mapping **tab
 
 int _parse_tag_videolfb(unsigned int *vramsize, phys_addr_t *fb_base,
 	unsigned int *fps);
+unsigned int mindone_lk_islcmfound(void);
+bool mindone_lk_display_alive(void);
+void mindone_lk_set_alive(int alive);
 struct mml_drm_ctx *mtk_drm_get_mml_drm_ctx(struct drm_device *dev,
 	struct drm_crtc *crtc);
 void mtk_drm_wait_mml_submit_done(struct mtk_mml_cb_para *cb_para);
@@ -357,5 +366,8 @@ int copy_mml_submit(struct mml_submit *src, struct mml_submit *dst);
 void **mtk_drm_disp_sec_cb_init(void);
 void **mtk_drm_disp_mtee_cb_init(void);
 bool mtk_disp_is_svp_on_mtee(void);
+void mtk_drm_mark_hwc_session_locked(struct drm_device *dev,
+				     struct drm_file *file_priv,
+				     bool is_master);
 
 #endif /* MTK_DRM_DRV_H */

@@ -10,6 +10,7 @@
 
 #define UNIT_TRANS_10 10
 #define UNIT_TRANS_100 100
+#define UNIT_TRANS_60 60
 #define READ_ONCE(value) (value)
 #define bm_debug(...) mock_log(__VA_ARGS__)
 #define bm_err(...) mock_log(__VA_ARGS__)
@@ -17,6 +18,12 @@
 #define lockdep_assert_held(lock) assert((lock)->held)
 
 typedef int64_t ktime_t;
+typedef int64_t s64;
+
+static inline s64 div_s64(s64 dividend, int32_t divisor)
+{
+	return dividend / divisor;
+}
 
 struct timespec64 {
 	int64_t tv_sec;
@@ -34,6 +41,10 @@ struct mutex {
 	bool held;
 };
 
+struct mtk_gauge {
+	struct mutex ops_lock;
+};
+
 struct shutdown_controller {
 	struct alarm kthread_fgtimer;
 };
@@ -41,6 +52,19 @@ struct shutdown_controller {
 struct mtk_battery_algo {
 	int ui_soc;
 	int low_tracking_enable;
+	int full_tracking_enable;
+	int fg_bat_int1_gap;
+	int prev_car_bat0;
+	int ht_gap;
+	int lt_gap;
+	int uisoc_ht_en;
+	int uisoc_lt_en;
+	int fg_vbat2_lt;
+	int fg_bat_tmp_c_gap;
+	int DC_ratio;
+	int last_temp;
+	int T_table_c;
+	bool active;
 	int fg_c_d0_ocv;
 	int fg_c_d0_dod;
 	int fg_c_d0_soc;
@@ -60,22 +84,45 @@ struct mtk_battery_algo {
 	bool zcv_learn_valid;
 	int qmax_t_0ma_tb1;
 	int aging_factor;
+	int fg_resistance_bat;
 };
 
 struct fuel_gauge_table_custom_data {
-	int unused;
+	int temperature_tb1;
 };
 
 struct fuel_gauge_custom_data {
 	int d0_sel;
 	int shutdown_system_iboot;
 	int discharge_tracking_time;
+	int charge_tracking_time;
 	int sleep_current_avg;
+	int diff_soc_setting;
+	int uisoc_update_type;
+	int vbat2_det_voltage1;
+	int qmax_sel;
+	int shutdown_1_time;
+	int pmic_shutdown_time;
+	int r_fg_value;
+	int fg_meter_resistance;
 };
 
 struct mtk_battery {
 	struct mutex algo_lock;
+	struct mtk_gauge *gauge;
 	bool disableGM30;
+	bool kernel_setup_in_progress;
+	bool kernel_setup_mutated;
+	int kernel_setup_error;
+	int init_flag;
+	unsigned int BAT_EC_cmd;
+	unsigned int BAT_EC_param;
+	int soc;
+	int bootmode;
+	int ptim_lk_v;
+	int ptim_lk_i;
+	int pl_shutdown_time;
+	bool b_EOC;
 	struct shutdown_controller sdc;
 	int ui_soc;
 	int imix;
@@ -94,6 +141,13 @@ enum {
 	GAUGE_PROP_PTIM_BATTERY_VOLTAGE,
 	GAUGE_PROP_ZCV,
 	GAUGE_PROP_ZCV_CURRENT,
+	GAUGE_PROP_PTIM_RESIST,
+	GAUGE_PROP_BATTERY_VOLTAGE,
+	GAUGE_PROP_BATTERY_EXIST,
+	GAUGE_PROP_IS_NVRAM_FAIL_MODE,
+	GAUGE_PROP_BATTERY_CURRENT,
+	GAUGE_PROP_VBAT_LT_INTR_THRESHOLD,
+	GAUGE_PROP_EN_LOW_VBAT_INTERRUPT,
 	GAUGE_PROP_COUNT,
 };
 
@@ -102,6 +156,11 @@ enum {
 	BAT_PROP_ENABLE_UISOC_HT_INT,
 	BAT_PROP_ENABLE_UISOC_LT_INT,
 	BAT_PROP_UISOC,
+	BAT_PROP_INIT_DONE,
+	BAT_PROP_COULOMB_INT_GAP,
+	BAT_PROP_UISOC_HT_INT_GAP,
+	BAT_PROP_UISOC_LT_INT_GAP,
+	BAT_PROP_TEMP_TH_GAP,
 	BAT_PROP_COUNT,
 };
 

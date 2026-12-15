@@ -697,18 +697,18 @@ static void mtk_battery_update_eoc(struct mtk_battery *gm, int online,
 	if (status == POWER_SUPPLY_STATUS_UNKNOWN)
 		return;
 	if (online && status == POWER_SUPPLY_STATUS_FULL) {
-		if (!gm->b_EOC) {
+		if (!READ_ONCE(gm->b_EOC)) {
 			if (!is_algo_active(gm) &&
 			    (!READ_ONCE(gm->fgd_pid) ||
 			     READ_ONCE(gm->init_flag) != 1))
 				return;
 			bm_err("POWER_SUPPLY_STATUS_FULL, EOC\n");
 			gauge_get_int_property(GAUGE_PROP_BAT_EOC);
-			gm->b_EOC = true;
+			WRITE_ONCE(gm->b_EOC, true);
 			notify_fg_chr_full(gm);
 		}
 	} else {
-		gm->b_EOC = false;
+		WRITE_ONCE(gm->b_EOC, false);
 	}
 }
 
@@ -768,8 +768,12 @@ static void mtk_battery_external_power_changed(struct power_supply *psy)
 		cur_chr_type = prop_type.intval;
 
 		if (cur_chr_type == POWER_SUPPLY_TYPE_UNKNOWN) {
-			if (gm->chr_type != POWER_SUPPLY_TYPE_UNKNOWN)
+			if (gm->chr_type != POWER_SUPPLY_TYPE_UNKNOWN) {
 				bm_err("%s chr plug out\n", __func__);
+				if (is_algo_active(gm))
+					wakeup_fg_algo(gm,
+						FG_INTR_CHARGER_OUT);
+			}
 		} else {
 			if (gm->chr_type == POWER_SUPPLY_TYPE_UNKNOWN)
 				wakeup_fg_algo(gm, FG_INTR_CHARGER_IN);
@@ -787,7 +791,7 @@ static void mtk_battery_external_power_changed(struct power_supply *psy)
 
 	bm_err("%s event, name:%s online:%d, status:%d, EOC:%d, cur_chr_type:%d old:%d, vbat0:[o:%d n:%d]\n",
 		__func__, psy->desc->name, online.intval, status.intval,
-		gm->b_EOC, cur_chr_type, gm->chr_type,
+		READ_ONCE(gm->b_EOC), cur_chr_type, gm->chr_type,
 		old_vbat0, vbat0.intval);
 
 	gm->chr_type = cur_chr_type;

@@ -223,6 +223,7 @@ struct mindone_imx766 {
 	struct regulator *vcama1_reg;
 	struct regulator *vcamio_reg;
 	struct regulator *vcamaf_reg;
+	struct i2c_client *ois_client;
 	struct mutex lock;
 	const struct imx766_mode *cur_mode;
 	u8 *qsc_data;
@@ -233,6 +234,7 @@ struct mindone_imx766 {
 	int lshift_reg;
 	int auto_extend_reg;
 	bool fast_mode_on;
+	bool ois_powered;
 	bool streaming;
 };
 
@@ -541,6 +543,33 @@ static int imx766_upload_qsc(struct mindone_imx766 *sensor)
 	return imx766_write_reg8(sensor, IMX766_REG_QSC_EN, 0x01);
 }
 
+static void imx766_ois_power(struct mindone_imx766 *sensor, bool on)
+{
+	if (on) {
+		if (!sensor->ois_client && sensor->client->dev.of_node) {
+			struct device_node *ois_np;
+
+			ois_np = of_parse_phandle(sensor->client->dev.of_node,
+						  "mindone,ois", 0);
+			if (ois_np) {
+				if (of_device_is_available(ois_np))
+					sensor->ois_client = of_find_i2c_device_by_node(ois_np);
+				of_node_put(ois_np);
+			}
+		}
+		if (sensor->ois_client && !sensor->ois_powered) {
+			if (pm_runtime_resume_and_get(&sensor->ois_client->dev) >= 0)
+				sensor->ois_powered = true;
+		}
+		return;
+	}
+
+	if (sensor->ois_client && sensor->ois_powered) {
+		sensor->ois_powered = false;
+		pm_runtime_put_sync(&sensor->ois_client->dev);
+	}
+}
+
 static int imx766_power_on(struct device *dev)
 {
 	struct v4l2_subdev *sd = dev_get_drvdata(dev);
@@ -601,6 +630,7 @@ static int imx766_power_on(struct device *dev)
 	sensor->lshift_reg = -1;
 	sensor->auto_extend_reg = -1;
 	sensor->fast_mode_on = false;
+	imx766_ois_power(sensor, true);
 	return 0;
 
 err_mclk:
@@ -629,6 +659,7 @@ static int imx766_power_off(struct device *dev)
 	struct v4l2_subdev *sd = dev_get_drvdata(dev);
 	struct mindone_imx766 *sensor = to_imx766(sd);
 
+	imx766_ois_power(sensor, false);
 	gpiod_set_value_cansleep(sensor->reset_gpio, 0);
 	usleep_range(1000, 1500);
 	if (sensor->mclk)
@@ -1408,6 +1439,10 @@ err_pm:
 		imx766_power_off(&client->dev);
 	pm_runtime_set_suspended(&client->dev);
 err_subdev:
+	if (sensor->ois_client) {
+		put_device(&sensor->ois_client->dev);
+		sensor->ois_client = NULL;
+	}
 	v4l2_subdev_cleanup(&sensor->sd);
 err_entity:
 	media_entity_cleanup(&sensor->sd.entity);
@@ -1428,6 +1463,10 @@ static void imx766_remove(struct i2c_client *client)
 	if (!pm_runtime_status_suspended(&client->dev))
 		imx766_power_off(&client->dev);
 	pm_runtime_set_suspended(&client->dev);
+	if (sensor->ois_client) {
+		put_device(&sensor->ois_client->dev);
+		sensor->ois_client = NULL;
+	}
 	v4l2_subdev_cleanup(&sensor->sd);
 	media_entity_cleanup(&sensor->sd.entity);
 	v4l2_ctrl_handler_free(&sensor->ctrl_handler);

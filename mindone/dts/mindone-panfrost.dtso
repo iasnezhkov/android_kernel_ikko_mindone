@@ -1,0 +1,289 @@
+// SPDX-License-Identifier: GPL-2.0
+/* Copyright (C) 2026 The LineageOS Project */
+/dts-v1/;
+/plugin/;
+
+#include <dt-bindings/clock/mt6789-clk.h>
+#include <dt-bindings/interrupt-controller/arm-gic.h>
+#include <dt-bindings/power/mt6789-power.h>
+#include <dt-bindings/thermal/thermal.h>
+
+&gpufreq {
+	status = "disabled";
+};
+
+&gpufreq_wrapper {
+	status = "disabled";
+};
+
+&ged {
+	status = "disabled";
+};
+
+&mt6358_vgpu_reg {
+	regulator-min-microvolt = <575000>;
+	regulator-coupled-with = <&mt6358_vsram_gpu_reg>;
+	regulator-coupled-max-spread = <200000>;
+};
+
+&mt6358_vsram_gpu_reg {
+	regulator-min-microvolt = <750000>;
+	regulator-coupled-with = <&mt6358_vgpu_reg>;
+	regulator-coupled-max-spread = <200000>;
+};
+
+&mali {
+	/delete-property/ ged-supply;
+	/delete-property/ interconnects;
+	/delete-property/ interconnect-names;
+	/delete-property/ required-opps;
+	compatible = "mediatek,mt6789-mali", "arm,mali-valhall-jm";
+	interrupts = <GIC_SPI 398 IRQ_TYPE_LEVEL_HIGH 0>,
+		     <GIC_SPI 397 IRQ_TYPE_LEVEL_HIGH 0>,
+		     <GIC_SPI 396 IRQ_TYPE_LEVEL_HIGH 0>;
+	interrupt-names = "job", "mmu", "gpu";
+	interrupt-parent = <&gic>;
+	clocks = <&topckgen_clk CLK_TOP_MFG_PLL_SEL>,
+		 <&mfg_top_config_clk CLK_MFGCFG_BG3D>;
+	clock-names = "core", "bus";
+	assigned-clocks = <&topckgen_clk CLK_TOP_MFG_PLL_SEL>;
+	assigned-clock-parents = <&topckgen_clk CLK_TOP_MFGPLL>;
+	power-domains = <&spm MT6789_POWER_DOMAIN_MFG2>,
+			<&spm MT6789_POWER_DOMAIN_MFG3>;
+	power-domain-names = "core0", "core1";
+	mali-supply = <&mt6358_vgpu_reg>;
+	sram-supply = <&mt6358_vsram_gpu_reg>;
+	mediatek,mfg-top-config = <&mfg_top_config_clk>;
+	operating-points-v2 = <&gpu_panfrost_opp>;
+	#cooling-cells = <2>;
+	status = "okay";
+
+	gpu_panfrost_opp: opp-table-panfrost {
+		compatible = "operating-points-v2";
+
+		opp-390000000 {
+			opp-hz = /bits/ 64 <390000000>;
+			opp-microvolt = <575000>;
+		};
+
+		opp-415000000 {
+			opp-hz = /bits/ 64 <415000000>;
+			opp-microvolt = <581250>;
+		};
+
+		opp-441000000 {
+			opp-hz = /bits/ 64 <441000000>;
+			opp-microvolt = <587500>;
+		};
+
+		opp-467000000 {
+			opp-hz = /bits/ 64 <467000000>;
+			opp-microvolt = <593750>;
+		};
+
+		opp-493000000 {
+			opp-hz = /bits/ 64 <493000000>;
+			opp-microvolt = <600000>;
+		};
+
+		opp-519000000 {
+			opp-hz = /bits/ 64 <519000000>;
+			opp-microvolt = <606250>;
+		};
+
+		opp-545000000 {
+			opp-hz = /bits/ 64 <545000000>;
+			opp-microvolt = <606250>;
+		};
+
+		opp-570000000 {
+			opp-hz = /bits/ 64 <570000000>;
+			opp-microvolt = <612500>;
+		};
+
+		opp-596000000 {
+			opp-hz = /bits/ 64 <596000000>;
+			opp-microvolt = <618750>;
+		};
+
+		opp-622000000 {
+			opp-hz = /bits/ 64 <622000000>;
+			opp-microvolt = <625000>;
+		};
+
+		opp-648000000 {
+			opp-hz = /bits/ 64 <648000000>;
+			opp-microvolt = <631250>;
+		};
+
+		opp-674000000 {
+			opp-hz = /bits/ 64 <674000000>;
+			opp-microvolt = <637500>;
+		};
+
+		opp-700000000 {
+			opp-hz = /bits/ 64 <700000000>;
+			opp-microvolt = <637500>;
+		};
+
+		opp-711000000 {
+			opp-hz = /bits/ 64 <711000000>;
+			opp-microvolt = <643750>;
+		};
+
+		opp-722000000 {
+			opp-hz = /bits/ 64 <722000000>;
+			opp-microvolt = <650000>;
+		};
+
+		opp-733000000 {
+			opp-hz = /bits/ 64 <733000000>;
+			opp-microvolt = <650000>;
+		};
+
+		opp-745000000 {
+			opp-hz = /bits/ 64 <745000000>;
+			opp-microvolt = <656250>;
+		};
+
+		opp-756000000 {
+			opp-hz = /bits/ 64 <756000000>;
+			opp-microvolt = <662500>;
+		};
+
+		opp-767000000 {
+			opp-hz = /bits/ 64 <767000000>;
+			opp-microvolt = <662500>;
+		};
+
+		opp-778000000 {
+			opp-hz = /bits/ 64 <778000000>;
+			opp-microvolt = <668750>;
+		};
+
+		opp-790000000 {
+			opp-hz = /bits/ 64 <790000000>;
+			opp-microvolt = <668750>;
+		};
+
+		opp-801000000 {
+			opp-hz = /bits/ 64 <801000000>;
+			opp-microvolt = <675000>;
+		};
+
+		opp-812000000 {
+			opp-hz = /bits/ 64 <812000000>;
+			opp-microvolt = <681250>;
+		};
+
+		opp-823000000 {
+			opp-hz = /bits/ 64 <823000000>;
+			opp-microvolt = <681250>;
+		};
+
+		opp-835000000 {
+			opp-hz = /bits/ 64 <835000000>;
+			opp-microvolt = <687500>;
+		};
+
+		opp-846000000 {
+			opp-hz = /bits/ 64 <846000000>;
+			opp-microvolt = <693750>;
+		};
+
+		opp-857000000 {
+			opp-hz = /bits/ 64 <857000000>;
+			opp-microvolt = <693750>;
+		};
+
+		opp-868000000 {
+			opp-hz = /bits/ 64 <868000000>;
+			opp-microvolt = <700000>;
+		};
+
+		opp-880000000 {
+			opp-hz = /bits/ 64 <880000000>;
+			opp-microvolt = <700000>;
+		};
+
+		opp-893000000 {
+			opp-hz = /bits/ 64 <893000000>;
+			opp-microvolt = <706250>;
+		};
+
+		opp-907000000 {
+			opp-hz = /bits/ 64 <907000000>;
+			opp-microvolt = <712500>;
+		};
+
+		opp-921000000 {
+			opp-hz = /bits/ 64 <921000000>;
+			opp-microvolt = <718750>;
+		};
+
+		opp-935000000 {
+			opp-hz = /bits/ 64 <935000000>;
+			opp-microvolt = <718750>;
+		};
+
+		opp-948000000 {
+			opp-hz = /bits/ 64 <948000000>;
+			opp-microvolt = <725000>;
+		};
+
+		opp-962000000 {
+			opp-hz = /bits/ 64 <962000000>;
+			opp-microvolt = <731250>;
+		};
+
+		opp-976000000 {
+			opp-hz = /bits/ 64 <976000000>;
+			opp-microvolt = <737500>;
+		};
+
+		opp-990000000 {
+			opp-hz = /bits/ 64 <990000000>;
+			opp-microvolt = <737500>;
+		};
+
+		opp-1003000000 {
+			opp-hz = /bits/ 64 <1003000000>;
+			opp-microvolt = <743750>;
+		};
+	};
+};
+
+&thermal_zones {
+
+	gpu1 {
+
+		cooling-maps {
+
+			map0 {
+				cooling-device = <&mali THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+			};
+		};
+	};
+
+	gpu2 {
+
+		cooling-maps {
+
+			map0 {
+				cooling-device = <&mali THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+			};
+		};
+	};
+
+	ap_ntc {
+
+		cooling-maps {
+
+			map0 {
+				cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						 <&cpu6 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						 <&mali THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+			};
+		};
+	};
+};

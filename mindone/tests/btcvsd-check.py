@@ -59,6 +59,14 @@ def main():
         fail('IRQF_TRIGGER_LOW conflicts with DT IRQ_TYPE_LEVEL_HIGH (#1531)')
     if 'IRQF_TRIGGER_NONE, "BTCVSD_ISR_Handle"' not in src:
         fail('devm_request_irq must use IRQF_TRIGGER_NONE')
+    if 'SNDRV_PCM_INFO_MMAP' in src:
+        fail('mtk_btcvsd uses .copy without mmap; drop SNDRV_PCM_INFO_MMAP')
+    if '.pcm_construct\t= mtk_btcvsd_pcm_construct,' not in src:
+        fail('mtk_btcvsd must wire .pcm_construct managed buffer to prevent fill_silence NULL deref')
+    if 'SNDRV_DMA_TYPE_VMALLOC' not in src:
+        fail('mtk_btcvsd_pcm_construct must allocate SNDRV_DMA_TYPE_VMALLOC backing buffer')
+    if 'synchronize_irq(bt->irq_id);' not in src:
+        fail('mtk_pcm_btcvsd_close must synchronize_irq before clearing bt_stream->substream')
     if 'disable_write_silence' not in src:
         fail('missing DT disable_write_silence support')
     if 'BTCVSD Bypass Switch' not in src:

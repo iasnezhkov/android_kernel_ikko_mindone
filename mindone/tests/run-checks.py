@@ -32,6 +32,7 @@ CHECKS = {
     'daemon-capacity': ('daemon-capacity-check.py', [TREE]),
     'dlpt-imix': ('dlpt-imix-check.py', [TREE]),
     'docpath': ('docpath-check.py', []),
+    'drm-kms-standard': ('drm-kms-standard-check.py', [TREE]),
     'dsi-panel-select': ('dsi-panel-select-check.py', []),
     'dsi-vfp-timing': ('dsi-vfp-timing-check.py', [TREE]),
     'dw9800waf': ('dw9800waf-check.py', [TREE]),
@@ -73,6 +74,7 @@ CHECKS = {
     'mali-pm': ('mali-pm-check.py', [TREE]),
     'mali-reset-recovery': ('mali-reset-recovery-check.py', [TREE]),
     'md-mutt': ('md-mutt-check.py', [TREE]),
+    'mindone-cam-v4l2': ('mindone-cam-v4l2-check.py', [TREE]),
     'modules-tsv': ('modules-tsv-check.py', [TREE]),
     'mtk-jpeg': ('mtk-jpeg-check.py', [TREE]),
     'mtk-mbox': ('mtk-mbox-check.py', [TREE]),
@@ -82,6 +84,7 @@ CHECKS = {
     'ois-mindone': ('ois-mindone-check.py', [TREE]),
     'oot-build-hardening': ('oot-build-hardening-check.py', [TREE]),
     'panel-control': ('panel-control-check.py', ['--tree', TREE]),
+    'panfrost-mt6789': ('panfrost-mt6789-check.py', [TREE]),
     'pd-adapter-tcpm': ('pd-adapter-tcpm-check.py', [TREE]),
     'pd-dcs-policy': ('pd-dcs-policy-check.py', [TREE]),
     'pinctrl-mt6789': ('pinctrl-mt6789-check.py', [TREE]),
@@ -126,7 +129,7 @@ INPUTS = {
     'thermal-dt-check.py': 'reads a built base DTB and overlay',
 }
 REFERENCE_CHECKS = {'wsys-header'}
-CLANG_CHECKS = {'charger-lifecycle', 'dsi-panel-select', 'iavg-dwa', 'ptim-sample', 'wlan-apf'}
+CLANG_CHECKS = {'charger-lifecycle', 'dsi-panel-select', 'iavg-dwa', 'mindone-cam-v4l2', 'panfrost-mt6789', 'ptim-sample', 'wlan-apf'}
 
 
 def usage():

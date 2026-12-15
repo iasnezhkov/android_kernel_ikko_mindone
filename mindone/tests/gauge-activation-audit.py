@@ -8,7 +8,9 @@ import subprocess
 import tempfile
 
 
-function = runpy.run_path(str(Path(__file__).with_name("gauge-algo-check.py")))["function"]
+helpers = runpy.run_path(str(Path(__file__).with_name("gauge-algo-check.py")))
+function = helpers["function"]
+constants = helpers["constants"]
 
 
 def main():
@@ -19,13 +21,8 @@ def main():
     algorithm = (base / "mtk_battery_algo.c").read_text()
     battery = (base / "mtk_battery.c").read_text()
     fixtures = Path(__file__).resolve().parent / "gauge-algo"
-    text = (fixtures / "stubs.h").read_text()
-    text = text.replace("struct mtk_battery_algo {", "struct mtk_battery_algo {\n\tint fg_bat_int1_gap, prev_car_bat0, ht_gap, lt_gap, uisoc_ht_en, uisoc_lt_en, fg_vbat2_lt;\n\tbool active;\n\tint fg_bat_tmp_c_gap;\n\tint DC_ratio;\n\tint last_temp;", 1)
-    text = text.replace("struct mtk_battery {", "struct mtk_gauge { struct mutex ops_lock; };\nstruct mtk_battery {\n\tstruct mtk_gauge *gauge;\n\tint soc;\n\tbool kernel_setup_in_progress, kernel_setup_mutated;\n\tint kernel_setup_error;\n\tint init_flag;\n\tunsigned int BAT_EC_cmd;\n\tunsigned int BAT_EC_param;", 1)
-    text = text.replace("struct fuel_gauge_custom_data {", "struct fuel_gauge_custom_data {\n\tint vbat2_det_voltage1, qmax_sel;", 1)
-    text = text.replace("struct fuel_gauge_table_custom_data {\n\tint unused;", "struct fuel_gauge_table_custom_data {\n\tint temperature_tb1;", 1)
-    text = text.replace("\tGAUGE_PROP_COUNT,", "\tGAUGE_PROP_BATTERY_EXIST,\n\tGAUGE_PROP_IS_NVRAM_FAIL_MODE,\n\tGAUGE_PROP_PTIM_RESIST,\n\tGAUGE_PROP_BATTERY_CURRENT,\n\tGAUGE_PROP_VBAT_LT_INTR_THRESHOLD,\n\tGAUGE_PROP_EN_LOW_VBAT_INTERRUPT,\n\tGAUGE_PROP_COUNT,", 1)
-    text = text.replace("\tBAT_PROP_COUNT,", "\tBAT_PROP_INIT_DONE,\n\tBAT_PROP_COULOMB_INT_GAP,\n\tBAT_PROP_UISOC_HT_INT_GAP,\n\tBAT_PROP_UISOC_LT_INT_GAP,\n\tBAT_PROP_TEMP_TH_GAP,\n\tBAT_PROP_COUNT,", 1)
+    text = constants((base / "mtk_battery.h").read_text())
+    text += (fixtures / "stubs.h").read_text()
     text = text.replace("\tassert(gm->algo.quse_tb1 > 0);", "", 1)
     text = text.replace("\t*value = gauge_values[property];\n\treturn 0;", "\t*value = gauge_values[property];\n\treturn property == GAUGE_PROP_PTIM_BATTERY_VOLTAGE || property == GAUGE_PROP_PTIM_RESIST ? 1 : 0;", 1)
     text = text.replace("int gauge_get_property(int property, int *value);", (Path(__file__).with_name("gauge-activation") / "io.h").read_text() + "\nint gauge_get_property(int property, int *value);", 1)
@@ -42,7 +39,7 @@ def main():
         text += function(algorithm, name)
     if "static void fgr_update_c_dod_car(" in algorithm:
         text += function(algorithm, "fgr_update_c_dod_car")
-    for name in ("fgr_update_c_dod", "fgr_dod_init", "set_kernel_soc", "set_fg_bat_tmp_c_gap", "fgr_update_uisoc_ht", "fgr_update_uisoc_lt", "fgr_set_int1", "battery_algo_init"):
+    for name in ("fgr_update_c_dod", "fgr_cold_boot_relaxed", "fgr_cold_boot_vbat", "fgr_cold_boot_rac", "fgr_cold_boot_ocv", "fgr_dod_init", "set_kernel_soc", "set_fg_bat_tmp_c_gap", "fgr_update_uisoc_ht", "fgr_update_uisoc_lt", "fgr_set_int1", "battery_algo_init"):
         text += function(algorithm, name)
     text += function(battery, "battery_enable_kernel_algo")
     daemon = (base / "mtk_battery_daemon.c").read_text()
@@ -54,8 +51,9 @@ def main():
     text += (Path(__file__).with_name("gauge-activation") / "cases.c").read_text()
     mutations = (
         ("hide-threshold-setup-error", "battery_algo_init", "ret = fgr_set_int1(gm);\n\tif (ret)", "ret = fgr_set_int1(gm);\n\tif (ret && false)"),
-        ("hide-handover-write-error", "battery_algo_init", "ret = gauge_set_property(GAUGE_PROP_IS_NVRAM_FAIL_MODE, 1);\n\tif (ret < 0)", "ret = gauge_set_property(GAUGE_PROP_IS_NVRAM_FAIL_MODE, 1);\n\tif (ret < 0 && false)"),
-        ("accept-invalid-handover-readback", "battery_algo_init", "if (handoff != 1)", "if (handoff != 1 && false)"),
+        ("hide-handover-write-error", "battery_algo_init", "ret = gauge_set_property(GAUGE_PROP_IS_NVRAM_FAIL_MODE, 0);\n\tif (ret < 0)", "ret = gauge_set_property(GAUGE_PROP_IS_NVRAM_FAIL_MODE, 0);\n\tif (ret < 0 && false)"),
+        ("accept-invalid-handover-readback", "battery_algo_init", "if (handoff != 0)", "if (handoff != 0 && false)"),
+        ("leave-nvram-failure-asserted", "battery_algo_init", "gauge_set_property(GAUGE_PROP_IS_NVRAM_FAIL_MODE, 0)", "gauge_set_property(GAUGE_PROP_IS_NVRAM_FAIL_MODE, 1)"),
         ("accept-invalid-rtc-readback", "fgr_set_int1", "if (readback != (algo->ui_soc + 50) / 100)", "if (readback != (algo->ui_soc + 50) / 100 && false)"),
         ("accept-invalid-con0-readback", "fgr_set_int1", "return readback == con0_soc / 100 ? 0 : -EIO;", "return 0;"),
         ("retry-after-hardware-mutation", "battery_algo_init", "if (READ_ONCE(gm->kernel_setup_mutated))", "if (READ_ONCE(gm->kernel_setup_mutated) && false)"),

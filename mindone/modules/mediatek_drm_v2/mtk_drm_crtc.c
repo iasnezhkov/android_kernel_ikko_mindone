@@ -133,6 +133,8 @@ static unsigned int dummy_data[MT6983_DUMMY_REG_CNT];
 
 #define TZMP2_DT_NAME "ssheap-reserved-cma_memory"
 
+#define MTK_CRTC_EVENT_DRAIN_MS 200U
+
 struct drm_crtc *_get_context(void)
 {
 	static int is_context_inited;
@@ -151,21 +153,77 @@ static void mtk_drm_crtc_finish_page_flip(struct mtk_drm_crtc *mtk_crtc)
 {
 	struct drm_crtc *crtc = &mtk_crtc->base;
 	unsigned long flags;
+	bool sent = false;
 
 	spin_lock_irqsave(&crtc->dev->event_lock, flags);
-	drm_crtc_send_vblank_event(crtc, mtk_crtc->event);
-	drm_crtc_vblank_put(crtc);
-	mtk_crtc->event = NULL;
+	if (mtk_crtc->pending_needs_vblank) {
+		mtk_crtc->pending_needs_vblank = false;
+		if (mtk_crtc->event) {
+			drm_crtc_send_vblank_event(crtc, mtk_crtc->event);
+			if (mtk_crtc->event_has_vblank_ref) {
+				drm_crtc_vblank_put(crtc);
+				mtk_crtc->event_has_vblank_ref = false;
+			}
+			mtk_crtc->event = NULL;
+			sent = true;
+		}
+	}
 	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+
+	if (sent)
+		wake_up_all(&mtk_crtc->event_wq);
+}
+
+static void mtk_crtc_flush_pending_event(struct drm_crtc *crtc,
+					 struct drm_crtc_state *crtc_state)
+{
+	struct mtk_drm_crtc *mtk_crtc = to_mtk_crtc(crtc);
+	unsigned long flags;
+	bool sent = false;
+
+	spin_lock_irqsave(&crtc->dev->event_lock, flags);
+	if (crtc_state && crtc_state->event) {
+		drm_crtc_send_vblank_event(crtc, crtc_state->event);
+		crtc_state->event = NULL;
+		sent = true;
+	}
+	if (mtk_crtc->event) {
+		drm_crtc_send_vblank_event(crtc, mtk_crtc->event);
+		if (mtk_crtc->event_has_vblank_ref) {
+			drm_crtc_vblank_put(crtc);
+			mtk_crtc->event_has_vblank_ref = false;
+		}
+		mtk_crtc->event = NULL;
+		mtk_crtc->pending_needs_vblank = false;
+		sent = true;
+	}
+	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+
+	if (sent)
+		wake_up_all(&mtk_crtc->event_wq);
+}
+
+void mtk_drm_crtc_wait_event_drain(struct drm_crtc *crtc)
+{
+	struct mtk_drm_crtc *mtk_crtc = to_mtk_crtc(crtc);
+
+	if (!READ_ONCE(mtk_crtc->event))
+		return;
+
+	if (wait_event_timeout(mtk_crtc->event_wq,
+			       !READ_ONCE(mtk_crtc->event),
+			       msecs_to_jiffies(MTK_CRTC_EVENT_DRAIN_MS)) > 0)
+		return;
+
+	DDPPR_ERR("%s: page-flip event not retired in %ums, flushing\n",
+		__func__, MTK_CRTC_EVENT_DRAIN_MS);
+	mtk_crtc_flush_pending_event(crtc, NULL);
 }
 
 static void mtk_drm_finish_page_flip(struct mtk_drm_crtc *mtk_crtc)
 {
 	drm_crtc_handle_vblank(&mtk_crtc->base);
-	if (mtk_crtc->pending_needs_vblank) {
-		mtk_drm_crtc_finish_page_flip(mtk_crtc);
-		mtk_crtc->pending_needs_vblank = false;
-	}
+	mtk_drm_crtc_finish_page_flip(mtk_crtc);
 }
 
 static void mtk_drm_crtc_destroy(struct drm_crtc *crtc)
@@ -653,6 +711,12 @@ bool mtk_crtc_is_connector_enable(struct mtk_drm_crtc *mtk_crtc)
 	return enable;
 }
 
+static bool mtk_drm_hwc_session_active(struct mtk_drm_private *priv)
+{
+	return priv && (smp_load_acquire(&priv->mtk_hwc_file) != NULL ||
+			!list_empty(&priv->lyeblob_head));
+}
+
 static struct drm_crtc_state *
 mtk_drm_crtc_duplicate_state(struct drm_crtc *crtc)
 {
@@ -680,20 +744,31 @@ mtk_drm_crtc_duplicate_state(struct drm_crtc *crtc)
 
 	if (crtc->state) {
 		struct mtk_drm_crtc *mtk_crtc = to_mtk_crtc(crtc);
+		struct mtk_drm_private *priv = NULL;
+		bool hwc_active;
+
+		if (!IS_ERR_OR_NULL(crtc->dev))
+			priv = crtc->dev->dev_private;
+		hwc_active = IS_ERR_OR_NULL(priv) ||
+			mtk_drm_hwc_session_active(priv);
 
 		old_state = to_mtk_crtc_state(crtc->state);
 		state->lye_state = old_state->lye_state;
 		state->rsz_src_roi = old_state->rsz_src_roi;
 		state->rsz_dst_roi = old_state->rsz_dst_roi;
-		state->prop_val[CRTC_PROP_DOZE_ACTIVE] =
-			old_state->prop_val[CRTC_PROP_DOZE_ACTIVE];
-		if (mtk_crtc->res_switch || mtk_crtc->skip_unnecessary_switch)
+		state->mode_idx_set = false;
+		if (hwc_active) {
+			state->prop_val[CRTC_PROP_DOZE_ACTIVE] =
+				old_state->prop_val[CRTC_PROP_DOZE_ACTIVE];
+			state->prop_val[CRTC_PROP_PRES_FENCE_IDX] =
+				old_state->prop_val[CRTC_PROP_PRES_FENCE_IDX];
+			state->prop_val[CRTC_PROP_PARTIAL_UPDATE_ENABLE] =
+				old_state->prop_val[CRTC_PROP_PARTIAL_UPDATE_ENABLE];
+		}
+		if (mtk_crtc->res_switch || mtk_crtc->skip_unnecessary_switch ||
+		    !hwc_active)
 			state->prop_val[CRTC_PROP_DISP_MODE_IDX] =
 				old_state->prop_val[CRTC_PROP_DISP_MODE_IDX];
-		state->prop_val[CRTC_PROP_PRES_FENCE_IDX] =
-			old_state->prop_val[CRTC_PROP_PRES_FENCE_IDX];
-		state->prop_val[CRTC_PROP_PARTIAL_UPDATE_ENABLE] =
-			old_state->prop_val[CRTC_PROP_PARTIAL_UPDATE_ENABLE];
 	}
 
 	return &state->base;
@@ -732,6 +807,8 @@ static int mtk_drm_crtc_set_property(struct drm_crtc *crtc,
 			    val != (uint64_t)(int64_t)(int32_t)val)
 				return -EINVAL;
 			crtc_state->prop_val[i] = (unsigned int)val;
+			if (i == CRTC_PROP_DISP_MODE_IDX)
+				crtc_state->mode_idx_set = true;
 			DDPINFO("crtc:%d set property:%s %d\n",
 					index, property->name,
 					(unsigned int)val);
@@ -1801,6 +1878,140 @@ void mtk_crtc_ddp_unprepare(struct mtk_drm_crtc *mtk_crtc)
 }
 struct drm_framebuffer *mtk_drm_framebuffer_lookup(struct drm_device *dev,
 	unsigned int id);
+static const enum MTK_CRTC_PROP mtk_crtc_hwc_props[] = {
+	CRTC_PROP_OVERLAP_LAYER_NUM,
+	CRTC_PROP_LYE_IDX,
+	CRTC_PROP_PRES_FENCE_IDX,
+	CRTC_PROP_SF_PRES_FENCE_IDX,
+	CRTC_PROP_DOZE_ACTIVE,
+	CRTC_PROP_OUTPUT_ENABLE,
+	CRTC_PROP_OUTPUT_FENCE_IDX,
+	CRTC_PROP_OUTPUT_FB_ID,
+	CRTC_PROP_INTF_FENCE_IDX,
+	CRTC_PROP_USER_SCEN,
+	CRTC_PROP_MSYNC2_0_ENABLE,
+	CRTC_PROP_SKIP_CONFIG,
+	CRTC_PROP_OVL_DSI_SEQ,
+	CRTC_PROP_PARTIAL_UPDATE_ENABLE,
+};
+
+static bool mtk_crtc_state_hwc_props(struct mtk_crtc_state *state)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(mtk_crtc_hwc_props); i++)
+		if (state->prop_val[mtk_crtc_hwc_props[i]])
+			return true;
+
+	return false;
+}
+
+bool mtk_crtc_state_has_hwc_metadata(struct drm_crtc *crtc,
+				     struct drm_crtc_state *crtc_state)
+{
+	struct mtk_drm_private *priv;
+
+	if (IS_ERR_OR_NULL(crtc) || IS_ERR_OR_NULL(crtc->dev))
+		return true;
+
+	priv = crtc->dev->dev_private;
+	if (IS_ERR_OR_NULL(priv))
+		return true;
+
+	if (mtk_drm_hwc_session_active(priv))
+		return true;
+
+	if (IS_ERR_OR_NULL(crtc_state))
+		return true;
+
+	return mtk_crtc_state_hwc_props(to_mtk_crtc_state(crtc_state));
+}
+
+bool mtk_crtc_state_is_standard_kms(struct drm_crtc *crtc,
+				    struct drm_crtc_state *crtc_state)
+{
+	struct mtk_drm_crtc *mtk_crtc;
+
+	if (IS_ERR_OR_NULL(crtc))
+		return false;
+
+	mtk_crtc = to_mtk_crtc(crtc);
+	if (drm_crtc_index(crtc) != 0 || mtk_crtc->is_dual_pipe)
+		return false;
+
+	return !mtk_crtc_state_has_hwc_metadata(crtc, crtc_state);
+}
+
+bool mtk_crtc_is_standard_kms(struct drm_crtc *crtc)
+{
+	if (IS_ERR_OR_NULL(crtc))
+		return false;
+
+	return mtk_crtc_state_is_standard_kms(crtc, crtc->state);
+}
+
+static void mtk_crtc_arm_std_kms_vblank(struct drm_crtc *crtc)
+{
+	struct mtk_drm_crtc *mtk_crtc = to_mtk_crtc(crtc);
+	unsigned long flags;
+
+	spin_lock_irqsave(&crtc->dev->event_lock, flags);
+	if (mtk_crtc->event)
+		mtk_crtc->pending_needs_vblank = true;
+	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+}
+
+static struct mtk_ddp_comp *mtk_crtc_std_kms_ovl(struct drm_crtc *crtc,
+						 unsigned int plane_index,
+						 unsigned int *ovl_idx)
+{
+	struct mtk_ddp_comp *comp;
+	int layer_num;
+
+	BUILD_BUG_ON(PRIMARY_OVL_PHY_LAYER_NR > OVL_LAYER_NR);
+
+	comp = mtk_crtc_get_comp(crtc, 0, 0);
+	if (!comp || mtk_ddp_comp_get_type(comp->id) != MTK_DISP_OVL)
+		return NULL;
+
+	layer_num = mtk_ovl_layer_num(comp);
+	if (layer_num <= 0)
+		return NULL;
+
+	if (plane_index >= (unsigned int)layer_num) {
+		plane_index -= (unsigned int)layer_num;
+		comp = mtk_crtc_get_comp(crtc, 0, 1);
+		if (!comp || mtk_ddp_comp_get_type(comp->id) != MTK_DISP_OVL)
+			return NULL;
+		layer_num = mtk_ovl_layer_num(comp);
+		if (layer_num <= 0 || plane_index >= (unsigned int)layer_num)
+			return NULL;
+	}
+
+	*ovl_idx = plane_index;
+
+	return comp;
+}
+
+static void mtk_crtc_std_kms_drop_comp_state(struct drm_crtc *crtc,
+					     struct mtk_plane_state *plane_state)
+{
+	if (!plane_state->comp_state.comp_id)
+		return;
+	if (!mtk_crtc_is_standard_kms(crtc))
+		return;
+
+	DDPDBG("%s: dropping stale comp_id %u lye %u ext %d\n", __func__,
+		plane_state->comp_state.comp_id,
+		plane_state->comp_state.lye_id,
+		plane_state->comp_state.ext_lye_id);
+
+	plane_state->comp_state.comp_id = 0;
+	plane_state->comp_state.lye_id = 0;
+	plane_state->comp_state.ext_lye_id = 0;
+	plane_state->comp_state.layer_caps = 0;
+}
+
 #ifdef MTK_DRM_ADVANCE
 static struct mtk_ddp_comp *
 mtk_crtc_get_plane_comp(struct drm_crtc *crtc,
@@ -2977,6 +3188,39 @@ static void mtk_crtc_free_lyeblob_ids(struct drm_crtc *crtc,
 	}
 }
 
+void mtk_crtc_drop_hwc_lyeblobs_locked(struct drm_crtc *crtc)
+{
+	struct mtk_drm_lyeblob_ids *lyeblob_ids, *next;
+	struct mtk_drm_private *mtk_drm;
+	unsigned int dropped = 0;
+
+	if (IS_ERR_OR_NULL(crtc) || IS_ERR_OR_NULL(crtc->dev))
+		return;
+
+	mtk_drm = crtc->dev->dev_private;
+	if (IS_ERR_OR_NULL(mtk_drm))
+		return;
+
+	lockdep_assert_held(&mtk_drm->lyeblob_list_mutex);
+
+	list_for_each_entry_safe(lyeblob_ids, next, &mtk_drm->lyeblob_head,
+				 list) {
+		bool unlinked = lyeblob_ids->ddp_blob_id != 0;
+
+		lyeblob_ids->ref_cnt = 0;
+		mtk_crtc_free_lyeblob_ids(crtc, lyeblob_ids);
+		mtk_crtc_free_ddpblob_ids(crtc, lyeblob_ids);
+		if (!unlinked) {
+			list_del(&lyeblob_ids->list);
+			kfree(lyeblob_ids);
+		}
+		dropped++;
+	}
+
+	if (dropped)
+		DDPMSG("%s: dropped %u orphan layering blobs\n", __func__, dropped);
+}
+
 static unsigned int dual_comp_map_mt6885(unsigned int comp_id)
 {
 	unsigned int ret = 0;
@@ -3427,6 +3671,27 @@ unsigned int mtk_crtc_get_idle_interval(struct drm_crtc *crtc, unsigned int fps)
 	return idle_interval;
 }
 
+static unsigned int mtk_crtc_find_disp_mode_idx(struct drm_crtc *crtc,
+	const struct drm_display_mode *mode)
+{
+	struct mtk_drm_crtc *mtk_crtc = to_mtk_crtc(crtc);
+	unsigned int i;
+
+	if (!mtk_crtc->avail_modes)
+		return UINT_MAX;
+
+	for (i = 0; i < mtk_crtc->avail_modes_num; i++) {
+		struct drm_display_mode *avail = &mtk_crtc->avail_modes[i];
+
+		if (avail->hdisplay == mode->hdisplay &&
+		    avail->vdisplay == mode->vdisplay &&
+		    drm_mode_vrefresh(avail) == drm_mode_vrefresh(mode))
+			return i;
+	}
+
+	return UINT_MAX;
+}
+
 void mtk_drm_crtc_mode_check(struct drm_crtc *crtc,
 	struct drm_crtc_state *old_state, struct drm_crtc_state *new_state)
 {
@@ -3435,16 +3700,43 @@ void mtk_drm_crtc_mode_check(struct drm_crtc *crtc,
 	struct mtk_crtc_state *old_mtk_state = NULL;
 	struct mtk_crtc_state *new_mtk_state = NULL;
 	struct mtk_drm_private *priv = crtc->dev->dev_private;
+	bool seamless_vrefresh;
+	bool standard_kms;
 
 	if (!new_state || !old_state)
 		return;
 
 	old_mtk_state = to_mtk_crtc_state(old_state);
 	new_mtk_state = to_mtk_crtc_state(new_state);
+	standard_kms = mtk_crtc_state_is_standard_kms(crtc, new_state);
 
 	DDPDBG("%s++ old_state mode_idx: %u,new_state mode_idx %u\n", __func__,
 		old_mtk_state->prop_val[CRTC_PROP_DISP_MODE_IDX],
 		new_mtk_state->prop_val[CRTC_PROP_DISP_MODE_IDX]);
+
+	seamless_vrefresh = standard_kms &&
+		new_state->mode_changed && old_state->active &&
+		new_state->active && !new_state->connectors_changed &&
+		!new_state->active_changed &&
+		old_state->mode.hdisplay == new_state->mode.hdisplay &&
+		old_state->mode.vdisplay == new_state->mode.vdisplay &&
+		drm_mode_vrefresh(&old_state->mode) !=
+			drm_mode_vrefresh(&new_state->mode);
+
+	if (new_state->mode_changed && standard_kms &&
+	    !new_mtk_state->mode_idx_set) {
+		unsigned int idx = mtk_crtc_find_disp_mode_idx(crtc,
+			&new_state->mode);
+
+		if (idx != UINT_MAX &&
+		    idx != new_mtk_state->prop_val[CRTC_PROP_DISP_MODE_IDX]) {
+			DDPMSG("%s standard KMS mode %ux%u@%d -> mode_idx %u\n",
+				__func__, new_state->mode.hdisplay,
+				new_state->mode.vdisplay,
+				drm_mode_vrefresh(&new_state->mode), idx);
+			new_mtk_state->prop_val[CRTC_PROP_DISP_MODE_IDX] = idx;
+		}
+	}
 
 	if (old_mtk_state->prop_val[CRTC_PROP_DISP_MODE_IDX] ==
 		new_mtk_state->prop_val[CRTC_PROP_DISP_MODE_IDX])
@@ -3484,6 +3776,13 @@ void mtk_drm_crtc_mode_check(struct drm_crtc *crtc,
 	copy_drm_disp_mode(mode, &new_state->adjusted_mode);
 	new_state->adjusted_mode.hskew = mode->hskew;
 	drm_mode_set_crtcinfo(&new_state->adjusted_mode, 0);
+
+	if (seamless_vrefresh) {
+		DDPMSG("%s seamless %d -> %d Hz, keep panel powered\n",
+			__func__, drm_mode_vrefresh(&old_state->mode),
+			drm_mode_vrefresh(&new_state->adjusted_mode));
+		new_state->mode_changed = false;
+	}
 }
 
 void mtk_crtc_load_round_corner_pattern(struct drm_crtc *crtc,
@@ -3805,6 +4104,25 @@ static void mtk_crtc_frame_buffer_release(struct drm_crtc *crtc,
 	}
 }
 
+static unsigned int mtk_crtc_std_kms_frame_weight(struct drm_crtc *crtc)
+{
+	struct mtk_drm_crtc *mtk_crtc = to_mtk_crtc(crtc);
+	unsigned int active = 0;
+	unsigned int i;
+
+	for (i = 0; i < mtk_crtc->layer_nr && i < PRIMARY_OVL_PHY_LAYER_NR; i++) {
+		struct drm_plane *plane = &mtk_crtc->planes[i].base;
+
+		if (plane->state && plane->state->visible)
+			active++;
+	}
+
+	if (active < 1)
+		active = 1;
+
+	return active * 100;
+}
+
 static bool mtk_crtc_check_valid_commit(struct drm_crtc *crtc,
 			struct mtk_crtc_state *crtc_state)
 {
@@ -3840,12 +4158,16 @@ static void mtk_crtc_update_ddp_state(struct drm_crtc *crtc,
 	unsigned int prop_lye_idx;
 	unsigned int pan_disp_frame_weight = 4;
 	bool hrt_valid = false;
+	bool standard_kms;
 	static unsigned int invalid_commit_count;
 
 	mutex_lock(&mtk_drm->lyeblob_list_mutex);
+	standard_kms = mtk_crtc_is_standard_kms(crtc);
 	prop_lye_idx = crtc_state->prop_val[CRTC_PROP_LYE_IDX];
 	list_for_each_entry_safe(lyeblob_ids, next, &mtk_drm->lyeblob_head,
 				 list) {
+		if (standard_kms)
+			break;
 		if (lyeblob_ids->lye_idx > prop_lye_idx) {
 			struct mtk_drm_lyeblob_ids *last = NULL, *it;
 
@@ -3948,8 +4270,13 @@ static void mtk_crtc_update_ddp_state(struct drm_crtc *crtc,
 	if (index == 0 && hrt_valid == false) {
 		unsigned int fence_idx = crtc_state->prop_val[CRTC_PROP_PRES_FENCE_IDX];
 
+		if (standard_kms)
+			pan_disp_frame_weight =
+				mtk_crtc_std_kms_frame_weight(crtc);
+
 		/* check invalid atomic commit and dump process backtrace */
-		if (mtk_crtc_check_valid_commit(crtc, crtc_state) == false) {
+		if (!standard_kms &&
+		    mtk_crtc_check_valid_commit(crtc, crtc_state) == false) {
 			invalid_commit_count++;
 			DDPPR_ERR("%s,%d, invalid commit fr(%s-%d/%s-%d),cnt:%u\n",
 				__func__, __LINE__,
@@ -4943,10 +5270,7 @@ static void ddp_cmdq_cb(struct cmdq_cb_data data)
 	else
 		DDPINFO("crtc%d is disabled so skip update hrt qos\n", id);
 
-	if (mtk_crtc->pending_needs_vblank) {
-		mtk_drm_crtc_finish_page_flip(mtk_crtc);
-		mtk_crtc->pending_needs_vblank = false;
-	}
+	mtk_drm_crtc_finish_page_flip(mtk_crtc);
 
 	drm_atomic_state_put(atomic_state);
 
@@ -5041,10 +5365,7 @@ static void ddp_cmdq_cb_blocking(struct mtk_cmdq_cb_data *cb_data)
 
 	mtk_crtc_update_hrt_qos(crtc, cb_data->misc);
 
-	if (mtk_crtc->pending_needs_vblank) {
-		mtk_drm_crtc_finish_page_flip(mtk_crtc);
-		mtk_crtc->pending_needs_vblank = false;
-	}
+	mtk_drm_crtc_finish_page_flip(mtk_crtc);
 
 	mtk_atomic_state_put_queue(atomic_state);
 
@@ -7787,6 +8108,9 @@ void mtk_drm_crtc_suspend(struct drm_crtc *crtc)
 	CRTC_MMP_EVENT_START(index, suspend,
 			mtk_crtc->enabled, 0);
 
+	if (crtc->state && !crtc->state->active)
+		mtk_crtc_flush_pending_event(crtc, crtc->state);
+
 	mtk_drm_crtc_wait_blank(mtk_crtc);
 
 	/* disable engine secure state */
@@ -8820,13 +9144,29 @@ static void mtk_drm_crtc_atomic_begin(struct drm_crtc *crtc,
 	mtk_drm_idlemgr_kick(__func__, crtc, 0);
 
 	if (state->base.event) {
+		bool standard_kms = mtk_crtc_is_standard_kms(crtc);
+		unsigned long event_flags;
+		int vblank_ret;
+
 		state->base.event->pipe = index;
-		if (drm_crtc_vblank_get(crtc) != 0)
+		vblank_ret = drm_crtc_vblank_get(crtc);
+		if (vblank_ret != 0 && !standard_kms)
 			DDPAEE("%s:%d, invalid vblank:%d, crtc:%p\n",
-				__func__, __LINE__,
-				drm_crtc_vblank_get(crtc), crtc);
-		mtk_crtc->event = state->base.event;
+				__func__, __LINE__, vblank_ret, crtc);
+
+		spin_lock_irqsave(&crtc->dev->event_lock, event_flags);
+		if (vblank_ret != 0 && standard_kms) {
+			drm_crtc_send_vblank_event(crtc, state->base.event);
+			if (!mtk_crtc->event)
+				mtk_crtc->event_has_vblank_ref = false;
+			DDPMSG("%s: vblank off (%d), event sent directly\n",
+				__func__, vblank_ret);
+		} else {
+			mtk_crtc->event = state->base.event;
+			mtk_crtc->event_has_vblank_ref = vblank_ret == 0;
+		}
 		state->base.event = NULL;
+		spin_unlock_irqrestore(&crtc->dev->event_lock, event_flags);
 	}
 
 	/*Msync 2.0: add Msync trace info*/
@@ -9071,6 +9411,7 @@ void mtk_drm_crtc_plane_disable(struct drm_crtc *crtc, struct drm_plane *plane,
 		DDPPR_ERR("%s invalid comp\n", __func__);
 		return;
 	}
+	mtk_crtc_std_kms_drop_comp_state(crtc, plane_state);
 	DDPINFO("%s+ plane_id:%d, comp_id:%d, comp_id:%d\n", __func__,
 		plane->index, comp->id, plane_state->comp_state.comp_id);
 
@@ -9109,6 +9450,17 @@ void mtk_drm_crtc_plane_disable(struct drm_crtc *crtc, struct drm_plane *plane,
 			comp = mtk_crtc_get_plane_comp(crtc, plane_state);
 			mtk_ddp_comp_layer_off(comp, comp_state->lye_id,
 					comp_state->ext_lye_id, cmdq_handle);
+		} else if (mtk_crtc_is_standard_kms(crtc)) {
+			unsigned int ovl_idx = 0;
+			struct mtk_ddp_comp *ovl =
+				mtk_crtc_std_kms_ovl(crtc, plane_index, &ovl_idx);
+
+			if (ovl)
+				mtk_ddp_comp_layer_off(ovl, ovl_idx, 0,
+						cmdq_handle);
+			else
+				DDPPR_ERR("%s: no OVL window for plane %u\n",
+					__func__, plane_index);
 		} else {
 			struct mtk_plane_state *state =
 				to_mtk_plane_state(plane->state);
@@ -9173,6 +9525,8 @@ void mtk_drm_crtc_plane_update(struct drm_crtc *crtc, struct drm_plane *plane,
 	struct cmdq_pkt *cmdq_handle = state->cmdq_handle;
 	int need_skip = state->prop_val[CRTC_PROP_SKIP_CONFIG];
 
+	mtk_crtc_std_kms_drop_comp_state(crtc, plane_state);
+
 	if (comp && !need_skip)
 		DDPINFO("%s+ plane_id:%d, comp_id:%d, comp_id:%d\n", __func__,
 			plane->index, comp->id, plane_state->comp_state.comp_id);
@@ -9185,6 +9539,17 @@ void mtk_drm_crtc_plane_update(struct drm_crtc *crtc, struct drm_plane *plane,
 			if (comp)
 				mtk_crtc_dual_layer_config(mtk_crtc, comp, plane_index,
 					plane_state, cmdq_handle);
+		} else if (plane_state->comp_state.comp_id == 0 &&
+			   mtk_crtc_is_standard_kms(crtc)) {
+			unsigned int ovl_idx = 0;
+
+			comp = mtk_crtc_std_kms_ovl(crtc, plane_index, &ovl_idx);
+			if (comp)
+				mtk_ddp_comp_layer_config(comp, ovl_idx, plane_state,
+						  cmdq_handle);
+			else
+				DDPPR_ERR("%s: no OVL window for plane %u\n",
+					__func__, plane_index);
 		} else {
 			comp = mtk_crtc_get_plane_comp(crtc, plane_state);
 			if (comp)
@@ -9196,6 +9561,17 @@ void mtk_drm_crtc_plane_update(struct drm_crtc *crtc, struct drm_plane *plane,
 #else
 		mtk_wb_atomic_commit(mtk_crtc);
 #endif
+	} else if (!plane_state->pending.enable && !need_skip &&
+		   plane_state->comp_state.comp_id == 0 &&
+		   mtk_crtc_is_standard_kms(crtc)) {
+		unsigned int ovl_idx = 0;
+
+		comp = mtk_crtc_std_kms_ovl(crtc, plane_index, &ovl_idx);
+		if (comp)
+			mtk_ddp_comp_layer_off(comp, ovl_idx, 0, cmdq_handle);
+		else
+			DDPPR_ERR("%s: no OVL window for plane %u\n",
+				__func__, plane_index);
 	} else if (state->prop_val[CRTC_PROP_USER_SCEN] &
 		USER_SCEN_BLANK && !need_skip) {
 	/* plane disable at mtk_crtc_get_plane_comp_state() actually */
@@ -10025,10 +10401,12 @@ static void mtk_drm_crtc_atomic_flush(struct drm_crtc *crtc,
 	struct drm_crtc_state *crtc_state = crtc->state;
 	struct mtk_crtc_state *state = to_mtk_crtc_state(crtc_state);
 	struct cmdq_pkt *cmdq_handle = state->cmdq_handle;
+	const bool standard_kms = mtk_crtc_is_standard_kms(crtc);
 
 	if (unlikely((long)cmdq_handle >= 0)) {
 		pr_err_once("MINDONE-DRMFIX: bogus cmdq_handle=%px, frame skipped\n",
 			cmdq_handle);
+		mtk_crtc_flush_pending_event(crtc, crtc_state);
 		return;
 	}
 	struct mtk_cmdq_cb_data *cb_data;
@@ -10040,6 +10418,7 @@ static void mtk_drm_crtc_atomic_flush(struct drm_crtc *crtc,
 	struct mtk_panel_params *params =
 			mtk_drm_get_lcm_ext_params(crtc);
 	bool need_disable = false;
+	bool armed = false;
 	int flush_count = 0;
 	unsigned int retry_count = 0;
 
@@ -10078,8 +10457,14 @@ static void mtk_drm_crtc_atomic_flush(struct drm_crtc *crtc,
 		goto end;
 	}
 
-	if (mtk_crtc->event)
-		mtk_crtc->pending_needs_vblank = true;
+	if (!standard_kms) {
+		unsigned long flush_flags;
+
+		spin_lock_irqsave(&crtc->dev->event_lock, flush_flags);
+		if (mtk_crtc->event)
+			mtk_crtc->pending_needs_vblank = true;
+		spin_unlock_irqrestore(&crtc->dev->event_lock, flush_flags);
+	}
 
 	for (i = 0; i < mtk_crtc->layer_nr; i++) {
 		struct drm_plane *plane = &mtk_crtc->planes[i].base;
@@ -10266,6 +10651,13 @@ static void mtk_drm_crtc_atomic_flush(struct drm_crtc *crtc,
 		DDPPR_ERR("mtk_crtc_gce_flush failed!\n");
 		goto end;
 	}
+#endif
+#endif
+	armed = true;
+	if (standard_kms)
+		mtk_crtc_arm_std_kms_vblank(crtc);
+#ifndef DRM_CMDQ_DISABLE
+#ifndef MTK_DRM_CMDQ_ASYNC
 	ddp_cmdq_cb_blocking(cb_data);
 #endif
 #endif
@@ -10350,6 +10742,8 @@ static void mtk_drm_crtc_atomic_flush(struct drm_crtc *crtc,
 	}
 
 end:
+	if (!armed && standard_kms)
+		mtk_crtc_flush_pending_event(crtc, crtc_state);
 #ifdef DRM_CMDQ_DISABLE
 	trigger_without_cmdq(crtc);
 #endif
@@ -11625,6 +12019,7 @@ int mtk_drm_crtc_create(struct drm_device *drm_dev,
 					mtk_crtc, "ddp_cmdq_trig");
 	}
 
+	init_waitqueue_head(&mtk_crtc->event_wq);
 	init_waitqueue_head(&mtk_crtc->present_fence_wq);
 	atomic_set(&mtk_crtc->pf_event, 0);
 	mtk_crtc->pf_release_thread =

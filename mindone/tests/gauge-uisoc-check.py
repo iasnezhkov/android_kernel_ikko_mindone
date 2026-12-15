@@ -19,6 +19,11 @@ POSITIVE_CASES = (
     (10000, 20000, 6200, 100, 200, 124),
     (6300, 20000, 0, 100, 200, 20),
     (6300, 1000, 0, 100, 15, 15),
+    (9700, 20000, 10000, 100, 200, 206),
+    (9900, 20000, 10000, 100, 200, 202),
+    (10000, 20000, 10000, 100, 200, 200),
+    (10000, 20000, 0, 100, 200, 20),
+    (10000, 1000, 10000, 100, 15, 15),
 )
 ZERO_CASES = (
     (0, 20000, 6200, 100, 100, 100),
@@ -31,6 +36,9 @@ MUTATIONS = (
     ("change-positive-divisor", "/ algo->ui_soc;", "/ (algo->ui_soc + 1);"),
     ("lose-one-percent-low-gap", "if (algo->ui_soc <= 100)\n\t\talgo->lt_gap =", "if (algo->ui_soc < 100)\n\t\talgo->lt_gap ="),
     ("lose-minimum-low-gap", "if (algo->lt_gap < CAR_MIN_GAP)", "if (false)"),
+    ("lose-one-percent-high-gap", "if (algo->ui_soc <= 100)\n\t\talgo->ht_gap =", "if (algo->ui_soc < 100)\n\t\talgo->ht_gap ="),
+    ("lose-minimum-high-gap", "if (algo->ht_gap < CAR_MIN_GAP)", "if (false)"),
+    ("inflate-high-gap", "algo->ht_gap = algo->quse_tb1 / 100;", "algo->ht_gap = algo->quse_tb1 / 50;"),
 )
 
 

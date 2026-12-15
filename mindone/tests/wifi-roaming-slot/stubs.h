@@ -27,7 +27,7 @@
 #define STORE(x, value) __atomic_store_n(&(x), value, __ATOMIC_SEQ_CST)
 #define offsetofend(type, member) (offsetof(type, member) + sizeof(((type *)0)->member))
 static unsigned scenario, initialization_count;
-static int main_actor, caller_actor, role_actor, hif_actor, rx_actor;
+static int main_actor, caller_actor, control_actor, role_actor, hif_actor, rx_actor;
 static _Thread_local void *tls_current;
 static _Thread_local unsigned atomic_context;
 #define current tls_current

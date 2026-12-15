@@ -46,7 +46,8 @@ def main():
     args = parser.parse_args()
     relative = Path("mindone/modules/mt6358_battery")
     filenames = ("mtk_battery.c", "mtk_battery_algo.c", "mtk_battery_daemon.c",
-                 "mt6358-gauge.c", "mtk_battery_coulomb_service.c", "mtk_gauge.h")
+                 "mt6358-gauge.c", "mtk_battery_coulomb_service.c", "mtk_gauge.h",
+                 "mtk_battery.h")
     sources = {name: (args.kernel_tree / relative / name).read_text() for name in filenames}
     tests = Path(__file__).resolve().parent
     for name, filename, target, before, after, runner, extra in MUTATIONS:

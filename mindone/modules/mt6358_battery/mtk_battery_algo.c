@@ -4,6 +4,7 @@
  * Author Wy Chuang<wy.chuang@mediatek.com>
  */
 
+#include <linux/math64.h>
 #include <linux/slab.h>
 #include "mtk_battery.h"
 
@@ -1222,9 +1223,87 @@ void fgr_update_c_dod(struct mtk_battery *gm)
 	fgr_update_c_dod_car(gm, gauge_get_int_property(GAUGE_PROP_COULOMB));
 }
 
+static bool fgr_cold_boot_relaxed(struct mtk_battery *gm)
+{
+	int threshold = gm->fg_cust_data.pmic_shutdown_time;
+
+	if (threshold <= 0)
+		threshold = FGR_COLD_BOOT_RELAX_SECONDS;
+
+	return gm->pl_shutdown_time >= threshold;
+}
+
+static int fgr_cold_boot_vbat(struct mtk_battery *gm)
+{
+	if (gm->ptim_lk_v >= FGR_COLD_BOOT_VBAT_MIN_01MV &&
+		gm->ptim_lk_v <= FGR_COLD_BOOT_VBAT_MAX_01MV)
+		return gm->ptim_lk_v;
+	if (gm->ptim_lk_v >= FGR_COLD_BOOT_VBAT_MIN &&
+		gm->ptim_lk_v <= FGR_COLD_BOOT_VBAT_MAX)
+		return gm->ptim_lk_v * UNIT_TRANS_10;
+
+	return 0;
+}
+
+static int fgr_cold_boot_rac(struct mtk_battery *gm)
+{
+	struct fuel_gauge_custom_data *pdata = &gm->fg_cust_data;
+	int cell, rac = 0;
+
+	if (gauge_get_property(GAUGE_PROP_PTIM_RESIST, &rac) < 0)
+		rac = 0;
+
+	if (rac > 0) {
+		if (rac > FGR_COLD_BOOT_RAC_MAX / FGR_COLD_BOOT_RAC_SCALE)
+			rac = FGR_COLD_BOOT_RAC_MAX / FGR_COLD_BOOT_RAC_SCALE;
+		rac *= FGR_COLD_BOOT_RAC_SCALE;
+	} else {
+		cell = gm->algo.fg_resistance_bat;
+		if (cell <= 0)
+			cell = FGR_COLD_BOOT_CELL_R;
+		rac = pdata->r_fg_value + pdata->fg_meter_resistance + cell;
+	}
+
+	if (rac > FGR_COLD_BOOT_RAC_MAX)
+		rac = FGR_COLD_BOOT_RAC_MAX;
+
+	return rac;
+}
+
+static int fgr_cold_boot_ocv(struct mtk_battery *gm, int init_swocv)
+{
+	int vbat, delta, rac;
+
+	vbat = fgr_cold_boot_vbat(gm);
+	if (vbat <= 0)
+		return init_swocv;
+	if (gm->ptim_lk_i < -FGR_COLD_BOOT_IBAT_MAX ||
+		gm->ptim_lk_i > FGR_COLD_BOOT_IBAT_MAX)
+		return init_swocv;
+	if (gm->ptim_lk_i == 0)
+		return vbat;
+
+	rac = fgr_cold_boot_rac(gm);
+	if (rac <= 0)
+		return vbat;
+
+	delta = (int)div_s64((s64)gm->ptim_lk_i * rac, FGR_COLD_BOOT_IR_DIV);
+	if (delta > FGR_COLD_BOOT_IR_MAX)
+		delta = FGR_COLD_BOOT_IR_MAX;
+	else if (delta < -FGR_COLD_BOOT_IR_MAX)
+		delta = -FGR_COLD_BOOT_IR_MAX;
+
+	bm_err("[%s]lk_v %d lk_i %d rac %d delta %d ocv %d swocv %d\n",
+		__func__, gm->ptim_lk_v, gm->ptim_lk_i, rac,
+		delta, vbat - delta, init_swocv);
+
+	return vbat - delta;
+}
+
 int fgr_dod_init(struct mtk_battery *gm)
 {
 	int init_swocv, con0_soc, con0_uisoc;
+	bool relaxed;
 	int ret;
 
 	struct mtk_battery_algo *algo;
@@ -1253,8 +1332,10 @@ int fgr_dod_init(struct mtk_battery *gm)
 		return ret;
 	init_swocv *= 10;
 	algo->rtc_ui_soc = UNIT_TRANS_100 * con0_uisoc;
+	relaxed = fgr_cold_boot_relaxed(gm);
 
-	if (algo->rtc_ui_soc == 0 || con0_soc == 0) {
+	if (algo->rtc_ui_soc == 0 || con0_soc == 0 || relaxed) {
+		init_swocv = fgr_cold_boot_ocv(gm, init_swocv);
 		algo->rtc_ui_soc = OCV_to_SOC_c(gm, init_swocv);
 		algo->fg_c_d0_soc = algo->rtc_ui_soc;
 
@@ -1266,11 +1347,12 @@ int fgr_dod_init(struct mtk_battery *gm)
 		}
 
 		algo->ui_d0_soc = algo->rtc_ui_soc;
-		bm_err("[%s]rtcui=0 case,init_swocv=%d,OCV_to_SOC_c=%d ui:[%d %d] con0_soc=[%d %d]\n",
+		bm_err("[%s]rtcui=0 case,init_swocv=%d,OCV_to_SOC_c=%d ui:[%d %d] con0_soc=[%d %d] off %d relaxed %d\n",
 			__func__,
 			init_swocv, algo->fg_c_d0_soc,
 			algo->ui_d0_soc, algo->rtc_ui_soc,
-			con0_soc, con0_uisoc);
+			con0_soc, con0_uisoc,
+			gm->pl_shutdown_time, relaxed);
 	} else {
 		algo->ui_d0_soc = algo->rtc_ui_soc;
 		algo->fg_c_d0_soc = UNIT_TRANS_100 * con0_soc;
@@ -1318,6 +1400,7 @@ void fgr_dlpt_sd_handler(struct mtk_battery *gm)
 {
 	gm->algo.ui_soc = 0;
 	gm->algo.low_tracking_enable = 0;
+	gm->algo.full_tracking_enable = 0;
 	set_fg_time(gm, 0);
 	battery_set_property(BAT_PROP_ENABLE_UISOC_HT_INT, 0);
 	battery_set_property(BAT_PROP_ENABLE_UISOC_LT_INT, 0);
@@ -1327,6 +1410,7 @@ void fgr_dlpt_sd_handler(struct mtk_battery *gm)
 
 void fgr_shutdown_int_handler(struct mtk_battery *gm)
 {
+	gm->algo.full_tracking_enable = 0;
 	gm->algo.low_tracking_enable = 1;
 	set_fg_time(gm, gm->fg_cust_data.discharge_tracking_time);
 	fgr_imix_error_calibration(gm);
@@ -1733,24 +1817,36 @@ void fgr_time_handler(struct mtk_battery *gm)
 	ptable = &gm->fg_table_cust_data;
 	pdata = &gm->fg_cust_data;
 
-	bm_debug("[%s][IN] chr:%d, low_tracking:%d ui_soc:%d\n",
+	bm_debug("[%s][IN] chr:%d, low_tracking:%d full_tracking:%d ui_soc:%d\n",
 		__func__, is_charger_exist,
-		algo->low_tracking_enable, algo->ui_soc);
+		algo->low_tracking_enable,
+		algo->full_tracking_enable, algo->ui_soc);
 
-	if (algo->low_tracking_enable) {
-		if (is_charger_exist)
-			return;
+	if (algo->full_tracking_enable) {
+		if (is_charger_exist == false || !READ_ONCE(gm->b_EOC))
+			algo->full_tracking_enable = 0;
+		else if (algo->ui_soc + FGR_EOC_TRACKING_STEP >= 10000) {
+			algo->ui_soc = 10000;
+			algo->full_tracking_enable = 0;
+		} else
+			algo->ui_soc = algo->ui_soc + FGR_EOC_TRACKING_STEP;
+	}
 
-		if (is_charger_exist == false) {
-			algo->ui_soc = algo->ui_soc - 100;
-			if (algo->ui_soc <= 0) {
-				algo->ui_soc = 0;
-				algo->low_tracking_enable = 0;
-			}
+	if (algo->low_tracking_enable && is_charger_exist == false) {
+		algo->ui_soc = algo->ui_soc - 100;
+		if (algo->ui_soc <= 0) {
+			algo->ui_soc = 0;
+			algo->low_tracking_enable = 0;
 		}
 	}
+
+	if (algo->low_tracking_enable && is_charger_exist)
+		return;
+
 	if (algo->low_tracking_enable)
 		set_fg_time(gm, gm->fg_cust_data.discharge_tracking_time);
+	else if (algo->full_tracking_enable)
+		set_fg_time(gm, gm->fg_cust_data.charge_tracking_time);
 	else
 		set_fg_time(gm, 0);
 }
@@ -1872,8 +1968,69 @@ void fgr_chr_full_int_handler(struct mtk_battery *gm)
 
 	fgr_learn_aging_factor(gm, car_now, 10000);
 
-	bm_err("[%s]car %d aging %d\n",
-		__func__, car_now, algo->aging_factor);
+	algo->low_tracking_enable = 0;
+	Set_fg_c_d0_by_ocv(gm, SOC_to_OCV_c(gm, 10000));
+	algo->fg_c_d0_car = car_now;
+	algo->prev_car_bat0 = car_now;
+	fgr_update_c_dod_car(gm, car_now);
+	fgr_set_soc_by_vc_mode(gm);
+
+	if (algo->ui_soc > 10000)
+		algo->ui_soc = 10000;
+
+	if (algo->ui_soc + FGR_EOC_UISOC_STEP >= 10000) {
+		algo->ui_soc = 10000;
+		algo->full_tracking_enable = 0;
+		set_fg_time(gm, 0);
+	} else {
+		algo->full_tracking_enable = 1;
+		set_fg_time(gm, gm->fg_cust_data.charge_tracking_time);
+	}
+
+	fgr_update_fg_bat_int1_threshold(gm);
+	battery_set_property(BAT_PROP_COULOMB_INT_GAP,
+		algo->fg_bat_int1_gap);
+	fgr_update_uisoc_ht(gm);
+	fgr_update_uisoc_lt(gm);
+
+	bm_err("[%s]car %d aging %d ui_soc %d soc %d d0[%d %d] full_tracking %d\n",
+		__func__, car_now, algo->aging_factor,
+		algo->ui_soc, algo->soc, algo->fg_c_d0_soc,
+		algo->fg_c_d0_car, algo->full_tracking_enable);
+}
+
+void fgr_charger_int_handler(struct mtk_battery *gm, bool charger_in)
+{
+	struct mtk_battery_algo *algo = &gm->algo;
+
+	if (charger_in) {
+		algo->low_tracking_enable = 0;
+	} else {
+		algo->full_tracking_enable = 0;
+		algo->low_tracking_enable = get_shutdown_cond(gm) == 1 ? 1 : 0;
+	}
+
+	fgr_update_c_dod(gm);
+	fgr_set_soc_by_vc_mode(gm);
+	fgr_update_fg_bat_int1_threshold(gm);
+	battery_set_property(BAT_PROP_COULOMB_INT_GAP,
+		algo->fg_bat_int1_gap);
+	fgr_update_uisoc_ht(gm);
+	fgr_update_uisoc_lt(gm);
+	algo->prev_car_bat0 = algo->car;
+
+	if (algo->low_tracking_enable)
+		set_fg_time(gm, gm->fg_cust_data.discharge_tracking_time);
+	else if (algo->full_tracking_enable)
+		set_fg_time(gm, gm->fg_cust_data.charge_tracking_time);
+	else
+		set_fg_time(gm, 0);
+
+	bm_err("[%s]in %d car %d soc %d ui_soc %d gap[%d %d %d] low %d full %d\n",
+		__func__, charger_in, algo->car, algo->soc,
+		algo->ui_soc, algo->fg_bat_int1_gap, algo->ht_gap,
+		algo->lt_gap, algo->low_tracking_enable,
+		algo->full_tracking_enable);
 }
 
 void fgr_reset_nvram_int_handler(struct mtk_battery *gm)
@@ -2015,6 +2172,22 @@ void do_fg_algo(struct mtk_battery *gm, unsigned int intr_num,
 	case FG_INTR_CHR_FULL:
 		fgr_chr_full_int_handler(gm);
 		fgr_int_end_flow(gm, FG_INTR_CHR_FULL);
+		break;
+	case FG_INTR_CHARGER_IN:
+		fgr_charger_int_handler(gm, true);
+		fgr_int_end_flow(gm, FG_INTR_CHARGER_IN);
+		break;
+	case FG_INTR_CHARGER_OUT:
+		fgr_charger_int_handler(gm, false);
+		fgr_int_end_flow(gm, FG_INTR_CHARGER_OUT);
+		break;
+	case FG_INTR_TIMER_UPDATE:
+		fgr_bat_int1_handler(gm);
+		fgr_int_end_flow(gm, FG_INTR_TIMER_UPDATE);
+		break;
+	case FG_INTR_NAG_C_DLTV:
+		fgr_bat_int1_handler(gm);
+		fgr_int_end_flow(gm, FG_INTR_NAG_C_DLTV);
 		break;
 	case FG_INTR_RESET_NVRAM:
 		fgr_reset_nvram_int_handler(gm);
@@ -2185,13 +2358,13 @@ int battery_algo_init(struct mtk_battery *gm)
 	ret = fgr_set_int1(gm);
 	if (ret)
 		goto restore;
-	ret = gauge_set_property(GAUGE_PROP_IS_NVRAM_FAIL_MODE, 1);
+	ret = gauge_set_property(GAUGE_PROP_IS_NVRAM_FAIL_MODE, 0);
 	if (ret < 0)
 		goto restore;
 	ret = gauge_get_property(GAUGE_PROP_IS_NVRAM_FAIL_MODE, &handoff);
 	if (ret < 0)
 		goto restore;
-	if (handoff != 1) {
+	if (handoff != 0) {
 		ret = -EIO;
 		goto restore;
 	}

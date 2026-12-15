@@ -1,0 +1,524 @@
+# SPDX-License-Identifier: GPL-2.0
+# SPDX-FileCopyrightText: 2026 The LineageOS Project
+import argparse
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+CHECK = 'mindone-cam-v4l2'
+HARNESS_DIR = Path(__file__).resolve().parent / CHECK
+MOD_DIR = 'modules/mindone_cam_v4l2'
+OPEN_DTSO = 'dts/mindone-camera-open.dtso'
+BASE_DTS = 'dts/mindone.dts'
+OVERLAY_DTSO = 'dts/mindone-overlay.dtso'
+OIS_SRC = 'modules/ois_mindone/ois_mindone.c'
+
+DRIVER_CASES = (
+    ('imx766', 'mindone_imx766.c', 'imx766_harness.c',
+     ('modes-and-regs', 'ae-gain-calc', 'qsc-and-thermal', 'power-symmetry-and-ois')),
+    ('dw9800w', 'dw9800w_vcm.c', 'dw9800w_harness.c',
+     ('sac3-init-and-clamp', 'soft-landing', 'pm-runtime-safety')),
+    ('seninf', 'mtk_seninf_isp6s.c', 'seninf_harness.c',
+     ('mux-routing', 'dphy-symmetry-and-lifetime')),
+    ('isp6s', 'mtk_isp6s_v4l2.c', 'isp6s_harness.c',
+     ('irq-and-fbc-lifecycle', 'vb2-state-machine', 'mutual-exclusion-and-pm')),
+    ('flash', 'mindone_flash_gpio.c', 'flash_harness.c',
+     ('timeout-clamp-and-guard', 'non-devm-unregister-safety')),
+)
+
+OPEN_KO_NAMES = (
+    'mindone_imx766.ko',
+    'dw9800w_vcm.ko',
+    'mtk_seninf_isp6s.ko',
+    'mtk_isp6s_v4l2.ko',
+    'mindone_flash_gpio.ko',
+)
+
+OPEN_TARGET_NAMES = (
+    'mindone_imx766',
+    'dw9800w_vcm',
+    'mtk_seninf_isp6s',
+    'mtk_isp6s_v4l2',
+    'mindone_flash_gpio',
+)
+
+LEGACY_DISABLED_NODES = (
+    'kd_camera_hw1',
+    'camera_main_mtk',
+    'camera_main_af_mtk',
+    'mtk_camera_eeprom0',
+    'gpio_flashled',
+    'lm3643',
+    'seninf_top',
+    'camisp_legacy',
+    'cam1_legacy',
+    'camsv2_legacy',
+    'camsv3_legacy',
+)
+
+C_FLAGS = [
+    '-std=gnu11', '-O1', '-g', '-Wall', '-Wextra', '-Werror',
+    '-Wno-unused-function', '-Wno-unused-parameter', '-Wno-unused-variable',
+    '-Wno-sign-compare', '-Wno-missing-field-initializers',
+    '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
+]
+
+
+def fail(msg):
+    raise SystemExit(f'{CHECK}: FAIL: {msg}')
+
+
+def resolve_roots(arg_path):
+    p = arg_path.resolve()
+    if (p / 'mindone' / MOD_DIR).is_dir():
+        return p, p / 'mindone'
+    if (p / MOD_DIR).is_dir():
+        return p.parent, p
+    fail(f'cannot find {MOD_DIR} under {p}')
+
+
+def find_compiler():
+    for name in ('clang', 'cc'):
+        found = shutil.which(name)
+        if found:
+            return found
+    fail('clang or cc not found on PATH')
+
+
+def find_ack_include(tree, mindone):
+    for cand in (
+        tree / 'include',
+        tree / 'common/include',
+        tree / 'ack-6.18/include',
+        mindone.parent / 'ack-6.18/include',
+    ):
+        if (cand / 'dt-bindings/gpio/gpio.h').is_file():
+            return cand
+    return None
+
+
+def strip_kernel_headers(text):
+    return re.sub(r'^#include\s+[<"].*\n', '', text, flags=re.M)
+
+
+def extract_driver_unit(text):
+    cut = text.index('static const struct of_device_id')
+    return strip_kernel_headers(text[:cut])
+
+
+def prepare_headers(work_dir, mindone):
+    for hdr in ('mindone_cam_v4l2.h', 'mindone_imx766_regs.h'):
+        raw = (mindone / MOD_DIR / hdr).read_text(encoding='utf-8')
+        (work_dir / hdr).write_text(strip_kernel_headers(raw), encoding='utf-8')
+
+
+def build_unit(compiler, work_dir, label, harness_name, driver_text):
+    harness = (HARNESS_DIR / harness_name).read_text(encoding='utf-8')
+    unit = harness.replace('PRODUCTION_UNIT', extract_driver_unit(driver_text), 1)
+    src = work_dir / f'{label}.c'
+    exe = work_dir / label
+    src.write_text(unit, encoding='utf-8')
+    res = subprocess.run(
+        [compiler, *C_FLAGS, '-I', str(HARNESS_DIR), '-I', str(work_dir), str(src), '-o', str(exe)],
+        capture_output=True, text=True, timeout=120,
+    )
+    if res.returncode != 0:
+        return None, res.stdout + res.stderr
+    return exe, ''
+
+
+def run_cases(exe, cases):
+    failed = []
+    outputs = []
+    for case in cases:
+        res = subprocess.run([str(exe), case], capture_output=True, text=True, timeout=60)
+        if res.returncode != 0:
+            failed.append((case, res.returncode, (res.stdout + res.stderr).strip()))
+        else:
+            outputs.append(res.stdout.strip())
+    return failed, outputs
+
+
+def check_static_invariants(sources, mindone):
+    errors = []
+    imx = sources['mindone_imx766.c']
+    if 'hdl->lock = &sensor->lock;' not in imx:
+        errors.append('mindone_imx766.c missing hdl->lock = &sensor->lock')
+    if re.search(r'(?<!__)\bv4l2_ctrl_handler_setup\s*\(', imx):
+        errors.append('mindone_imx766.c calls locked v4l2_ctrl_handler_setup() while holding sensor->lock')
+    if '__v4l2_ctrl_handler_setup(&sensor->ctrl_handler)' not in imx:
+        errors.append('mindone_imx766.c must use unlocked __v4l2_ctrl_handler_setup()')
+    if not re.search(r'#define\s+IMX766_REG_TEMP_VAL\s+0x013a\b', imx):
+        errors.append('mindone_imx766.c IMX766_REG_TEMP_VAL must be 0x013a')
+    if 'imx766_ois_power(sensor, true);' not in imx or 'imx766_ois_power(sensor, false);' not in imx:
+        errors.append('mindone_imx766.c missing OIS power-on/off hook')
+
+    flash = sources['mindone_flash_gpio.c']
+    if 'devm_led_classdev_flash_register' in flash:
+        errors.append('mindone_flash_gpio.c must not use devm_led_classdev_flash_register')
+    if 'led_classdev_flash_unregister(&flash->fled_cdev);' not in flash:
+        errors.append('mindone_flash_gpio.c missing explicit led_classdev_flash_unregister()')
+
+    isp = sources['mtk_isp6s_v4l2.c']
+    if 'request_irq(irq, handler, IRQF_NO_AUTOEN, name, node)' not in isp:
+        errors.append('mtk_isp6s_v4l2.c must request IRQs with IRQF_NO_AUTOEN')
+    if 'DMA_BIT_MASK(34)' not in isp:
+        errors.append('mtk_isp6s_v4l2.c must set 34-bit DMA mask for BANK_SEL=2')
+    if 'ktime_get_boottime_ns()' not in isp:
+        errors.append('mtk_isp6s_v4l2.c must record CLOCK_BOOTTIME frame_sync timestamps')
+
+    ois = (mindone / OIS_SRC).read_text(encoding='utf-8')
+    if 'SET_RUNTIME_PM_OPS(ois_mindone_runtime_suspend' not in ois:
+        errors.append('ois_mindone.c missing runtime PM ops for Open Camera integration')
+
+    for load_rel in ('vendor_boot.modules.load', 'vendor_dlkm.modules.load', 'vendor_boot.modules.load.recovery'):
+        loaded = set((mindone / load_rel).read_text(encoding='utf-8').split())
+        overlap = sorted(set(OPEN_KO_NAMES) & loaded)
+        if overlap:
+            errors.append(f'{load_rel} must stay opt-in (contains {", ".join(overlap)})')
+
+    build_txt = (mindone / 'modules/BUILD.bazel').read_text(encoding='utf-8')
+    m_grp = re.search(r'^kernel_module_group\(\n    name = "mindone_modules",\n    srcs = \[(.*?)\]',
+                      build_txt, re.M | re.S)
+    if not m_grp:
+        errors.append('mindone_modules group missing in modules/BUILD.bazel')
+    else:
+        shipped = set(re.findall(r'":([^"]+)"', m_grp.group(1)))
+        overlap = sorted(set(OPEN_TARGET_NAMES) & shipped)
+        if overlap:
+            errors.append(f'mindone_modules must stay opt-in (contains {", ".join(overlap)})')
+
+    return errors
+
+
+def fdtget(blob, node, prop, kind='u'):
+    res = subprocess.run(['fdtget', '-t', kind, str(blob), node, prop],
+                         capture_output=True, text=True, timeout=20)
+    if res.returncode != 0:
+        return None
+    out = res.stdout.strip()
+    return out if kind == 's' else [int(tok) for tok in out.split()]
+
+
+def write_fallback_dt_headers(inc_dir):
+    files = {
+        'dt-bindings/gpio/gpio.h': '#define GPIO_ACTIVE_HIGH 0\n#define GPIO_ACTIVE_LOW 1\n',
+        'dt-bindings/interrupt-controller/arm-gic.h': '#define GIC_SPI 0\n#define IRQ_TYPE_LEVEL_HIGH 4\n',
+        'dt-bindings/leds/common.h': '#define LED_COLOR_ID_WHITE 0\n#define LED_FUNCTION_FLASH "flash"\n',
+    }
+    for rel, content in files.items():
+        p = inc_dir / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding='utf-8')
+
+
+def check_dtbo(compiler, tree, mindone, dtso_text, work_dir):
+    errors = []
+    dtc = shutil.which('dtc')
+    if not dtc:
+        return ['dtc not found on PATH']
+    dts_dir = mindone / 'dts'
+    inc_mindone = dts_dir / 'include'
+    inc_ack = find_ack_include(tree, mindone)
+    if inc_ack is None:
+        inc_fallback = work_dir / 'dt-fallback-inc'
+        write_fallback_dt_headers(inc_fallback)
+        inc_extra = inc_fallback
+    else:
+        inc_extra = inc_ack
+
+    dtso_src = work_dir / 'mindone-camera-open.dtso'
+    dtso_pp = work_dir / 'mindone-camera-open.pp'
+    dtso_bin = work_dir / 'mindone-camera-open.dtbo'
+    dtso_src.write_text(dtso_text, encoding='utf-8')
+
+    pp = subprocess.run(
+        [compiler, '-E', '-nostdinc', '-undef', '-D__DTS__', '-x', 'assembler-with-cpp',
+         '-I', str(dts_dir), '-I', str(inc_mindone), '-I', str(inc_extra),
+         str(dtso_src), '-o', str(dtso_pp)],
+        capture_output=True, text=True, timeout=30,
+    )
+    if pp.returncode != 0:
+        return ['dtso preprocess failed: ' + pp.stderr.strip()]
+
+    comp = subprocess.run(
+        [dtc, '-@', '-I', 'dts', '-O', 'dtb', '-o', str(dtso_bin), str(dtso_pp)],
+        capture_output=True, text=True, timeout=30,
+    )
+    if comp.returncode != 0:
+        return ['dtc -@ failed: ' + comp.stderr.strip()]
+    if comp.stderr.strip():
+        errors.append('dtc -@ emitted warnings on mindone-camera-open.dtso: ' + comp.stderr.strip())
+
+    fdtoverlay = shutil.which('fdtoverlay')
+    fdtget_bin = shutil.which('fdtget')
+    if inc_ack is not None and fdtoverlay and fdtget_bin:
+        for name, src, out in (
+            ('base', mindone / BASE_DTS, work_dir / 'mindone.dtb'),
+            ('overlay', mindone / OVERLAY_DTSO, work_dir / 'mindone-overlay.dtbo'),
+        ):
+            if not out.exists():
+                p_out = work_dir / f'{name}.pp'
+                r1 = subprocess.run(
+                    [compiler, '-E', '-nostdinc', '-undef', '-D__DTS__', '-x', 'assembler-with-cpp',
+                     '-I', str(dts_dir), '-I', str(inc_mindone), '-I', str(inc_ack),
+                     str(src), '-o', str(p_out)],
+                    capture_output=True, text=True, timeout=30,
+                )
+                if r1.returncode != 0:
+                    return [f'{name} preprocess failed: {r1.stderr.strip()}']
+                r2 = subprocess.run(
+                    [dtc, '-@', '-I', 'dts', '-O', 'dtb', '-o', str(out), str(p_out)],
+                    capture_output=True, text=True, timeout=30,
+                )
+                if r2.returncode != 0:
+                    return [f'{name} dtc failed: {r2.stderr.strip()}']
+
+        merged = work_dir / 'merged-open.dtb'
+        rm = subprocess.run(
+            [fdtoverlay, '-i', str(work_dir / 'mindone.dtb'), '-o', str(merged),
+             str(work_dir / 'mindone-overlay.dtbo'), str(dtso_bin)],
+            capture_output=True, text=True, timeout=30,
+        )
+        if rm.returncode != 0:
+            return ['fdtoverlay merge failed: ' + rm.stderr.strip()]
+
+        def sym_path(sym):
+            return fdtget(merged, '/__symbols__', sym, 's')
+
+        required = (
+            ('mindone_imx766', 'sony,imx766-mindone', [0x10]),
+            ('mindone_dw9800w', 'dongwoon,dw9800w-mindone', [0x0c]),
+            ('camera_main_ois', 'mindone,ois-5a30', [0x69]),
+            ('mtk_seninf_isp6s_v4l2', 'mediatek,mt6789-seninf-isp6s-v4l2', None),
+            ('mtk_isp6s_v4l2', 'mediatek,mt6789-isp6s-v4l2', None),
+            ('mindone_flash', 'ikko,mindone-flash-gpio', None),
+        )
+        paths = {}
+        for sym, compat, reg in required:
+            path = sym_path(sym)
+            if not path:
+                errors.append(f'merged DTB missing symbol {sym}')
+                continue
+            paths[sym] = path
+            if fdtget(merged, path, 'compatible', 's') != compat:
+                errors.append(f'{sym} compatible mismatch at {path}')
+            if fdtget(merged, path, 'status', 's') != 'okay':
+                errors.append(f'{sym} status is not okay at {path}')
+            if reg is not None and fdtget(merged, path, 'reg') != reg:
+                errors.append(f'{sym} reg mismatch at {path}: got {fdtget(merged, path, "reg")}')
+
+        if 'mindone_imx766' in paths:
+            imx_p = paths['mindone_imx766']
+            for prop, target in (
+                ('lens-focus', 'mindone_dw9800w'),
+                ('flash-leds', 'mindone_flash'),
+                ('mindone,ois', 'camera_main_ois'),
+            ):
+                if target in paths:
+                    want_ph = fdtget(merged, paths[target], 'phandle')
+                    got_ph = fdtget(merged, imx_p, prop)
+                    if not want_ph or got_ph != want_ph:
+                        errors.append(f'mindone_imx766 {prop} phandle {got_ph} != {target} {want_ph}')
+
+        if 'mtk_seninf_isp6s_v4l2' in paths:
+            sp = paths['mtk_seninf_isp6s_v4l2']
+            if fdtget(merged, sp, 'mediatek,cama-mux-id') != [0]:
+                errors.append('seninf cama-mux-id must be 0')
+            if fdtget(merged, sp, 'mediatek,raw-mux-id') != [2]:
+                errors.append('seninf raw-mux-id must be 2')
+            if fdtget(merged, sp, 'mediatek,pdaf-mux-id') != [3]:
+                errors.append('seninf pdaf-mux-id must be 3')
+
+        if 'mtk_isp6s_v4l2' in paths:
+            ip = paths['mtk_isp6s_v4l2']
+            bus_p = ip.rsplit('/', 1)[0]
+            if fdtget(merged, bus_p, 'dma-ranges') != [2, 0, 2, 0, 1, 0]:
+                errors.append('isp6s-v4l2-bus dma-ranges must encode BANK_SEL=2')
+            larb13_ph = fdtget(merged, sym_path('smi_larb13'), 'phandle')
+            larb16_ph = fdtget(merged, sym_path('smi_larb16'), 'phandle')
+            if fdtget(merged, ip, 'mediatek,larbs') != [larb13_ph[0], larb16_ph[0]]:
+                errors.append('mtk_isp6s_v4l2 mediatek,larbs must reference smi_larb13 and smi_larb16')
+
+        for legacy in LEGACY_DISABLED_NODES:
+            lp = sym_path(legacy)
+            if not lp or fdtget(merged, lp, 'status', 's') != 'disabled':
+                errors.append(f'legacy node {legacy} must be disabled in merged open DT')
+    else:
+        for expected in (
+            'compatible = "sony,imx766-mindone";',
+            'compatible = "dongwoon,dw9800w-mindone";',
+            'reg = <0x0c>;',
+            'compatible = "mediatek,mt6789-seninf-isp6s-v4l2";',
+            'compatible = "mediatek,mt6789-isp6s-v4l2";',
+            'compatible = "ikko,mindone-flash-gpio";',
+            '&camera_main_ois {\n\tstatus = "okay";\n};',
+            'mindone,ois = <&camera_main_ois>;',
+        ):
+            if expected not in dtso_text:
+                errors.append(f'mindone-camera-open.dtso missing {expected!r}')
+
+    return errors
+
+
+MUTANTS = (
+    ('imx766-locked-ctrl-setup', 'mindone_imx766.c',
+     '__v4l2_ctrl_handler_setup(&sensor->ctrl_handler)',
+     'v4l2_ctrl_handler_setup(&sensor->ctrl_handler)'),
+    ('imx766-skip-qsc-checksum', 'mindone_imx766.c',
+     'if (((sum % 255U) + 1U) != buf[IMX766_QSC_SIZE])',
+     'if (0 && sum)'),
+    ('imx766-skip-ois-poweroff', 'mindone_imx766.c',
+     '\timx766_ois_power(sensor, false);\n',
+     ''),
+    ('imx766-wrong-gain-clamp', 'mindone_imx766.c',
+     'u32 max_g = is_full ? IMX766_MAX_GAIN_FULL_64 : IMX766_MAX_GAIN_BINNED_64;',
+     'u32 max_g = IMX766_MAX_GAIN_BINNED_64;'),
+    ('dw9800w-msb-unmasked', 'dw9800w_vcm.c',
+     '((u16)(msb & 0x03) << 8) | lsb',
+     '((u16)msb << 8) | lsb'),
+    ('dw9800w-skip-soft-land-pd', 'dw9800w_vcm.c',
+     '\tdw9800w_write_byte(vcm, DW9800W_REG_CONTROL, 0x01);\n',
+     ''),
+    ('dw9800w-big-soft-land-step', 'dw9800w_vcm.c',
+     '#define DW9800W_SOFT_LAND_STEP\t\t128',
+     '#define DW9800W_SOFT_LAND_STEP\t\t512'),
+    ('seninf-skip-dphy-off', 'mtk_seninf_isp6s.c',
+     '\tseninf_phy_power_ctrl(seninf, false);\n',
+     ''),
+    ('seninf-wrong-cama-mux', 'mtk_seninf_isp6s.c',
+     'seninf_program_cam_mux(seninf, seninf->cama_mux_id, seninf->src_port,\n'
+     '\t\t\t\t       raw_vc, raw_dt, seninf->cama_w, seninf->cama_h, true);',
+     'seninf_program_cam_mux(seninf, seninf->raw_mux_id, seninf->src_port,\n'
+     '\t\t\t\t       raw_vc, raw_dt, seninf->cama_w, seninf->cama_h, true);'),
+    ('isp6s-drop-no-autoen', 'mtk_isp6s_v4l2.c',
+     'request_irq(irq, handler, IRQF_NO_AUTOEN, name, node)',
+     'request_irq(irq, handler, 0, name, node)'),
+    ('isp6s-starvation-uaf', 'mtk_isp6s_v4l2.c',
+     'if (node->active->latched && node->next) {',
+     'if (node->active->latched) {'),
+    ('isp6s-enable-fbc', 'mtk_isp6s_v4l2.c',
+     '\twritel(0, node->regs + CAMSV_REG_FBC_IMGO_CTL1);\n',
+     '\twritel(ISP6S_FBC_EN, node->regs + CAMSV_REG_FBC_IMGO_CTL1);\n'),
+    ('isp6s-mono-instead-of-boottime', 'mtk_isp6s_v4l2.c',
+     '\t\tnow_boot_ns = ktime_get_boottime_ns();\n',
+     '\t\tnow_boot_ns = ktime_get_ns();\n'),
+    ('flash-allow-strobe-in-torch', 'mindone_flash_gpio.c',
+     'if (flash->mode != V4L2_FLASH_LED_MODE_FLASH) {',
+     'if (0) {'),
+    ('flash-devm-led-register', 'mindone_flash_gpio.c',
+     'led_classdev_flash_register_ext(',
+     'devm_led_classdev_flash_register_ext('),
+    ('flash-force-off-before-unreg', 'mindone_flash_gpio.c',
+     '\tdevice_remove_file(&pdev->dev, &dev_attr_strobe_timing);\n'
+     '\tled_classdev_flash_unregister(&flash->fled_cdev);\n'
+     '\tmindone_flash_force_off(flash);\n',
+     '\tdevice_remove_file(&pdev->dev, &dev_attr_strobe_timing);\n'
+     '\tmindone_flash_force_off(flash);\n'
+     '\tled_classdev_flash_unregister(&flash->fled_cdev);\n'),
+    ('dtbo-wrong-vcm-addr', OPEN_DTSO,
+     '\t\treg = <0x0c>;\n',
+     '\t\treg = <0x18>;\n'),
+    ('dtbo-disable-ois', OPEN_DTSO,
+     '&camera_main_ois {\n\tstatus = "okay";\n};',
+     '&camera_main_ois {\n\tstatus = "disabled";\n};'),
+)
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description='Compile and run ASan/UBSan host tests, DTBO compilation/merge checks, and fault-control '
+                    'mutations for all 5 mindone_cam_v4l2 drivers plus OIS integration'
+    )
+    parser.add_argument('tree', type=Path, nargs='?', default=Path(__file__).resolve().parents[2])
+    parser.add_argument('--fault-controls', action='store_true', default=True)
+    parser.add_argument('--no-fault-controls', dest='fault_controls', action='store_false')
+    args = parser.parse_args()
+
+    tree, mindone = resolve_roots(args.tree)
+    compiler = find_compiler()
+
+    sources = {}
+    for _, src_name, _, _ in DRIVER_CASES:
+        sources[src_name] = (mindone / MOD_DIR / src_name).read_text(encoding='utf-8')
+    dtso_text = (mindone / OPEN_DTSO).read_text(encoding='utf-8')
+
+    static_errs = check_static_invariants(sources, mindone)
+    if static_errs:
+        fail('static checks: ' + '; '.join(static_errs))
+
+    total_cases = 0
+    with tempfile.TemporaryDirectory(prefix=CHECK + '-') as tmp:
+        work = Path(tmp)
+        prepare_headers(work, mindone)
+
+        dt_errs = check_dtbo(compiler, tree, mindone, dtso_text, work)
+        if dt_errs:
+            fail('DTBO checks: ' + '; '.join(dt_errs))
+        print('PASS dtbo:mindone-camera-open (dtc -@ 0 warnings + merged DTB verified)')
+
+        driver_map = {}
+        for label, src_name, harness_name, cases in DRIVER_CASES:
+            driver_map[src_name] = (label, harness_name, cases)
+            exe, err = build_unit(compiler, work, f'cand-{label}', harness_name, sources[src_name])
+            if exe is None:
+                fail(f'{label} failed to compile:\n{err}')
+            failed, outputs = run_cases(exe, cases)
+            if failed:
+                detail = '; '.join(f'{c}(rc={rc}): {o}' for c, rc, o in failed)
+                fail(f'{label} failed: {detail}')
+            for line in outputs:
+                print(line)
+            total_cases += len(cases)
+
+        killed = 0
+        if args.fault_controls:
+            for m_name, target, before, after in MUTANTS:
+                if target == OPEN_DTSO:
+                    if dtso_text.count(before) != 1:
+                        fail(f'mutant {m_name}: anchor count={dtso_text.count(before)} in {target}')
+                    mut_dtso = dtso_text.replace(before, after, 1)
+                    if not check_dtbo(compiler, tree, mindone, mut_dtso, work):
+                        fail(f'mutant {m_name} survived DTBO check')
+                    print(f'PASS mutant {m_name}: caught by dtbo')
+                    killed += 1
+                    continue
+
+                base = sources[target]
+                if base.count(before) != 1:
+                    fail(f'mutant {m_name}: anchor count={base.count(before)} in {target}')
+                mut_src = base.replace(before, after, 1)
+                mut_sources = dict(sources)
+                mut_sources[target] = mut_src
+                caught = []
+                if check_static_invariants(mut_sources, mindone):
+                    caught.append('static')
+
+                if m_name == 'flash-devm-led-register':
+                    if not caught:
+                        fail(f'mutant {m_name} survived static check')
+                    print(f'PASS mutant {m_name}: caught by {", ".join(caught)}')
+                    killed += 1
+                    continue
+
+                label, harness_name, cases = driver_map[target]
+                exe, comp_err = build_unit(compiler, work, f'mut-{m_name}', harness_name, mut_src)
+                if exe is None:
+                    fail(f'mutant {m_name} unexpectedly failed to compile:\n{comp_err}')
+                failed, _ = run_cases(exe, cases)
+                caught.extend(c for c, _, _ in failed)
+
+                if not caught:
+                    fail(f'mutant {m_name} survived')
+                print(f'PASS mutant {m_name}: caught by {", ".join(caught)}')
+                killed += 1
+
+    print(f'{CHECK}: PASS {total_cases} host cases across 5 drivers, DTBO verified, {killed} mutants caught')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

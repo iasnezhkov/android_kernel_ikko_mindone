@@ -648,11 +648,8 @@ struct mtk_cwb_info {
 
 #define MSYNC_MAX_RECORD 5
 #define MSYNC_LOWFRAME_THRESHOLD 3
-#define MSYNC_MIN_FPS 46.1 /* kept for documentation; kernel code must
- * not do float division (no FPU in this context, and clang correctly
- * rejects %f/double use with this AAPCS target) -- use the fixed-point
- * x10 integer form below for any real arithmetic/printing. */
-#define MSYNC_MIN_FPS_X10 461 /* MSYNC_MIN_FPS * 10, exact */
+#define MSYNC_MIN_FPS 46.1
+#define MSYNC_MIN_FPS_X10 461
 
 enum MSYNC_RECORD_TYPE {
 	INVALID,
@@ -797,8 +794,6 @@ struct mtk_drm_crtc {
 	bool mipi_hopping_sta;
 	bool panel_osc_hopping_sta;
 	bool vblank_en;
-	unsigned int hwvsync_en;
-	struct drm_file *hwvsync_owner;
 
 	atomic_t already_config;
 
@@ -864,6 +859,10 @@ struct mtk_drm_crtc {
 	int force_high_enabled;
 	bool is_dsc_output_swap;
 	bool resume_frame;
+	unsigned int hwvsync_en;
+	struct drm_file *hwvsync_owner;
+	bool event_has_vblank_ref;
+	wait_queue_head_t event_wq;
 };
 
 struct mtk_crtc_state {
@@ -886,6 +885,7 @@ struct mtk_crtc_state {
 	/* property */
 	unsigned int prop_val[CRTC_PROP_MAX];
 	bool doze_changed;
+	bool mode_idx_set;
 };
 
 struct mtk_cmdq_cb_data {
@@ -1019,6 +1019,13 @@ int mtk_crtc_osc_freq_switch(struct drm_crtc *crtc, unsigned int en,
 int mtk_crtc_enter_tui(struct drm_crtc *crtc);
 int mtk_crtc_exit_tui(struct drm_crtc *crtc);
 
+bool mtk_crtc_is_standard_kms(struct drm_crtc *crtc);
+bool mtk_crtc_state_is_standard_kms(struct drm_crtc *crtc,
+				    struct drm_crtc_state *crtc_state);
+bool mtk_crtc_state_has_hwc_metadata(struct drm_crtc *crtc,
+				     struct drm_crtc_state *crtc_state);
+void mtk_crtc_drop_hwc_lyeblobs_locked(struct drm_crtc *crtc);
+void mtk_drm_crtc_wait_event_drain(struct drm_crtc *crtc);
 void mtk_drm_crtc_mode_check(struct drm_crtc *crtc,
 	struct drm_crtc_state *old_state, struct drm_crtc_state *new_state);
 struct drm_display_mode *mtk_drm_crtc_avail_disp_mode(struct drm_crtc *crtc,

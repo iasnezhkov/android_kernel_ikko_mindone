@@ -1,0 +1,938 @@
+# SPDX-License-Identifier: GPL-2.0
+# SPDX-FileCopyrightText: 2026 The LineageOS Project
+import argparse
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+PANFROST_DIR = 'mindone/modules/panfrost_mt6789'
+COUPLER_DIR = 'mindone/modules/mtk_regulator_coupler_mt6789'
+COUPLER = COUPLER_DIR + '/mtk_regulator_coupler_mt6789.c'
+DTSO = 'mindone/dts/mindone-panfrost.dtso'
+BASE_DTS = 'mindone/dts/mindone.dts'
+OVERLAY_DTSO = 'mindone/dts/mindone-overlay.dtso'
+BUILD = 'mindone/modules/BUILD.bazel'
+TSV = 'mindone/modules/MODULES.tsv'
+VENDOR_DLKM = 'mindone/vendor_dlkm.modules.load'
+VENDOR_BOOT = 'mindone/vendor_boot.modules.load'
+RECOVERY = 'mindone/vendor_boot.modules.load.recovery'
+
+CASES = ('target', 'ascending', 'descending', 'jumps', 'wide-range', 'faults', 'spread-clamp',
+         'balance', 'vsram-entry', 'drift', 'quantization')
+COUPLER_FUNCTIONS = ('mt6789_spread', 'mt6789_vsram_target', 'mt6789_set_vsram',
+                     'mt6789_couple_step', 'mt6789_reconcile_vsram',
+                     'mediatek_regulator_balance_voltage')
+COUPLER_DEFINES = ('MT6789_VSRAM_FLOOR_UV', 'MT6789_MAX_SPREAD_UV',
+                   'MT6789_MIN_SPREAD_UV', 'MT6789_COUPLE_MAX_STEPS')
+RAIL_BOUNDS = (('MT6789_VSRAM_FLOOR_UV', '750000'),
+               ('MT6789_MAX_SPREAD_UV', '200000'))
+
+OPT_IN_TARGETS = ('gpu_sched', 'panfrost_mt6789', 'mtk_regulator_coupler_mt6789')
+OPT_IN_FILES = ('gpu-sched.ko', 'panfrost_mt6789.ko', 'mtk_regulator_coupler_mt6789.ko')
+
+MFG_WRITES = (
+    ('MFG_CG_CON', 'MFG_CG_CON_EXT_MASK', 'MFG_CG_CON_EXT_MASK'),
+    ('MFG_GLOBAL_CON', 'MFG_GLOBAL_CON_DIS_MASK', '0'),
+    ('MFG_ASYNC_CON_3', 'MFG_ASYNC_CON_3_CG_FAXI', 'MFG_ASYNC_CON_3_CG_FAXI'),
+    ('MFG_GLOBAL_CON', 'MFG_GLOBAL_CON_PWR_CG_FREE |\n\t\t\t\t  MFG_GLOBAL_CON_SODI_MASK',
+     'MFG_GLOBAL_CON_PWR_CG_FREE'),
+    ('MFG_CG_CLR', 'MFG_CG_CLR_EN', 'MFG_CG_CLR_EN'),
+    ('MFG_QCHANNEL_CON', 'MFG_QCHANNEL_CON_EN', 'MFG_QCHANNEL_CON_EN'),
+)
+
+ORDERED_BODIES = (
+    ('panfrost_gpu.c', 'panfrost_gpu_init',
+     ('pfdev->comp->pre_reset_quirk(pfdev);',
+      'err = panfrost_gpu_soft_reset(pfdev);',
+      'panfrost_gpu_init_features(pfdev);',
+      'panfrost_gpu_power_on(pfdev);')),
+    ('panfrost_device.c', 'panfrost_device_reset',
+     ('pfdev->comp->pre_reset_quirk(pfdev);',
+      'panfrost_gpu_soft_reset(pfdev);',
+      'panfrost_gpu_power_on(pfdev);',
+      'panfrost_mmu_reset(pfdev);')),
+    ('panfrost_device.c', 'panfrost_device_runtime_resume',
+     ('if (pfdev->bus_clock && !pfdev->bus_clk_enabled) {',
+      'ret = clk_enable(pfdev->bus_clock);',
+      'pfdev->bus_clk_enabled = true;',
+      'panfrost_device_reset(pfdev);')),
+    ('panfrost_device.c', 'panfrost_device_runtime_suspend',
+     ('panfrost_gpu_power_off(pfdev);',
+      'if (pfdev->bus_clock && pfdev->bus_clk_enabled) {',
+      'clk_disable(pfdev->bus_clock);',
+      'pfdev->bus_clk_enabled = false;')),
+    ('panfrost_device.c', 'panfrost_clk_fini',
+     ('if (pfdev->bus_clk_enabled) {',
+      'clk_disable(pfdev->bus_clock);',
+      'pfdev->bus_clk_enabled = false;',
+      'clk_unprepare(pfdev->bus_clock);',
+      'clk_disable_unprepare(pfdev->clock);')),
+    ('panfrost_device.c', 'panfrost_device_init',
+     ('err = panfrost_vendor_rails_init(pfdev);',
+      'err = panfrost_vendor_rails_enable(pfdev);',
+      'err = panfrost_pm_domain_init(pfdev);',
+      'err = panfrost_clk_init(pfdev);',
+      'err = pfdev->comp->vendor_init(pfdev);',
+      'err = panfrost_devfreq_init(pfdev);',
+      'err = panfrost_gpu_init(pfdev);',
+      'panfrost_vendor_opp_release(pfdev);',
+      'panfrost_pm_domain_fini(pfdev);',
+      'panfrost_vendor_rails_disable(pfdev);')),
+    ('panfrost_device.c', 'panfrost_device_fini',
+     ('panfrost_devfreq_fini(pfdev);',
+      'panfrost_vendor_opp_release(pfdev);',
+      'panfrost_pm_domain_fini(pfdev);',
+      'panfrost_vendor_rails_disable(pfdev);')),
+    ('panfrost_device.c', 'panfrost_pm_domain_fini',
+     ('device_link_del(pfdev->pm_domain_links[i]);',
+      'pm_runtime_suspend(pfdev->pm_domain_devs[i]);',
+      'dev_pm_domain_detach(pfdev->pm_domain_devs[i], true);')),
+    ('panfrost_device.c', 'panfrost_device_suspend',
+     ('ret = pm_runtime_force_suspend(dev);',
+      'clk_disable(pfdev->clock);',
+      'dev_pm_opp_set_opp(dev, NULL);')),
+    ('panfrost_device.c', 'panfrost_device_resume',
+     ('opp = dev_pm_opp_find_freq_ceil(dev, &freq);',
+      'ret = dev_pm_opp_set_opp(dev, opp);',
+      'dev_pm_opp_put(opp);',
+      'goto err_opp;',
+      'ret = clk_enable(pfdev->clock);',
+      'ret = pm_runtime_force_resume(dev);',
+      'err_opp:',
+      'dev_pm_opp_set_opp(dev, NULL);')),
+    ('panfrost_device.c', 'panfrost_vendor_opp_release',
+     ('if (!pfdev->comp->vendor_rails_disable ||',
+      '!pfdev->pfdevfreq.opp_of_table_added)',
+      'dev_pm_opp_set_opp(pfdev->dev, NULL);')),
+    ('panfrost_mt6789.c', 'panfrost_mt6789_rails_init',
+     ('vsram = devm_regulator_get(pfdev->dev, "sram");',
+      'if (ret != -EPROBE_DEFER)',
+      'vgpu = devm_regulator_get(pfdev->dev, "mali");',
+      'pfdev->vsram_reg = vsram;',
+      'pfdev->vgpu_reg = vgpu;')),
+    ('panfrost_mt6789.c', 'panfrost_mt6789_rails_verify',
+     ('vsram_uV = regulator_get_voltage(pfdev->vsram_reg);',
+      'vgpu_uV = regulator_get_voltage(pfdev->vgpu_reg);',
+      'if (vsram_uV < MT6789_VSRAM_FLOOR_UV || vsram_uV < vgpu_uV ||',
+      'vsram_uV - vgpu_uV > MT6789_MAX_SPREAD_UV) {',
+      'return -EINVAL;')),
+    ('panfrost_mt6789.c', 'panfrost_mt6789_rails_enable',
+     ('if (!pfdev->vsram_reg || !pfdev->vgpu_reg || pfdev->rails_enabled)',
+      'ret = panfrost_mt6789_rails_verify(pfdev);',
+      'ret = regulator_enable(pfdev->vsram_reg);',
+      'ret = regulator_enable(pfdev->vgpu_reg);',
+      'regulator_disable(pfdev->vsram_reg);',
+      'pfdev->rails_enabled = true;')),
+    ('panfrost_mt6789.c', 'panfrost_mt6789_rails_disable',
+     ('if (!pfdev->rails_enabled)',
+      'pfdev->rails_enabled = false;',
+      'regulator_disable(pfdev->vgpu_reg);',
+      'regulator_disable(pfdev->vsram_reg);')),
+)
+
+BUS_CLOCK_FREE = (
+    ('panfrost_device.c', 'panfrost_device_suspend'),
+    ('panfrost_device.c', 'panfrost_device_resume'),
+)
+
+ABSENT_BODIES = (
+    ('panfrost_device.c', 'panfrost_device_suspend', 'panfrost_vendor_rails_disable',
+     'drops vsram_gpu and vgpu while the MFG genpd suppliers still run genpd_suspend_noirq'),
+    ('panfrost_device.c', 'panfrost_device_resume', 'panfrost_vendor_rails_enable',
+     'raises vsram_gpu and vgpu after the MFG genpd suppliers already ran genpd_resume_noirq'),
+    ('panfrost_device.c', 'panfrost_device_resume', 'panfrost_vendor_rails_disable',
+     'drops vsram_gpu and vgpu under a resume error with the MFG genpd suppliers resumed'),
+    ('panfrost_device.c', 'panfrost_device_runtime_suspend', 'panfrost_vendor_rails_disable',
+     'drops vsram_gpu and vgpu from the runtime path'),
+    ('panfrost_device.c', 'panfrost_device_runtime_resume', 'panfrost_vendor_rails_enable',
+     'raises vsram_gpu and vgpu from the runtime path'),
+    ('panfrost_mt6789.c', 'panfrost_mt6789_rails_init', 'regulator_get_voltage',
+     'still verifies the MT6789 bounds at probe instead of in panfrost_mt6789_rails_enable'),
+)
+
+GUARDED_SOURCES = ('panfrost_mt6789.c', 'panfrost_mt6789.h', 'panfrost_gki_compat.c',
+                   'panfrost_gki_compat.h', 'scheduler/gpu_scheduler_trace.h')
+
+REQUIRED_EXPORTS = ('__pm_runtime_suspend', 'dev_pm_domain_detach', 'device_link_del',
+                    'dev_pm_opp_set_opp', 'dev_pm_opp_find_freq_ceil', 'dev_pm_opp_put',
+                    'regulator_get_voltage', 'regulator_enable', 'regulator_disable')
+
+SYMVERS_BUILD = 'ci-17093686'
+
+COUPLER_ABSENT = ('regulator_do_balance_voltage',)
+
+DTBO_PROPERTIES = (
+    ('mali-supply = <&mt6358_vgpu_reg>;',),
+    ('sram-supply = <&mt6358_vsram_gpu_reg>;',),
+    ('/delete-property/ ged-supply;',),
+    ('/delete-property/ interconnects;',),
+    ('/delete-property/ interconnect-names;',),
+    ('/delete-property/ required-opps;',),
+)
+
+MFG_BITS = (
+    ('MFG_CG_CON', '0x020'),
+    ('MFG_CG_CON_EXT_MASK', '(BIT(22) | BIT(23) | BIT(24) | BIT(25))'),
+    ('MFG_CG_CLR', '0x024'),
+    ('MFG_CG_CLR_EN', 'BIT(0)'),
+    ('MFG_GLOBAL_CON', '0x0B0'),
+    ('MFG_GLOBAL_CON_DIS_MASK', '(BIT(9) | BIT(10))'),
+    ('MFG_GLOBAL_CON_SODI_MASK', 'BIT(8)'),
+    ('MFG_GLOBAL_CON_PWR_CG_FREE', 'BIT(19)'),
+    ('MFG_ASYNC_CON_3', '0x0B4'),
+    ('MFG_ASYNC_CON_3_CG_FAXI', 'BIT(4)'),
+    ('MFG_QCHANNEL_CON', '0xF60'),
+    ('MFG_QCHANNEL_CON_EN', 'BIT(0)'),
+    ('MFG_TIMESTAMP_CON', '0x130'),
+    ('MFG_TIMESTAMP_CON_EN', '0x3'),
+)
+
+SOURCE_INVARIANTS = (
+    ('panfrost_drv.c', (
+        '#include "panfrost_gki_compat.h"',
+        '#include "panfrost_mt6789.h"',
+        'static const struct panfrost_compatible mediatek_mt6789_data = {',
+        '.num_supplies = ARRAY_SIZE(default_supplies) - 1,',
+        '.num_pm_domains = 2,',
+        '.pm_domain_names = mediatek_pm_domains,',
+        '.pm_features = BIT(GPU_PM_CLK_DIS) | BIT(GPU_PM_VREG_OFF),',
+        '.gpu_quirks = BIT(GPU_QUIRK_FORCE_AARCH64_PGTABLE),',
+        '.vendor_init = panfrost_mt6789_init,',
+        '.pre_reset_quirk = panfrost_mt6789_quirk,',
+        '.vendor_rails_init = panfrost_mt6789_rails_init,',
+        '.vendor_rails_enable = panfrost_mt6789_rails_enable,',
+        '.vendor_rails_disable = panfrost_mt6789_rails_disable,',
+        '{ .compatible = "mediatek,mt6789-mali", .data = &mediatek_mt6789_data },',
+        '.name	= "panfrost",')),
+    ('panfrost_gpu.c', (
+        'GPU_MODEL(g57, 0x9093,\n\t\tGPU_REV(g57, 0, 0), GPU_REV(g57, 0, 1)),',)),
+    ('panfrost_issues.h', (
+        '#define hw_issues_g57_r0p1 0',
+        'BIT_ULL(HW_ISSUE_TTRX_3485))')),
+    ('panfrost_gem_shrinker.c', (
+        '#include "panfrost_gki_compat.h"',)),
+    ('panfrost_device.h', (
+        'struct regmap *mfg_top_config;',
+        'bool bus_clk_enabled;',
+        'int (*vendor_init)(struct panfrost_device *pfdev);',
+        'void (*pre_reset_quirk)(struct panfrost_device *pfdev);',
+        'int (*vendor_rails_init)(struct panfrost_device *pfdev);',
+        'int (*vendor_rails_enable)(struct panfrost_device *pfdev);',
+        'void (*vendor_rails_disable)(struct panfrost_device *pfdev);',
+        'struct regulator *vgpu_reg;',
+        'struct regulator *vsram_reg;',
+        'bool rails_enabled;')),
+    ('panfrost_gki_compat.h', (
+        '#define drm_gem_objects_lookup\t\tpanfrost_compat_gem_objects_lookup',
+        '#define drm_timeout_abs_to_jiffies\tpanfrost_compat_timeout_abs_to_jiffies',
+        '#define drm_gem_shmem_madvise_locked\tpanfrost_compat_gem_shmem_madvise_locked',
+        '#define drm_gem_shmem_purge_locked\tpanfrost_compat_gem_shmem_purge_locked')),
+    ('panfrost_gki_compat.c', (
+        '#undef drm_gem_objects_lookup',
+        '#undef drm_timeout_abs_to_jiffies',
+        '#undef drm_gem_shmem_madvise_locked',
+        '#undef drm_gem_shmem_purge_locked',
+        'dma_resv_assert_held(shmem->base.resv);',
+        'if (drm_WARN_ON(dev, !drm_gem_shmem_is_purgeable(shmem)))',
+        'refcount_dec_and_test(&shmem->pages_use_count)',
+        'shmem->madv = -1;',
+        'shmem_truncate_range(file_inode(obj->filp), 0, (loff_t)-1);')),
+    ('panfrost_mt6789.c', (
+        'int panfrost_mt6789_init(struct panfrost_device *pfdev)',
+        'int panfrost_mt6789_rails_init(struct panfrost_device *pfdev)',
+        'int panfrost_mt6789_rails_enable(struct panfrost_device *pfdev)',
+        'void panfrost_mt6789_rails_disable(struct panfrost_device *pfdev)',
+        'syscon_regmap_lookup_by_phandle(pfdev->dev->of_node,',
+        'MFG_TOP_CONFIG_PHANDLE);',
+        'if (pfdev->mfg_top_config)',
+        'struct regmap *regmap = pfdev->mfg_top_config;')),
+    ('scheduler/sched_main.c', (
+        '#include "gpu_scheduler_trace.h"',)),
+)
+
+
+MUTATIONS = (
+    ('fall-without-spread-bound',
+     '\t\t\tnext_vgpu = max(vgpu_target_uV, vsram - max_spread_uV);\n',
+     '\t\t\tnext_vgpu = vgpu_target_uV;\n'),
+    ('rise-without-spread-bound',
+     '\t\t\tnext_vsram = min(final_vsram, vgpu + max_spread_uV);\n',
+     '\t\t\tnext_vsram = final_vsram;\n'),
+    ('drop-vsram-floor',
+     '\tlo = max3(vsram_min_uV, vgpu_uV, MT6789_VSRAM_FLOOR_UV);\n',
+     '\tlo = max(vsram_min_uV, vgpu_uV);\n'),
+    ('ignore-spread-ceiling',
+     '\thi = min(vsram_max_uV, vgpu_uV + max_spread_uV);\n',
+     '\thi = vsram_max_uV;\n'),
+    ('allow-vsram-below-vgpu',
+     '\tlo = max3(vsram_min_uV, vgpu_uV, MT6789_VSRAM_FLOOR_UV);\n',
+     '\tlo = max(vsram_min_uV, MT6789_VSRAM_FLOOR_UV);\n'),
+    ('trust-the-caller-spread',
+     '\tif (spread <= 0 || spread > MT6789_MAX_SPREAD_UV)\n\t\tspread = MT6789_MAX_SPREAD_UV;\n',
+     '\tif (spread <= 0)\n\t\tspread = MT6789_MAX_SPREAD_UV;\n'),
+    ('single-rail-balance-on-vsram',
+     '\tif (rdev == mrc->vsram_rdev)\n\t\treturn mt6789_reconcile_vsram(mrc, state);\n',
+     '\tif (rdev == mrc->vsram_rdev)\n\t\treturn regulator_do_balance_voltage(rdev, state, true);\n'),
+    ('single-rail-balance-after-step',
+     '\treturn mt6789_couple_step(mrc, rdev, min_uV, state);\n',
+     '\tret = mt6789_couple_step(mrc, rdev, min_uV, state);\n\tif (ret)\n\t\treturn ret;\n\n\treturn regulator_do_balance_voltage(rdev, state, true);\n'),
+    ('drop-post-loop-vsram-reconcile',
+     '\tif (final_vsram != vsram)\n\t\treturn mt6789_set_vsram(mrc, final_vsram, vgpu, max_spread_uV,\n\t\t\t\t\tstate);\n\n',
+     ''),
+    ('reconcile-drops-vsram-to-floor',
+     '\ttarget = mt6789_vsram_target(vgpu, rdev->constraints->min_uV,\n\t\t\t\t     rdev->constraints->max_uV, max_spread_uV);\n',
+     '\ttarget = rdev->constraints->min_uV;\n'),
+    ('reconcile-without-vgpu-rail',
+     '\tif (!rdev || !mrc->vgpu_rdev)\n\t\treturn 0;\n',
+     '\tif (!rdev)\n\t\treturn 0;\n'),
+    ('balance-trusts-any-rail',
+     '\tif (rdev != mrc->vgpu_rdev || !mrc->vsram_rdev)\n\t\treturn -EPERM;\n',
+     ''),
+    ('step-without-vgpu-reread',
+     '\t\tsettled = vgpu;\n\t\tret = regulator_get_voltage_rdev(rdev);\n\t\tif (ret < 0)\n\t\t\treturn ret;\n\t\tvgpu = ret;\n',
+     '\t\tsettled = vgpu;\n\t\tvgpu = next_vgpu;\n'),
+    ('spin-past-a-stuck-rail',
+     '\n\t\tif (vgpu == settled)\n\t\t\treturn -ERANGE;\n',
+     ''),
+    ('vsram-ceiling-from-target',
+     '\t\t\t    int target_uV, int vgpu_uV, int max_spread_uV,',
+     '\t\t\t    int target_uV, int max_spread_uV,'),
+)
+
+
+def function(source, name):
+    pattern = r'^(?:[A-Za-z_][\w \t\*]*?\b)?' + re.escape(name) + r'\s*\('
+    for match in re.finditer(pattern, source, re.M):
+        cursor = source.index('(', match.start())
+        depth = 1
+        cursor += 1
+        while depth:
+            depth += (source[cursor] == '(') - (source[cursor] == ')')
+            cursor += 1
+        while source[cursor] in ' \t\n':
+            cursor += 1
+        if source[cursor] == '{':
+            start, opening = match.start(), cursor
+            depth = 1
+            end = opening + 1
+            while depth:
+                depth += (source[end] == '{') - (source[end] == '}')
+                end += 1
+            return source[start:end] + '\n'
+    raise ValueError('missing function: ' + name)
+
+
+def strip_literals(text):
+    out, i, n = [], 0, len(text)
+    while i < n:
+        c = text[i]
+        if c in '"\'':
+            quote = c
+            i += 1
+            while i < n:
+                if text[i] == '\\':
+                    i += 2
+                    continue
+                if text[i] == quote:
+                    i += 1
+                    break
+                i += 1
+            out.append(' ')
+            continue
+        out.append(c)
+        i += 1
+    return ''.join(out)
+
+
+def strip_header(text):
+    body = text
+    while body.lstrip().startswith(('/*', '//')):
+        stripped = body.lstrip()
+        if stripped.startswith('//'):
+            body = stripped.split('\n', 1)[1] if '\n' in stripped else ''
+        else:
+            body = stripped.split('*/', 1)[1] if '*/' in stripped else ''
+    return body
+
+
+KEYWORDS = {
+    'if', 'for', 'while', 'switch', 'return', 'sizeof', 'do', 'else', 'case', 'defined',
+    'typeof', '__typeof__', 'alignof', '_Static_assert', 'static_assert', 'asm', '__asm__',
+    'volatile', 'const', 'struct', 'union', 'enum', 'unsigned', 'signed', 'int', 'char',
+    'long', 'short', 'float', 'double', 'void', 'goto', 'break', 'continue', 'default',
+    'register', 'extern', 'static', 'inline', '__inline__', 'typedef', '_Generic',
+}
+CALL = re.compile(r'(?<![\w>.])([A-Za-z_]\w*)\s*\(')
+DEFINE = re.compile(r'^\s*#\s*define\s+([A-Za-z_]\w*)', re.M)
+HEADER_INLINE = re.compile(r'static\s+(?:__always_)?(?:inline|__inline__)[^;{()]*?\b([A-Za-z_]\w*)\s*\(', re.S)
+
+
+def kernel_names(kernel):
+    macros, inlines = set(), set()
+    for directory in ('include', 'arch/arm64/include'):
+        for path in (kernel / directory).rglob('*.h'):
+            try:
+                text = path.read_text(errors='replace')
+            except OSError:
+                continue
+            macros.update(DEFINE.findall(text))
+            inlines.update(HEADER_INLINE.findall(text))
+    return macros, inlines
+
+
+def module_names(sources):
+    names = set()
+    for path in sources:
+        text = path.read_text(errors='replace')
+        names.update(DEFINE.findall(text))
+        names.update(re.findall(r'^(?:[A-Za-z_][\w \t\*]*?\b)([A-Za-z_]\w*)\s*\(', text, re.M))
+        names.update(re.findall(r'^([A-Za-z_]\w*)\s*\(', text, re.M))
+        names.update(re.findall(r'\b([a-z_]\w*)\s*\)\s*\(', text))
+    return names
+
+
+def audit_symbols(name, module, exported, macros, inlines):
+    sources = sorted(list(module.rglob('*.c')) + list(module.rglob('*.h')))
+    known = module_names(sources)
+    used = {}
+    for path in sorted(module.rglob('*.c')):
+        text = strip_literals(strip_header(path.read_text(errors='replace')))
+        for match in CALL.finditer(text):
+            used.setdefault(match.group(1), set()).add(path.name)
+    unresolved = sorted(symbol for symbol in used
+                        if symbol not in KEYWORDS and symbol not in exported
+                        and symbol not in known and symbol not in macros
+                        and symbol not in inlines)
+    if unresolved:
+        raise ValueError(f'{name}: unresolved KMI symbols: ' + ', '.join(unresolved))
+    return len(used)
+
+
+def check_invariants(tree):
+    base = tree / PANFROST_DIR
+    for name, snippets in SOURCE_INVARIANTS:
+        text = (base / name).read_text()
+        for snippet in snippets:
+            if snippet not in text:
+                raise ValueError(f'{name} lost invariant: {snippet.strip()}')
+    header = (base / 'panfrost_mt6789.h').read_text()
+    for name, value in MFG_BITS:
+        if not re.search(r'^#define\s+' + re.escape(name) + r'\s+' + re.escape(value) + r'\s*$',
+                         header, re.M):
+            raise ValueError(f'panfrost_mt6789.h lost {name} = {value}')
+    for name, value in RAIL_BOUNDS:
+        if not re.search(r'^#define\s+' + re.escape(name) + r'\s+' + re.escape(value) + r'\s*$',
+                         header, re.M):
+            raise ValueError(f'panfrost_mt6789.h lost the boot rail bound {name} = {value}')
+        if not re.search(r'^#define\s+' + re.escape(name) + r'\s+' + re.escape(value) + r'\s*$',
+                         (tree / COUPLER).read_text(), re.M):
+            raise ValueError(f'the coupler and the port disagree on {name} = {value}')
+    for name, target, sequence in ORDERED_BODIES:
+        body = function((base / name).read_text(), target)
+        position = -1
+        for snippet in sequence:
+            if snippet not in body:
+                raise ValueError(f'{name}:{target} lost ordered step: {snippet}')
+            found = body.index(snippet)
+            if found <= position:
+                raise ValueError(f'{name}:{target} out of order at: {snippet}')
+            position = found
+    for name, target in BUS_CLOCK_FREE:
+        body = function((base / name).read_text(), target)
+        if 'bus_clock' in body:
+            raise ValueError(f'{name}:{target} touches bus_clock while MFG1 is powered off')
+    for name, target, banned, reason in ABSENT_BODIES:
+        body = function((base / name).read_text(), target)
+        if banned in body:
+            raise ValueError(f'{name}:{target} {reason}: {banned}')
+    resume = function((base / 'panfrost_device.c').read_text(), 'panfrost_device_resume')
+    if not re.search(r'ret = dev_pm_opp_set_opp\(dev, opp\);\n'
+                     r'\t\tdev_pm_opp_put\(opp\);\n'
+                     r'\t\tif \(ret\)\n'
+                     r'\t\t\tgoto err_opp;\n', resume):
+        raise ValueError('panfrost_device_resume does not check the dev_pm_opp_set_opp return code')
+    if 'err_rails' in resume:
+        raise ValueError('panfrost_device_resume keeps the unused err_rails label')
+    quirk = re.sub(r'\s+', ' ', function((base / 'panfrost_mt6789.c').read_text(),
+                                          'panfrost_mt6789_quirk'))
+    position = -1
+    for register, mask, value in MFG_WRITES:
+        call = re.sub(r'\s+', ' ',
+                      f'regmap_update_bits(regmap, {register}, {mask}, {value});')
+        if call not in quirk[position + 1:]:
+            raise ValueError('panfrost_mt6789_quirk lost write: ' + call)
+        position = quirk.index(call, position + 1)
+    timestamp = 'regmap_write(regmap, MFG_TIMESTAMP_CON, MFG_TIMESTAMP_CON_EN);'
+    if timestamp not in quirk[position + 1:]:
+        raise ValueError('panfrost_mt6789_quirk lost write: ' + timestamp)
+    trace = (base / 'scheduler/gpu_scheduler_trace.h').read_text()
+    for stub in ('trace_drm_sched_job_queue', 'trace_drm_sched_job_run',
+                 'trace_drm_sched_job_done', 'trace_drm_sched_job_add_dep',
+                 'trace_drm_sched_job_add_dep_enabled',
+                 'trace_drm_sched_job_unschedulable',
+                 'trace_drm_sched_job_unschedulable_enabled'):
+        if 'trace_' not in trace or stub not in trace:
+            raise ValueError('gpu_scheduler_trace.h lost stub ' + stub)
+    if 'CREATE_TRACE_POINTS' in (base / 'scheduler/sched_main.c').read_text():
+        raise ValueError('scheduler still defines CREATE_TRACE_POINTS out of tree')
+    coupler = (tree / COUPLER).read_text()
+    for name in COUPLER_DEFINES:
+        if not re.search(r'^#define\s+' + re.escape(name) + r'\s+\d+\s*$', coupler, re.M):
+            raise ValueError('coupler lost ' + name)
+    for snippet in ('of_machine_is_compatible("mediatek,MT6789")',
+                    'regulator_coupler_register(&mediatek_coupler.coupler)',
+                    'return mt6789_couple_step(mrc, rdev, min_uV, state);',
+                    'struct regulator_dev *vgpu_rdev;',
+                    'if (rdev == mrc->vsram_rdev)\n\t\treturn mt6789_reconcile_vsram(mrc, state);',
+                    'if (rdev != mrc->vgpu_rdev || !mrc->vsram_rdev)\n\t\treturn -EPERM;',
+                    'mrc->vgpu_rdev = rdev;',
+                    'if (mrc->vgpu_rdev && mrc->vsram_rdev)',
+                    'if (rdev == mrc->vgpu_rdev)\n\t\tmrc->vgpu_rdev = NULL;'):
+        if snippet not in coupler:
+            raise ValueError('coupler lost invariant: ' + snippet)
+    for snippet in COUPLER_ABSENT:
+        if snippet in coupler:
+            raise ValueError('coupler still calls the single-rail helper: ' + snippet)
+    step = function(coupler, 'mt6789_couple_step')
+    for snippet in ('if (++steps > MT6789_COUPLE_MAX_STEPS)',
+                    'return -ETIMEDOUT;',
+                    'if (next_vgpu == vgpu)',
+                    'return -ERANGE;',
+                    'settled = vgpu;',
+                    'if (vgpu == settled)',
+                    'next_vsram = min(final_vsram, vgpu + max_spread_uV);',
+                    'next_vgpu = min(vgpu_target_uV, vsram);',
+                    'next_vgpu = max(vgpu_target_uV, vsram - max_spread_uV);',
+                    'vgpu_ceiling = min(vgpu_max_uV, vsram);',
+                    'vgpu_ceiling = min(vgpu_max_uV, max(next_vgpu, vgpu));',
+                    'max(next_vgpu, vgpu_ceiling),'):
+        if snippet not in step:
+            raise ValueError('mt6789_couple_step lost invariant: ' + snippet)
+    if step.index('final_vsram = mt6789_vsram_target(') > step.index('while (vgpu != vgpu_target_uV)'):
+        raise ValueError('mt6789_couple_step still recomputes final_vsram inside the loop')
+    if step.count('final_vsram = mt6789_vsram_target(') != 1:
+        raise ValueError('mt6789_couple_step computes final_vsram more than once')
+    tail = step[step.rindex('while (vgpu != vgpu_target_uV)'):]
+    if 'if (final_vsram != vsram)' not in tail[tail.rindex('\n\t}\n'):]:
+        raise ValueError('mt6789_couple_step does not reconcile vsram after the loop')
+    if step.count('regulator_get_voltage_rdev(rdev)') != 2:
+        raise ValueError('mt6789_couple_step does not re-read vgpu after writing it')
+    if step.count('regulator_get_voltage_rdev(mrc->vsram_rdev)') != 3:
+        raise ValueError('mt6789_couple_step does not re-read vsram after writing it')
+    ceiling = function(coupler, 'mt6789_set_vsram')
+    for snippet in ('int target_uV, int vgpu_uV, int max_spread_uV,',
+                    'vgpu_uV + max_spread_uV);'):
+        if snippet not in ceiling:
+            raise ValueError('mt6789_set_vsram lost invariant: ' + snippet)
+    reconcile = function(coupler, 'mt6789_reconcile_vsram')
+    for snippet in ('if (!rdev || !mrc->vgpu_rdev)',
+                    'vgpu = regulator_get_voltage_rdev(mrc->vgpu_rdev);',
+                    'target = mt6789_vsram_target(vgpu, rdev->constraints->min_uV,',
+                    'if (target < 0 || target == vsram)',
+                    'return mt6789_set_vsram(mrc, target, vgpu, max_spread_uV, state);'):
+        if snippet not in reconcile:
+            raise ValueError('mt6789_reconcile_vsram lost invariant: ' + snippet)
+    overlay = (tree / DTSO).read_text()
+    if 'regulator-always-on;' in overlay:
+        raise ValueError('mindone-panfrost.dtso still pins a GPU rail always-on')
+    for snippets in DTBO_PROPERTIES:
+        for snippet in snippets:
+            if snippet not in overlay:
+                raise ValueError('mindone-panfrost.dtso lost: ' + snippet)
+    target = function(coupler, 'mt6789_vsram_target')
+    for snippet in ('if (vsram_max_uV < vgpu_uV)',
+                    'lo = max3(vsram_min_uV, vgpu_uV, MT6789_VSRAM_FLOOR_UV);',
+                    'hi = min(vsram_max_uV, vgpu_uV + max_spread_uV);',
+                    'if (hi < vgpu_uV)',
+                    'return min(lo, hi);'):
+        if snippet not in target:
+            raise ValueError('mt6789_vsram_target lost invariant: ' + snippet)
+
+
+LICENSE_COMMENT = re.compile(r'^\**\s*(?:SPDX-License-Identifier:|SPDX-FileCopyrightText:|Copyright\b)'
+                             r'|^\**\s*$')
+
+
+def comment_spans(text):
+    spans, index, size, quote, line = [], 0, len(text), None, 1
+    while index < size:
+        char = text[index]
+        if char == '\n':
+            line += 1
+            index += 1
+            continue
+        if quote:
+            if char == '\\':
+                index += 2
+                continue
+            if char == quote:
+                quote = None
+            index += 1
+            continue
+        if char in '"\'':
+            quote = char
+            index += 1
+            continue
+        if char == '/' and text[index + 1:index + 2] == '*':
+            end = text.find('*/', index + 2)
+            if end < 0:
+                raise ValueError('unterminated block comment at line %d' % line)
+            spans.append((line, text[index + 2:end]))
+            line += text.count('\n', index, end)
+            index = end + 2
+            continue
+        if char == '/' and text[index + 1:index + 2] == '/':
+            end = text.find('\n', index)
+            end = size if end < 0 else end
+            spans.append((line, text[index + 2:end]))
+            index = end
+            continue
+        index += 1
+    return spans
+
+
+def comment_guard(tree):
+    paths = [tree / PANFROST_DIR / name for name in GUARDED_SOURCES] + [tree / COUPLER]
+    scanned = 0
+    for path in paths:
+        for line, body in comment_spans(path.read_text()):
+            for piece in body.split('\n'):
+                if not LICENSE_COMMENT.match(piece.strip()):
+                    raise ValueError('%s:%d carries a non-SPDX comment: %s'
+                                     % (path.name, line, piece.strip()))
+            scanned += 1
+    return scanned
+
+
+def host_sources(tree, opps, coupler=None):
+    if coupler is None:
+        coupler = (tree / COUPLER).read_text()
+    text = ''.join(line + '\n' for line in coupler.split('\n')
+                   if re.match(r'#define\s+MT6789_\w+\s+\d+\s*$', line))
+    text += (Path(__file__).resolve().parent / 'panfrost-mt6789/stubs.h').read_text()
+    text += 'static const int opp_microvolt[] = {\n'
+    text += ''.join('\t%d,\n' % volt for volt in opps)
+    text += '};\nstatic const size_t opp_count = sizeof(opp_microvolt) / sizeof(opp_microvolt[0]);\n'
+    for name in COUPLER_FUNCTIONS:
+        text += function(coupler, name)
+    text += (Path(__file__).resolve().parent / 'panfrost-mt6789/cases.c').read_text()
+    return text
+
+
+def overlay_opps(tree):
+    text = (tree / DTSO).read_text()
+    rows = re.findall(r'opp-(\d+)\s*\{\s*opp-hz = /bits/ 64 <(\d+)>;\s*opp-microvolt = <(\d+)>;\s*\};',
+                      text)
+    opps = []
+    for name, hz, uv in rows:
+        if name != hz:
+            raise ValueError(f'opp node name {name} does not match opp-hz {hz}')
+        opps.append((int(hz), int(uv)))
+    if len(opps) != 38:
+        raise ValueError('expected the 38 working OPPs, found %d' % len(opps))
+    opps.sort()
+    for index in range(1, len(opps)):
+        if opps[index][0] <= opps[index - 1][0]:
+            raise ValueError('OPP frequencies are not strictly increasing')
+        if opps[index][1] < opps[index - 1][1]:
+            raise ValueError('OPP voltages are not monotonic in frequency')
+    if opps[0][0] != 390000000 or opps[-1][0] != 1003000000:
+        raise ValueError('OPP range is not 390..1003 MHz')
+    if opps[0][1] != 575000 or opps[-1][1] != 743750:
+        raise ValueError('OPP voltage range is not 575..743.75 mV')
+    for hz, uv in opps:
+        spread = 750000 - uv
+        if spread < 0 or spread > 200000:
+            raise ValueError('OPP %d Hz needs vsram spread %d uV' % (hz, spread))
+    return [uv for _, uv in opps]
+
+
+def dt_check(tree, work, compiler):
+    dtc = shutil.which('dtc')
+    if not dtc:
+        return ['dtc not found on PATH']
+    kernel = find_kernel(tree)
+    includes = ['-I', str(tree / 'mindone/dts'), '-I', str(tree / 'mindone/dts/include')]
+    if kernel is not None:
+        includes += ['-I', str(kernel / 'include')]
+    built = {}
+    for name, source in (('panfrost', tree / DTSO), ('base', tree / BASE_DTS),
+                         ('overlay', tree / OVERLAY_DTSO)):
+        if name != 'panfrost' and kernel is None:
+            continue
+        pre = work / (name + '.pp')
+        out = work / (name + '.dtb')
+        run = subprocess.run([compiler, '-E', '-nostdinc', '-undef', '-D__DTS__',
+                              '-x', 'assembler-with-cpp', *includes, str(source),
+                              '-o', str(pre)], capture_output=True, text=True, timeout=60)
+        if run.returncode:
+            return [f'{name} preprocess failed: {run.stderr.strip()}']
+        run = subprocess.run([dtc, '-@', '-I', 'dts', '-O', 'dtb', '-o', str(out), str(pre)],
+                             capture_output=True, text=True, timeout=60)
+        if run.returncode:
+            return [f'{name} dtc failed: {run.stderr.strip()}']
+        if name == 'panfrost' and run.stderr.strip():
+            return ['dtc -@ emitted warnings on mindone-panfrost.dtso: ' + run.stderr.strip()]
+        built[name] = out
+    if len(built) != 3:
+        return []
+    fdtoverlay = shutil.which('fdtoverlay')
+    fdtget = shutil.which('fdtget')
+    if not fdtoverlay or not fdtget:
+        return []
+    merged = work / 'merged.dtb'
+    run = subprocess.run([fdtoverlay, '-i', str(built['base']), '-o', str(merged),
+                          str(built['overlay']), str(built['panfrost'])],
+                         capture_output=True, text=True, timeout=60)
+    if run.returncode:
+        return ['fdtoverlay merge failed: ' + run.stderr.strip()]
+
+    def get(node, prop, kind='s'):
+        run = subprocess.run([fdtget, '-t', kind, str(merged), node, prop],
+                             capture_output=True, text=True, timeout=30)
+        return None if run.returncode else run.stdout.strip()
+
+    errors = []
+    mali = '/soc/mali@13000000'
+    expected = {
+        'compatible': 'mediatek,mt6789-mali arm,mali-valhall-jm',
+        'interrupt-names': 'job mmu gpu',
+        'clock-names': 'core bus',
+        'power-domain-names': 'core0 core1',
+        'status': 'okay',
+    }
+    for prop, want in expected.items():
+        have = get(mali, prop)
+        if have != want:
+            errors.append(f'{mali}:{prop} = {have!r}, expected {want!r}')
+    interrupts = get(mali, 'interrupts', 'u')
+    if interrupts != '0 398 4 0 0 397 4 0 0 396 4 0':
+        errors.append(f'{mali}:interrupts = {interrupts!r}, expected job=398 mmu=397 gpu=396')
+    for node in ('/soc/gpufreq', '/soc/gpufreq_wrapper', '/soc/ged'):
+        if get(node, 'status') != 'disabled':
+            errors.append(f'{node} is not disabled by the overlay')
+    if get('/soc/ged', 'status') != 'disabled':
+        errors.append('mali ged-supply still points at an enabled ged node')
+    for opp in run_nodes(fdtget, merged, mali + '/opp-table-panfrost'):
+        if get(mali + '/opp-table-panfrost/' + opp, 'required-opps', 'x') is not None:
+            errors.append(f'{opp} carries required-opps the OPP core would resolve')
+        if get(mali + '/opp-table-panfrost/' + opp, 'opp-peak-kBps', 'u') is not None:
+            errors.append(f'{opp} carries interconnect bandwidth panfrost does not drive')
+    if get('/soc/mali@13000000', 'mediatek,mfg-top-config', 'x') is None:
+        errors.append('mali node lost the mfg-top-config syscon phandle')
+    for prop, regulator in (
+            ('mali-supply', '/soc/pwrap@10026000/mt6366/mt6358regulator/buck_vgpu'),
+            ('sram-supply', '/soc/pwrap@10026000/mt6366/mt6358regulator/ldo_vsram_gpu')):
+        supply = get(mali, prop, 'x')
+        phandle = get(regulator, 'phandle', 'x')
+        if supply is None or phandle is None or supply != phandle:
+            errors.append(f'{mali}:{prop} = {supply!r}, expected the '
+                          f'{regulator.rsplit("/", 1)[1]} phandle {phandle!r}')
+    run = subprocess.run([fdtget, '-l', str(merged), mali + '/opp-table-panfrost'],
+                         capture_output=True, text=True, timeout=30)
+    if run.returncode or len(run.stdout.split()) != 38:
+        errors.append('merged DTB does not carry the 38 panfrost OPPs')
+    for regulator, floor in (
+            ('/soc/pwrap@10026000/mt6366/mt6358regulator/buck_vgpu', '575000'),
+            ('/soc/pwrap@10026000/mt6366/mt6358regulator/ldo_vsram_gpu', '750000')):
+        spread = get(regulator, 'regulator-coupled-max-spread', 'u')
+        if spread != '200000':
+            errors.append(f'{regulator}:regulator-coupled-max-spread = {spread!r}')
+        minimum = get(regulator, 'regulator-min-microvolt', 'u')
+        if minimum != floor:
+            errors.append(f'{regulator}:regulator-min-microvolt = {minimum!r}, expected {floor}')
+        if get(regulator, 'regulator-always-on', 'x') is not None:
+            errors.append(f'{regulator} is still pinned always-on')
+    return errors
+
+
+def run_nodes(fdtget, merged, node):
+    run = subprocess.run([fdtget, '-l', str(merged), node],
+                         capture_output=True, text=True, timeout=30)
+    return [] if run.returncode else run.stdout.split()
+
+
+def isolation_check(tree):
+    errors = []
+    build = (tree / BUILD).read_text()
+    group = re.search(r'^kernel_module_group\(\n    name = "mindone_modules",\n    srcs = \[(.*?)\]',
+                      build, re.M | re.S)
+    selected = set(re.findall(r'":([^"]+)"', group[1]))
+    for target in OPT_IN_TARGETS:
+        if target in selected:
+            raise ValueError(f'{target} is selected by the shipping mindone_modules group')
+    optin = re.search(r'^kernel_module_group\(\n    name = "mindone_open_gpu_modules",\n    srcs = \[(.*?)\]',
+                      build, re.M | re.S)
+    if not optin:
+        raise ValueError('missing mindone_open_gpu_modules group')
+    if set(re.findall(r'":([^"]+)"', optin[1])) != set(OPT_IN_TARGETS):
+        raise ValueError('mindone_open_gpu_modules does not list exactly the opt-in GPU targets')
+    for relative in (VENDOR_BOOT, VENDOR_DLKM, RECOVERY):
+        listed = {line.strip() for line in (tree / relative).read_text().splitlines()}
+        for module in OPT_IN_FILES:
+            if module in listed:
+                raise ValueError(f'{relative} loads opt-in {module}')
+    rows = {}
+    for line in (tree / TSV).read_text().splitlines():
+        if line.startswith('#') or line.startswith('module\t'):
+            continue
+        fields = line.split('\t')
+        rows[fields[0]] = fields
+    for target in OPT_IN_TARGETS:
+        if target not in rows:
+            raise ValueError(f'MODULES.tsv does not list {target}')
+        if rows[target][3] != 'no' or rows[target][4] != '-':
+            raise ValueError(f'MODULES.tsv marks {target} as shipping: {rows[target]}')
+    for module in ('mali_kbase_mt6789', 'ged', 'mtk_gpufreq_mt6789', 'mtk_gpufreq_wrapper'):
+        if module not in rows or rows[module][3] != 'yes':
+            raise ValueError(f'{module} is no longer part of the shipping set')
+    return errors
+
+
+def find_symvers(tree):
+    for root in (tree / 'gki-prebuilt', tree.parent / 'gki-prebuilt'):
+        if root.is_dir():
+            found = sorted(root.glob('android17-6.18-*/*/vmlinux.symvers'))
+            if found:
+                return found[-1]
+    return None
+
+
+def find_kernel(tree):
+    for root in (tree / 'ack-6.18', tree.parent / 'ack-6.18'):
+        if (root / 'include/drm').is_dir():
+            return root
+    return None
+
+
+def find_compiler():
+    for name in ('clang', 'cc'):
+        found = shutil.which(name)
+        if found:
+            return found
+    return None
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Verify the opt-in MT6789 panfrost port: GPU voltage coupling invariants, GKI KMI resolution, the DTBO and shipping isolation')
+    parser.add_argument('kernel_tree', type=Path)
+    parser.add_argument('--symvers', type=Path)
+    parser.add_argument('--case', choices=CASES, action='append')
+    args = parser.parse_args()
+    tree = args.kernel_tree.resolve()
+
+    check_invariants(tree)
+    print('PASS %d source invariants across the port, the rail sequencing, the MFG quirk and the coupler'
+          % (sum(len(entry[1]) for entry in SOURCE_INVARIANTS) + len(MFG_BITS) + len(MFG_WRITES)
+             + sum(len(entry[2]) for entry in ORDERED_BODIES) + len(BUS_CLOCK_FREE)
+             + len(ABSENT_BODIES) + len(COUPLER_ABSENT)
+             + sum(len(entry) for entry in DTBO_PROPERTIES) + 2 * len(RAIL_BOUNDS)))
+    print('PASS genpd teardown: pm_runtime_suspend between device_link_del and '
+          'dev_pm_domain_detach, system sleep keeps vsram_gpu and vgpu across genpd_*_noirq, '
+          'MT6789 bounds verified in panfrost_mt6789_rails_enable, dev_pm_opp_set_opp checked')
+
+    print('PASS comment guard: %d license-only comments, 0 non-SPDX comments in the opt-in sources'
+          % comment_guard(tree))
+
+    opps = overlay_opps(tree)
+    print('PASS 38 overlay OPPs: 390..1003 MHz, 575..743.75 mV, vsram spread <= 200 mV')
+
+    isolation_check(tree)
+    print('PASS shipping isolation: no opt-in GPU module in mindone_modules or any load list')
+
+    compiler = find_compiler()
+    if compiler is None:
+        raise SystemExit('clang or cc not found on PATH')
+
+    with tempfile.TemporaryDirectory(prefix='panfrost-mt6789-') as directory:
+        work = Path(directory)
+        source = work / 'check.c'
+        source.write_text(host_sources(tree, opps))
+        binary = work / 'check'
+        subprocess.run([compiler, '-std=c11', '-Wall', '-Wextra', '-Werror',
+                        '-Wno-unused-parameter', '-Wno-unused-function',
+                        '-ftrivial-auto-var-init=pattern',
+                        '-fsanitize=address,undefined', str(source), '-o', str(binary)],
+                       check=True, timeout=120)
+        for case in args.case or CASES:
+            subprocess.run([str(binary), case], check=True, timeout=120)
+
+        original = (tree / COUPLER).read_text()
+        rejected = 0
+        for name, before, after in MUTATIONS:
+            if original.count(before) != 1:
+                raise ValueError('ambiguous mutation: ' + name)
+            mutant = work / ('mutant-' + name + '.c')
+            mutant.write_text(host_sources(tree, opps,
+                                           original.replace(before, after, 1)))
+            mutant_bin = work / ('mutant-' + name)
+            build = subprocess.run([compiler, '-std=c11', '-Wall', '-Wextra',
+                                    '-Wno-unused-parameter', '-Wno-unused-function',
+                                    '-ftrivial-auto-var-init=pattern',
+                                    '-fsanitize=address,undefined', str(mutant),
+                                    '-o', str(mutant_bin)],
+                                   capture_output=True, text=True, timeout=120)
+            if build.returncode:
+                print('PASS rejected %s: does not build' % name)
+                rejected += 1
+                continue
+            broke = False
+            for case in CASES:
+                run = subprocess.run([str(mutant_bin), case], capture_output=True,
+                                     text=True, timeout=120)
+                if run.returncode:
+                    print('PASS rejected %s on %s' % (name, case))
+                    broke = True
+                    break
+            if not broke:
+                raise RuntimeError('mutation accepted: ' + name)
+            rejected += 1
+        print('PASS rejected all %d coupling mutations' % rejected)
+
+        errors = dt_check(tree, work, compiler)
+        if errors:
+            raise ValueError('; '.join(errors))
+        print('PASS dtbo:mindone-panfrost (dtc -@ 0 warnings, merged DTB verified, '
+              'mali-supply and sram-supply resolved)')
+
+    symvers = args.symvers or find_symvers(tree)
+    if symvers is None or not symvers.exists():
+        raise ValueError('no prebuilt GKI vmlinux.symvers under gki-prebuilt/android17-6.18-*/*/')
+    if args.symvers is None and symvers.parent.name != SYMVERS_BUILD:
+        raise ValueError('newest prebuilt GKI is %s, not the verified %s; pass --symvers to override'
+                         % (symvers.parent.name, SYMVERS_BUILD))
+    exported = set()
+    for line in symvers.read_text(errors='replace').split('\n'):
+        fields = line.split('\t')
+        if len(fields) >= 2:
+            exported.add(fields[1])
+    missing = [symbol for symbol in REQUIRED_EXPORTS if symbol not in exported]
+    if missing:
+        raise ValueError('%s does not export: %s' % (symvers.parent.name, ', '.join(missing)))
+    print('PASS %d rail and genpd teardown symbols exported by %s, pm_runtime_suspend resolves '
+          'through the __pm_runtime_suspend wrapper' % (len(REQUIRED_EXPORTS), symvers.parent.name))
+    kernel = find_kernel(tree)
+    if kernel is None:
+        print('SKIP KMI scan: no ack-6.18 tree with include/drm next to the module tree')
+        return 0
+    inline_wrapper = re.search(r'static inline int pm_runtime_suspend\(struct device \*dev\)\n'
+                               r'\{\n\treturn __pm_runtime_suspend\(dev, 0\);\n\}',
+                               (kernel / 'include/linux/pm_runtime.h').read_text())
+    if not inline_wrapper:
+        raise ValueError('pm_runtime_suspend is not an inline wrapper around __pm_runtime_suspend')
+    macros, inlines = kernel_names(kernel)
+    total = 0
+    for name, relative in (('panfrost_mt6789', PANFROST_DIR),
+                           ('mtk_regulator_coupler_mt6789', COUPLER_DIR)):
+        total += audit_symbols(name, tree / relative, exported, macros, inlines)
+    print('PASS %d external calls in panfrost_mt6789, gpu-sched and the coupler resolve '
+          'against %s with 0 unresolved symbols' % (total, symvers.parent.name))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

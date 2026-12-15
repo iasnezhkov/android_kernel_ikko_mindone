@@ -49,6 +49,7 @@ static void case_probe_remove(void)
 	ois = setup_client(&adap, &client);
 	assert(sim.slow_nr == 4 && sim.slow_addr == 0x69 && sim.slow_hz == 100000);
 	assert(sim.registered_nb == &ois->nb);
+	assert(sim.pm_enabled == 1 && sim.pm_suspended == 1);
 
 	struct imgsensor_power_event ev = { .sensor_idx = 0 };
 	assert(ois_power_event(&ois->nb, IMGSENSOR_POWER_ON, &ev) == NOTIFY_OK);
@@ -62,6 +63,7 @@ static void case_probe_remove(void)
 	assert(sim.regs[0x0a] == 0x0000);
 	assert(!ois->ready && ois->active_mode == OIS_MODE_OFF);
 	assert(sim.slow_hz == 0);
+	assert(sim.pm_enabled == 0 && sim.pm_suspended == 1);
 	stub_free_all();
 }
 
@@ -216,6 +218,30 @@ static void case_slow_boot(void)
 	stub_free_all();
 }
 
+static void case_runtime_pm(void)
+{
+	struct i2c_adapter adap;
+	struct i2c_client client;
+	struct ois_mindone *ois = setup_client(&adap, &client);
+
+	assert(ois_mindone_pm_ops.runtime_resume == ois_mindone_runtime_resume);
+	assert(ois_mindone_pm_ops.runtime_suspend == ois_mindone_runtime_suspend);
+	assert(ois_mindone_runtime_resume(&client.dev) == 0);
+	assert(atomic_read(&ois->powered) == 1);
+	assert(ois->boot_work.scheduled == 1 && ois->boot_work.delay == 550);
+	stub_now_ms += 550;
+	ois->boot_work.scheduled = 0;
+	ois_boot_work(&ois->boot_work.work);
+	assert(ois->ready && ois->active_mode == OIS_MODE_OIS);
+	assert(sim.regs[0x0a] == 0x0001);
+
+	assert(ois_mindone_runtime_suspend(&client.dev) == 0);
+	assert(atomic_read(&ois->powered) == 0);
+	assert(!ois->ready && ois->active_mode == OIS_MODE_OFF);
+	assert(sim.regs[0x0a] == 0x0000);
+	stub_free_all();
+}
+
 int main(int argc, char **argv)
 {
 	assert(argc == 2);
@@ -231,6 +257,8 @@ int main(int argc, char **argv)
 		case_reg26_params();
 	else if (!strcmp(argv[1], "slow-boot"))
 		case_slow_boot();
+	else if (!strcmp(argv[1], "runtime-pm"))
+		case_runtime_pm();
 	else
 		return 2;
 	printf("PASS %s\n", argv[1]);

@@ -7,6 +7,7 @@
 
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
+#include <drm/drm_blend.h>
 #include <drm/drm_plane_helper.h>
 #include <drm/drm_fourcc.h>
 #include <linux/mailbox_controller.h>
@@ -23,6 +24,24 @@
 
 #define MTK_DRM_PLANE_SCALING_MIN 16
 #define MTK_DRM_PLANE_SCALING_MAX (1 << 16)
+#define MTK_DRM_STD_KMS_BLEND_MODES (BIT(DRM_MODE_BLEND_PIXEL_NONE) | \
+				     BIT(DRM_MODE_BLEND_PREMULTI) | \
+				     BIT(DRM_MODE_BLEND_COVERAGE))
+
+static uint32_t mtk_plane_opaque_format(uint32_t format);
+
+static bool mtk_plane_format_padded_alpha(uint32_t format)
+{
+	switch (format) {
+	case DRM_FORMAT_XRGB8888:
+	case DRM_FORMAT_XBGR8888:
+	case DRM_FORMAT_RGBX8888:
+	case DRM_FORMAT_BGRX8888:
+		return true;
+	default:
+		return false;
+	}
+}
 
 static const u32 formats[] = {
 	DRM_FORMAT_C8,       DRM_FORMAT_XRGB8888, DRM_FORMAT_XBGR8888,
@@ -174,7 +193,7 @@ static void mtk_plane_reset(struct drm_plane *plane)
 	}
 	state->prop_val[PLANE_PROP_ALPHA_CON] = 0x1;
 	state->prop_val[PLANE_PROP_PLANE_ALPHA] = 0xFF;
-	state->base.plane = plane;
+	__drm_atomic_helper_plane_reset(plane, &state->base);
 	state->pending.format = DRM_FORMAT_RGB565;
 }
 
@@ -201,7 +220,11 @@ mtk_plane_duplicate_state(struct drm_plane *plane)
 	state->prop_val[PLANE_PROP_PLANE_ALPHA] =
 		old_state->prop_val[PLANE_PROP_PLANE_ALPHA];
 	state->pending = old_state->pending;
-	state->comp_state = old_state->comp_state;
+	if (old_state->base.crtc &&
+	    mtk_crtc_is_standard_kms(old_state->base.crtc))
+		memset(&state->comp_state, 0, sizeof(state->comp_state));
+	else
+		state->comp_state = old_state->comp_state;
 	state->crtc = old_state->crtc;
 
 	return &state->base;
@@ -337,6 +360,36 @@ static int mtk_plane_atomic_check(struct drm_plane *plane,
 	}
 
 	mtk_crtc = to_mtk_crtc(new_state->crtc);
+	if (mtk_crtc_state_is_standard_kms(new_state->crtc, crtc_state)) {
+		if (to_crtc_plane_index(plane->index) >=
+		    PRIMARY_OVL_PHY_LAYER_NR) {
+			DDPDBG("plane %u: index %u exceeds %ld hardware OVL layers in standard KMS mode\n",
+			       plane->base.id,
+			       to_crtc_plane_index(plane->index),
+			       PRIMARY_OVL_PHY_LAYER_NR);
+			return -EINVAL;
+		}
+
+		if (new_state->pixel_blend_mode == DRM_MODE_BLEND_PIXEL_NONE &&
+		    fb->format->has_alpha &&
+		    (new_state->alpha != DRM_BLEND_ALPHA_OPAQUE ||
+		     mtk_plane_opaque_format(fb->format->format) ==
+		     fb->format->format)) {
+			DDPDBG("plane %u: pixel blend none unsupported for %p4cc alpha 0x%x\n",
+			       plane->base.id, &fb->format->format,
+			       new_state->alpha);
+			return -EINVAL;
+		}
+
+		if (new_state->alpha != DRM_BLEND_ALPHA_OPAQUE &&
+		    mtk_plane_format_padded_alpha(fb->format->format)) {
+			DDPDBG("plane %u: plane alpha 0x%x needs a real alpha channel, not %p4cc\n",
+			       plane->base.id, new_state->alpha,
+			       &fb->format->format);
+			return -EINVAL;
+		}
+	}
+
 	if (mtk_crtc->res_switch && (drm_crtc_index(new_state->crtc) == 0)) {
 		struct mtk_crtc_state *mtk_state = to_mtk_crtc_state(crtc_state);
 		struct mtk_crtc_state *old_mtk_state = to_mtk_crtc_state(new_state->crtc->state);
@@ -422,6 +475,38 @@ void mtk_plane_get_comp_state(struct drm_plane *plane,
 		mutex_unlock(&mtk_drm->lyeblob_list_mutex);
 }
 #endif
+
+static uint32_t mtk_plane_opaque_format(uint32_t format)
+{
+	switch (format) {
+	case DRM_FORMAT_ARGB8888:
+		return DRM_FORMAT_XRGB8888;
+	case DRM_FORMAT_ABGR8888:
+		return DRM_FORMAT_XBGR8888;
+	case DRM_FORMAT_RGBA8888:
+		return DRM_FORMAT_RGBX8888;
+	case DRM_FORMAT_BGRA8888:
+		return DRM_FORMAT_BGRX8888;
+	default:
+		return format;
+	}
+}
+
+static void mtk_plane_apply_standard_blending(struct drm_plane_state *base,
+					      struct mtk_plane_state *state)
+{
+	state->pending.prop_val[PLANE_PROP_PLANE_ALPHA] = base->alpha >> 8;
+	state->pending.prop_val[PLANE_PROP_ALPHA_CON] = 0x1;
+
+	if (base->pixel_blend_mode == DRM_MODE_BLEND_PREMULTI)
+		state->pending.modifier |= (uint64_t)MTK_FMT_PREMULTIPLIED;
+	else
+		state->pending.modifier &= ~(uint64_t)MTK_FMT_PREMULTIPLIED;
+
+	if (base->pixel_blend_mode == DRM_MODE_BLEND_PIXEL_NONE)
+		state->pending.format =
+			mtk_plane_opaque_format(state->pending.format);
+}
 
 static void mtk_plane_atomic_update(struct drm_plane *plane,
 				    struct drm_atomic_state *old_state)
@@ -515,6 +600,9 @@ static void mtk_plane_atomic_update(struct drm_plane *plane,
 	for (i = 0; i < PLANE_PROP_MAX; i++)
 		state->pending.prop_val[i] = state->prop_val[i];
 
+	if (mtk_crtc_is_standard_kms(crtc))
+		mtk_plane_apply_standard_blending(plane->state, state);
+
 	wmb(); /* Make sure the above parameters are set before update */
 	state->pending.dirty = true;
 
@@ -574,9 +662,12 @@ static void mtk_plane_atomic_disable(struct drm_plane *plane,
 		 * per-plane state via drm_atomic_get_old_plane_state(). */
 		struct drm_plane_state *old_plane_state =
 			old_state ? drm_atomic_get_old_plane_state(old_state, plane) : NULL;
-		DDPPR_ERR("%s, empty crtc state\n", __func__);
-		if (old_plane_state && old_plane_state->crtc)
+		if (old_plane_state && old_plane_state->crtc) {
+			DDPINFO("%s, empty crtc state\n", __func__);
 			mtk_drm_crtc_plane_disable(old_plane_state->crtc, plane, state);
+		} else {
+			DDPPR_ERR("%s, empty crtc state\n", __func__);
+		}
 	} else
 		mtk_drm_crtc_plane_disable(state->crtc, plane, state);
 #endif
@@ -656,6 +747,22 @@ int mtk_plane_init(struct drm_device *dev, struct mtk_drm_plane *plane,
 	drm_plane_helper_add(&plane->base, &mtk_plane_helper_funcs);
 
 	mtk_plane_attach_property(plane);
+
+	err = drm_plane_create_zpos_immutable_property(&plane->base, zpos);
+	if (err)
+		DDPPR_ERR("%s:%d failed to create zpos property\n", __func__,
+			  __LINE__);
+
+	err = drm_plane_create_alpha_property(&plane->base);
+	if (err)
+		DDPPR_ERR("%s:%d failed to create alpha property\n", __func__,
+			  __LINE__);
+
+	err = drm_plane_create_blend_mode_property(&plane->base,
+						   MTK_DRM_STD_KMS_BLEND_MODES);
+	if (err)
+		DDPPR_ERR("%s:%d failed to create blend mode property\n",
+			  __func__, __LINE__);
 
 	return 0;
 }

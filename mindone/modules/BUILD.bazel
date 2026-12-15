@@ -6010,3 +6010,83 @@ kernel_module_group(
         ":mindone_flash_gpio",
     ],
 )
+
+ddk_module(
+    name = "gpu_sched",
+    srcs = [
+        "panfrost_mt6789/scheduler/sched_main.c",
+        "panfrost_mt6789/scheduler/sched_entity.c",
+        "panfrost_mt6789/scheduler/sched_fence.c",
+    ],
+    out = "gpu-sched.ko",
+    hdrs = [
+        "panfrost_mt6789/scheduler/gpu_scheduler_trace.h",
+        "panfrost_mt6789/scheduler/sched_internal.h",
+    ],
+    kernel_build = "//common/mindone:mindone",
+    includes = ["panfrost_mt6789/scheduler"],
+    copts = _MINDONE_COPTS,
+    deps = [":mindone_headers"],
+)
+
+ddk_module(
+    name = "panfrost_mt6789",
+    srcs = [
+        "panfrost_mt6789/panfrost_drv.c",
+        "panfrost_mt6789/panfrost_device.c",
+        "panfrost_mt6789/panfrost_devfreq.c",
+        "panfrost_mt6789/panfrost_gem.c",
+        "panfrost_mt6789/panfrost_gem_shrinker.c",
+        "panfrost_mt6789/panfrost_gki_compat.c",
+        "panfrost_mt6789/panfrost_gpu.c",
+        "panfrost_mt6789/panfrost_job.c",
+        "panfrost_mt6789/panfrost_mmu.c",
+        "panfrost_mt6789/panfrost_mt6789.c",
+        "panfrost_mt6789/panfrost_perfcnt.c",
+        "panfrost_mt6789/panfrost_dump.c",
+    ],
+    out = "panfrost_mt6789.ko",
+    hdrs = [
+        "panfrost_mt6789/panfrost_devfreq.h",
+        "panfrost_mt6789/panfrost_device.h",
+        "panfrost_mt6789/panfrost_dump.h",
+        "panfrost_mt6789/panfrost_features.h",
+        "panfrost_mt6789/panfrost_gem.h",
+        "panfrost_mt6789/panfrost_gki_compat.h",
+        "panfrost_mt6789/panfrost_gpu.h",
+        "panfrost_mt6789/panfrost_issues.h",
+        "panfrost_mt6789/panfrost_job.h",
+        "panfrost_mt6789/panfrost_mmu.h",
+        "panfrost_mt6789/panfrost_mt6789.h",
+        "panfrost_mt6789/panfrost_perfcnt.h",
+        "panfrost_mt6789/panfrost_regs.h",
+    ],
+    kernel_build = "//common/mindone:mindone",
+    includes = ["panfrost_mt6789"],
+    copts = _MINDONE_COPTS,
+    deps = [
+        ":mindone_headers",
+        ":gpu_sched",
+    ],
+)
+
+ddk_module(
+    name = "mtk_regulator_coupler_mt6789",
+    srcs = [
+        "mtk_regulator_coupler_mt6789/mtk_regulator_coupler_mt6789.c",
+    ],
+    out = "mtk_regulator_coupler_mt6789.ko",
+    kernel_build = "//common/mindone:mindone",
+    includes = ["mtk_regulator_coupler_mt6789"],
+    copts = _MINDONE_COPTS,
+    deps = [":mindone_headers"],
+)
+
+kernel_module_group(
+    name = "mindone_open_gpu_modules",
+    srcs = [
+        ":gpu_sched",
+        ":panfrost_mt6789",
+        ":mtk_regulator_coupler_mt6789",
+    ],
+)

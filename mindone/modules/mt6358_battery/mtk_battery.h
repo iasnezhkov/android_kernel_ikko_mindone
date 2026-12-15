@@ -27,6 +27,19 @@ struct thermal_zone_device;
 #define UNIT_TRANS_1000	1000
 #define UNIT_TRANS_60	60
 #define FGR_AGING_MIN_BP	7000
+#define FGR_EOC_UISOC_STEP	200
+#define FGR_EOC_TRACKING_STEP	100
+#define FGR_COLD_BOOT_IR_MAX	5000
+#define FGR_COLD_BOOT_VBAT_MIN	1800
+#define FGR_COLD_BOOT_VBAT_MAX	5000
+#define FGR_COLD_BOOT_VBAT_MIN_01MV	18000
+#define FGR_COLD_BOOT_VBAT_MAX_01MV	50000
+#define FGR_COLD_BOOT_IBAT_MAX	50000
+#define FGR_COLD_BOOT_RAC_MAX	20000
+#define FGR_COLD_BOOT_RAC_SCALE	10
+#define FGR_COLD_BOOT_CELL_R	900
+#define FGR_COLD_BOOT_IR_DIV	10000
+#define FGR_COLD_BOOT_RELAX_SECONDS	1800
 #define MAX_TABLE		10
 #define MAX_CHARGE_RDC 5
 
@@ -762,6 +775,7 @@ struct mtk_battery_algo {
 	int ht_gap;
 	int lt_gap;
 	int low_tracking_enable;
+	int full_tracking_enable;
 	int fg_vbat2_lt;
 	int fg_vbat2_ht;
 
@@ -1193,6 +1207,7 @@ extern int fgr_learned_aging_set(struct mtk_battery *gm, int aging_bp);
 extern int fgr_learned_cycles_get(struct mtk_battery *gm, int *cycles_x100);
 extern int fgr_learned_cycles_set(struct mtk_battery *gm, int cycles_x100);
 extern void fg_bat_temp_int_internal(struct mtk_battery *gm);
+extern void fgr_charger_int_handler(struct mtk_battery *gm, bool charger_in);
 /* mtk_battery_algo.c end */
 extern void disable_all_irq(struct mtk_battery *gm);
 
