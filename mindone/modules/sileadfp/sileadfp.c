@@ -93,6 +93,7 @@ static const unsigned char silfp_config[48] = {
 #define SILFP_POCKET_COOLDOWN_BASE_MS	15000U
 #define SILFP_POCKET_BACKOFF_MAX	2U
 #define SILFP_POCKET_BACKOFF_RESET_NS	(60ULL * NSEC_PER_SEC)
+#define SILFP_POWEROFF_GRACE_MS		600U
 
 struct silfp_event {
 	struct list_head list;
@@ -460,10 +461,28 @@ static int silfp_fb_callback(struct notifier_block *nb, unsigned long event,
 
 	blank = *(int *)data;
 	if (blank == MTK_DISP_BLANK_POWERDOWN) {
+		u64 now_ns = ktime_get_boottime_ns();
+
 		mutex_lock(&fp_dev->irq_ops_lock);
 		fp_dev->scr_off = true;
 		fp_dev->burst_count = 0;
 		fp_dev->backoff_level = 0;
+		fp_dev->pocket_throttled = true;
+		fp_dev->throttle_until_ns =
+			now_ns + (u64)SILFP_POWEROFF_GRACE_MS * NSEC_PER_MSEC;
+		silfp_hw_irq_apply_locked(fp_dev);
+		if (silfp_wq) {
+			if (fp_dev->ws_irq)
+				pm_wakeup_ws_event(fp_dev->ws_irq,
+						   SILFP_POWEROFF_GRACE_MS + 150U,
+						   false);
+			mod_delayed_work(silfp_wq, &fp_dev->rearm_work,
+					 msecs_to_jiffies(SILFP_POWEROFF_GRACE_MS));
+		} else {
+			fp_dev->pocket_throttled = false;
+			fp_dev->throttle_until_ns = 0;
+			silfp_hw_irq_apply_locked(fp_dev);
+		}
 		mutex_unlock(&fp_dev->irq_ops_lock);
 		silfp_netlink_send(fp_dev, SILFP_NETLINK_SCR_OFF);
 	} else if (blank == MTK_DISP_BLANK_UNBLANK) {

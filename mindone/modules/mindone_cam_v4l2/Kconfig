@@ -1,0 +1,60 @@
+# SPDX-License-Identifier: GPL-2.0
+# SPDX-FileCopyrightText: 2026 The LineageOS Project
+menuconfig MINDONE_OPEN_CAMERA
+	bool "MindOne Open V4L2/Media-Controller Camera Drivers (opt-in)"
+	depends on VIDEO_DEV && MEDIA_CONTROLLER && I2C
+	default n
+	help
+	  Opt-in open-source V4L2/Media-Controller camera stack drivers for
+	  iKKO MindOne (Sony IMX766, DW9800WAF VCM, dual-GPIO flash LED,
+	  MT6789 SENINF and ISP6s CAMSV/CAM_A capture bridge). Disabled by
+	  default until cutover from legacy MediaTek camera modules.
+
+if MINDONE_OPEN_CAMERA
+
+config VIDEO_MINDONE_IMX766
+	tristate "Sony IMX766 V4L2 sensor driver for MindOne"
+	depends on I2C && VIDEO_DEV
+	select V4L2_FWNODE
+	default m
+	help
+	  V4L2 subdevice driver for Sony IMX766 on iKKO MindOne supporting
+	  12.5MP binned, 4K-width video, 60/120fps, 50MP full, PDAF and QSC.
+
+config VIDEO_MINDONE_DW9800W
+	tristate "Dongwoon DW9800WAF V4L2 VCM actuator driver for MindOne"
+	depends on I2C && VIDEO_DEV
+	default m
+	help
+	  V4L2 subdevice driver for the Dongwoon DW9800WAF VCM focus actuator
+	  with SAC3 initialization and soft-landing on suspend.
+
+config VIDEO_MINDONE_MTK_SENINF_ISP6S
+	tristate "MediaTek MT6789 ISP6s SENINF V4L2 receiver driver"
+	depends on VIDEO_DEV && MEDIA_CONTROLLER
+	select V4L2_FWNODE
+	default m
+	help
+	  V4L2 subdevice driver for MT6789 SENINF CSI-2 receiver and CAM_MUX
+	  routing without userspace MMIO register mmap.
+
+config VIDEO_MINDONE_MTK_ISP6S_V4L2
+	tristate "MediaTek MT6789 ISP6s CAMSV and CAM_A V4L2 capture driver"
+	depends on VIDEO_DEV && MEDIA_CONTROLLER
+	select VIDEOBUF2_DMA_CONTIG
+	default m
+	help
+	  V4L2 and Media-Controller capture driver for MT6789 CAMSV2 12.5MP
+	  RAW10, CAMSV3 PDAF metadata and CAM_A 50MP pure-RAW10 bypass using
+	  videobuf2 DMA-BUF.
+
+config VIDEO_MINDONE_FLASH_GPIO
+	tristate "iKKO MindOne dual-GPIO LED flash V4L2 driver"
+	depends on VIDEO_DEV && MEDIA_CONTROLLER && LEDS_CLASS_FLASH
+	default m
+	help
+	  Dual-GPIO torch and strobe flash driver for iKKO MindOne exposing
+	  both Linux LED Flash class and a V4L2 flash subdevice with safety
+	  timeout guard and ISP6s SOF/EXPDON synchronization.
+
+endif

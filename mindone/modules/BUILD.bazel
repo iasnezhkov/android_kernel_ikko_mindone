@@ -5923,3 +5923,90 @@ kernel_module_group(
         ":wmt_drv",
     ],
 )
+
+ddk_module(
+    name = "mindone_imx766",
+    srcs = [
+        "mindone_cam_v4l2/mindone_imx766.c",
+    ],
+    out = "mindone_imx766.ko",
+    hdrs = [
+        "mindone_cam_v4l2/mindone_cam_v4l2.h",
+        "mindone_cam_v4l2/mindone_imx766_regs.h",
+    ],
+    kernel_build = "//common/mindone:mindone",
+    includes = ["mindone_cam_v4l2"],
+    copts = _MINDONE_COPTS,
+    deps = [":mindone_headers"],
+)
+
+ddk_module(
+    name = "dw9800w_vcm",
+    srcs = [
+        "mindone_cam_v4l2/dw9800w_vcm.c",
+    ],
+    out = "dw9800w_vcm.ko",
+    hdrs = [
+        "mindone_cam_v4l2/mindone_cam_v4l2.h",
+    ],
+    kernel_build = "//common/mindone:mindone",
+    includes = ["mindone_cam_v4l2"],
+    copts = _MINDONE_COPTS,
+    deps = [":mindone_headers"],
+)
+
+ddk_module(
+    name = "mtk_seninf_isp6s",
+    srcs = [
+        "mindone_cam_v4l2/mtk_seninf_isp6s.c",
+    ],
+    out = "mtk_seninf_isp6s.ko",
+    hdrs = [
+        "mindone_cam_v4l2/mindone_cam_v4l2.h",
+    ],
+    kernel_build = "//common/mindone:mindone",
+    includes = ["mindone_cam_v4l2"],
+    copts = _MINDONE_COPTS,
+    deps = [":mindone_headers"],
+)
+
+ddk_module(
+    name = "mtk_isp6s_v4l2",
+    srcs = [
+        "mindone_cam_v4l2/mtk_isp6s_v4l2.c",
+    ],
+    out = "mtk_isp6s_v4l2.ko",
+    hdrs = [
+        "mindone_cam_v4l2/mindone_cam_v4l2.h",
+    ],
+    kernel_build = "//common/mindone:mindone",
+    includes = ["mindone_cam_v4l2"],
+    copts = _MINDONE_COPTS,
+    deps = [":mindone_headers"],
+)
+
+ddk_module(
+    name = "mindone_flash_gpio",
+    srcs = [
+        "mindone_cam_v4l2/mindone_flash_gpio.c",
+    ],
+    out = "mindone_flash_gpio.ko",
+    hdrs = [
+        "mindone_cam_v4l2/mindone_cam_v4l2.h",
+    ],
+    kernel_build = "//common/mindone:mindone",
+    includes = ["mindone_cam_v4l2"],
+    copts = _MINDONE_COPTS,
+    deps = [":mindone_headers"],
+)
+
+kernel_module_group(
+    name = "mindone_open_camera_modules",
+    srcs = [
+        ":mindone_imx766",
+        ":dw9800w_vcm",
+        ":mtk_seninf_isp6s",
+        ":mtk_isp6s_v4l2",
+        ":mindone_flash_gpio",
+    ],
+)

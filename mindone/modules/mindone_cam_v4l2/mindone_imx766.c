@@ -1,0 +1,1458 @@
+// SPDX-License-Identifier: GPL-2.0
+/* Copyright (C) 2026 The LineageOS Project */
+#include <linux/clk.h>
+#include <linux/delay.h>
+#include <linux/gpio/consumer.h>
+#include <linux/i2c.h>
+#include <linux/math64.h>
+#include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/nvmem-consumer.h>
+#include <linux/of.h>
+#include <linux/pinctrl/consumer.h>
+#include <linux/pm_runtime.h>
+#include <linux/regulator/consumer.h>
+#include <linux/slab.h>
+#include <linux/unaligned.h>
+#include <media/v4l2-async.h>
+#include <media/v4l2-ctrls.h>
+#include <media/v4l2-device.h>
+#include <media/v4l2-event.h>
+#include <media/v4l2-fwnode.h>
+#include <media/v4l2-subdev.h>
+
+#include "mindone_cam_v4l2.h"
+#include "mindone_imx766_regs.h"
+
+#define IMX766_CHIP_ID			0x0766
+#define IMX766_REG_CHIP_ID		0x0016
+#define IMX766_REG_MODE_SELECT		0x0100
+#define IMX766_REG_ORIENTATION		0x0101
+#define IMX766_REG_GROUP_HOLD		0x0104
+#define IMX766_REG_TEMP_EN		0x0138
+#define IMX766_REG_TEMP_VAL		0x013a
+#define IMX766_REG_CIT			0x0202
+#define IMX766_REG_ANALOG_GAIN		0x0204
+#define IMX766_REG_FLL			0x0340
+#define IMX766_REG_AUTO_EXTEND		0x0350
+#define IMX766_REG_TEST_PATTERN		0x0601
+#define IMX766_REG_FAST_MODE_TRANS	0x3010
+#define IMX766_REG_LSHIFT		0x3128
+#define IMX766_REG_QSC_EN		0x32d2
+#define IMX766_REG_QSC_CFG		0x86a9
+#define IMX766_REG_QSC_BASE		0xc800
+
+#define IMX766_NATIVE_WIDTH		8192
+#define IMX766_NATIVE_HEIGHT		6144
+#define IMX766_MCLK_HZ			24000000
+#define IMX766_VCAMA1_UV		1800000
+#define IMX766_PCLK_BINNED_HZ		2064000000ULL
+#define IMX766_PCLK_FULL_HZ		1785600000ULL
+#define IMX766_MIN_GAIN_64		64
+#define IMX766_MAX_GAIN_BINNED_64	4096
+#define IMX766_MAX_GAIN_FULL_64		1024
+#define IMX766_MIN_SHUTTER		30
+#define IMX766_SHUTTER_MARGIN		48
+#define IMX766_MAX_FLL			0xfffc
+#define IMX766_MAX_CIT_LSHIFT		7
+#define IMX766_QSC_SIZE			3072
+#define IMX766_BURST_CHUNK		128
+#define IMX766_AUTOSUSPEND_MS		1000
+#define IMX766_EEPROM_I2C_ADDR		0x50
+#define IMX766_EEPROM_OTP_VALID_OFF	0x0000
+#define IMX766_EEPROM_QSC_OFF		0x109b
+#define IMX766_EEPROM_READ_CHUNK	64
+
+struct imx766_mode {
+	u32 width;
+	u32 height;
+	u32 crop_top;
+	u32 crop_height;
+	u32 line_length;
+	u32 frame_length;
+	u32 interval_num;
+	u32 interval_den;
+	u64 pixel_rate;
+	u32 link_freq_idx;
+	bool is_quad_bayer;
+	bool has_pdaf;
+	u32 pdaf_width_bytes;
+	u32 pdaf_height_lines;
+	const struct mindone_reg8 *regs;
+	size_t num_regs;
+};
+
+static const s64 imx766_link_freq_menu[] = {
+	640000000LL,
+	928000000LL,
+};
+
+static const char *const imx766_test_pattern_menu[] = {
+	"Disabled",
+	"Solid Color",
+	"Color Bars",
+	"Fade to Grey Color Bars",
+	"PN9",
+};
+
+static const u32 imx766_bayer_codes[4] = {
+	MEDIA_BUS_FMT_SRGGB10_1X10,
+	MEDIA_BUS_FMT_SGRBG10_1X10,
+	MEDIA_BUS_FMT_SGBRG10_1X10,
+	MEDIA_BUS_FMT_SBGGR10_1X10,
+};
+
+static const struct imx766_mode imx766_modes[] = {
+	{
+		.width = 4096,
+		.height = 3072,
+		.crop_top = 0,
+		.crop_height = 6144,
+		.line_length = 23424,
+		.frame_length = 3164,
+		.interval_num = 1077,
+		.interval_den = 30000,
+		.pixel_rate = IMX766_PCLK_BINNED_HZ,
+		.link_freq_idx = 0,
+		.is_quad_bayer = false,
+		.has_pdaf = true,
+		.pdaf_width_bytes = 2560,
+		.pdaf_height_lines = 768,
+		.regs = mindone_imx766_mode_12mp_regs,
+		.num_regs = ARRAY_SIZE(mindone_imx766_mode_12mp_regs),
+	},
+	{
+		.width = 4096,
+		.height = 2304,
+		.crop_top = 768,
+		.crop_height = 4608,
+		.line_length = 23424,
+		.frame_length = 2937,
+		.interval_num = 1,
+		.interval_den = 30,
+		.pixel_rate = IMX766_PCLK_BINNED_HZ,
+		.link_freq_idx = 0,
+		.is_quad_bayer = false,
+		.has_pdaf = true,
+		.pdaf_width_bytes = 2560,
+		.pdaf_height_lines = 576,
+		.regs = mindone_imx766_mode_video_4k_regs,
+		.num_regs = ARRAY_SIZE(mindone_imx766_mode_video_4k_regs),
+	},
+	{
+		.width = 2048,
+		.height = 1152,
+		.crop_top = 768,
+		.crop_height = 4608,
+		.line_length = 14336,
+		.frame_length = 2400,
+		.interval_num = 1,
+		.interval_den = 60,
+		.pixel_rate = IMX766_PCLK_BINNED_HZ,
+		.link_freq_idx = 0,
+		.is_quad_bayer = false,
+		.has_pdaf = true,
+		.pdaf_width_bytes = 1280,
+		.pdaf_height_lines = 288,
+		.regs = mindone_imx766_mode_60fps_regs,
+		.num_regs = ARRAY_SIZE(mindone_imx766_mode_60fps_regs),
+	},
+	{
+		.width = 2048,
+		.height = 1152,
+		.crop_top = 768,
+		.crop_height = 4608,
+		.line_length = 14336,
+		.frame_length = 1200,
+		.interval_num = 1,
+		.interval_den = 120,
+		.pixel_rate = IMX766_PCLK_BINNED_HZ,
+		.link_freq_idx = 0,
+		.is_quad_bayer = false,
+		.has_pdaf = true,
+		.pdaf_width_bytes = 1280,
+		.pdaf_height_lines = 288,
+		.regs = mindone_imx766_mode_120fps_regs,
+		.num_regs = ARRAY_SIZE(mindone_imx766_mode_120fps_regs),
+	},
+	{
+		.width = 8192,
+		.height = 6144,
+		.crop_top = 0,
+		.crop_height = 6144,
+		.line_length = 27648,
+		.frame_length = 6458,
+		.interval_num = 1,
+		.interval_den = 10,
+		.pixel_rate = IMX766_PCLK_FULL_HZ,
+		.link_freq_idx = 1,
+		.is_quad_bayer = true,
+		.has_pdaf = false,
+		.pdaf_width_bytes = 0,
+		.pdaf_height_lines = 0,
+		.regs = mindone_imx766_mode_50mp_regs,
+		.num_regs = ARRAY_SIZE(mindone_imx766_mode_50mp_regs),
+	},
+};
+
+struct mindone_imx766 {
+	struct i2c_client *client;
+	struct v4l2_subdev sd;
+	struct media_pad pad;
+	struct v4l2_ctrl_handler ctrl_handler;
+	struct v4l2_ctrl *pixel_rate;
+	struct v4l2_ctrl *link_freq;
+	struct v4l2_ctrl *hblank;
+	struct v4l2_ctrl *ae_cluster[3];
+	struct v4l2_ctrl *vblank;
+	struct v4l2_ctrl *exposure;
+	struct v4l2_ctrl *analogue_gain;
+	struct v4l2_ctrl *hflip;
+	struct v4l2_ctrl *vflip;
+	struct v4l2_ctrl *test_pattern;
+	struct clk *mclk;
+	struct clk *mclk_src;
+	struct pinctrl *pinctrl;
+	struct pinctrl_state *pins_mclk_on;
+	struct pinctrl_state *pins_mclk_off;
+	struct gpio_desc *reset_gpio;
+	struct gpio_desc *vcama_gpio;
+	struct gpio_desc *vcamd_gpio;
+	struct gpio_desc *vcamio_gpio;
+	struct gpio_desc *vcamaf_gpio;
+	struct regulator *vcama1_reg;
+	struct regulator *vcamio_reg;
+	struct regulator *vcamaf_reg;
+	struct mutex lock;
+	const struct imx766_mode *cur_mode;
+	u8 *qsc_data;
+	u8 qsc_checksum;
+	bool qsc_attempted;
+	bool qsc_valid;
+	bool qsc_uploaded;
+	int lshift_reg;
+	int auto_extend_reg;
+	bool fast_mode_on;
+	bool streaming;
+};
+
+static inline struct mindone_imx766 *to_imx766(struct v4l2_subdev *sd)
+{
+	return container_of(sd, struct mindone_imx766, sd);
+}
+
+static u32 imx766_code_from_flips(bool hflip, bool vflip)
+{
+	unsigned int idx = 0;
+
+	if (hflip)
+		idx |= BIT(0);
+	if (vflip)
+		idx |= BIT(1);
+	return imx766_bayer_codes[idx];
+}
+
+static u32 imx766_get_format_code(struct mindone_imx766 *sensor)
+{
+	bool hflip = sensor->hflip && READ_ONCE(sensor->hflip->cur.val);
+	bool vflip = sensor->vflip && READ_ONCE(sensor->vflip->cur.val);
+
+	return imx766_code_from_flips(hflip, vflip);
+}
+
+static const struct imx766_mode *imx766_find_mode_by_size(u32 width, u32 height)
+{
+	size_t i;
+
+	for (i = 0; i < ARRAY_SIZE(imx766_modes); i++) {
+		if (imx766_modes[i].width == width && imx766_modes[i].height == height)
+			return &imx766_modes[i];
+	}
+	return &imx766_modes[0];
+}
+
+static int imx766_write_reg8(struct mindone_imx766 *sensor, u16 reg, u8 val)
+{
+	u8 buf[3] = { reg >> 8, reg & 0xff, val };
+	int ret;
+
+	ret = i2c_master_send(sensor->client, buf, sizeof(buf));
+	return ret == sizeof(buf) ? 0 : (ret < 0 ? ret : -EIO);
+}
+
+static int imx766_write_reg16(struct mindone_imx766 *sensor, u16 reg, u16 val)
+{
+	u8 buf[4] = { reg >> 8, reg & 0xff, val >> 8, val & 0xff };
+	int ret;
+
+	ret = i2c_master_send(sensor->client, buf, sizeof(buf));
+	return ret == sizeof(buf) ? 0 : (ret < 0 ? ret : -EIO);
+}
+
+static int imx766_read_reg(struct mindone_imx766 *sensor, u16 reg, u8 *buf, size_t len)
+{
+	u8 addr[2] = { reg >> 8, reg & 0xff };
+	struct i2c_msg msgs[2] = {
+		{
+			.addr = sensor->client->addr,
+			.flags = 0,
+			.len = sizeof(addr),
+			.buf = addr,
+		},
+		{
+			.addr = sensor->client->addr,
+			.flags = I2C_M_RD,
+			.len = len,
+			.buf = buf,
+		},
+	};
+	int ret;
+
+	ret = i2c_transfer(sensor->client->adapter, msgs, ARRAY_SIZE(msgs));
+	return ret == ARRAY_SIZE(msgs) ? 0 : (ret < 0 ? ret : -EIO);
+}
+
+static int imx766_read_eeprom_i2c(struct mindone_imx766 *sensor, u16 off, u8 *buf, size_t len)
+{
+	size_t done = 0;
+
+	while (done < len) {
+		size_t chunk = min_t(size_t, len - done, IMX766_EEPROM_READ_CHUNK);
+		u16 cur_off = off + done;
+		u8 addr[2] = { cur_off >> 8, cur_off & 0xff };
+		struct i2c_msg msgs[2] = {
+			{
+				.addr = IMX766_EEPROM_I2C_ADDR,
+				.flags = 0,
+				.len = sizeof(addr),
+				.buf = addr,
+			},
+			{
+				.addr = IMX766_EEPROM_I2C_ADDR,
+				.flags = I2C_M_RD,
+				.len = chunk,
+				.buf = buf + done,
+			},
+		};
+		int ret;
+
+		ret = i2c_transfer(sensor->client->adapter, msgs, ARRAY_SIZE(msgs));
+		if (ret != ARRAY_SIZE(msgs))
+			return ret < 0 ? ret : -EIO;
+		done += chunk;
+	}
+	return 0;
+}
+
+static int imx766_write_table(struct mindone_imx766 *sensor,
+			      const struct mindone_reg8 *regs, size_t count)
+{
+	u8 tx[2 + IMX766_BURST_CHUNK];
+	size_t i = 0;
+	int ret;
+
+	while (i < count) {
+		u16 start = regs[i].addr;
+		size_t chunk = 0;
+
+		tx[0] = start >> 8;
+		tx[1] = start & 0xff;
+		while (i + chunk < count && chunk < IMX766_BURST_CHUNK &&
+		       regs[i + chunk].addr == start + chunk) {
+			tx[2 + chunk] = regs[i + chunk].val;
+			chunk++;
+		}
+		ret = i2c_master_send(sensor->client, tx, 2 + chunk);
+		if (ret != (int)(2 + chunk))
+			return ret < 0 ? ret : -EIO;
+		i += chunk;
+	}
+	return 0;
+}
+
+static u16 imx766_gain_to_reg(u32 gain_64, bool is_full)
+{
+	u32 max_g = is_full ? IMX766_MAX_GAIN_FULL_64 : IMX766_MAX_GAIN_BINNED_64;
+	u32 g = clamp(gain_64, (u32)IMX766_MIN_GAIN_64, max_g);
+
+	return (u16)(16384U - (16384U * 64U) / g);
+}
+
+static int imx766_write_lshift(struct mindone_imx766 *sensor, u8 l_shift)
+{
+	int reg = sensor->lshift_reg;
+	int ret;
+
+	if (reg >= 0 && (reg & 0x07) == (l_shift & 0x07))
+		return 0;
+	if (reg < 0) {
+		u8 cur = 0;
+
+		ret = imx766_read_reg(sensor, IMX766_REG_LSHIFT, &cur, 1);
+		if (ret)
+			return ret;
+		reg = cur;
+	}
+	reg = (reg & 0xf8) | (l_shift & 0x07);
+	ret = imx766_write_reg8(sensor, IMX766_REG_LSHIFT, (u8)reg);
+	sensor->lshift_reg = ret ? -1 : reg;
+	return ret;
+}
+
+static int imx766_write_auto_extend(struct mindone_imx766 *sensor, u8 en)
+{
+	int ret;
+
+	if (sensor->auto_extend_reg == en)
+		return 0;
+	ret = imx766_write_reg8(sensor, IMX766_REG_AUTO_EXTEND, en);
+	sensor->auto_extend_reg = ret ? -1 : en;
+	return ret;
+}
+
+static int imx766_validate_and_store_qsc(struct mindone_imx766 *sensor,
+					 const u8 *buf, size_t len)
+{
+	u32 sum = 0;
+	size_t i;
+
+	if (len < IMX766_QSC_SIZE + 1)
+		return -EBADMSG;
+
+	for (i = 0; i < IMX766_QSC_SIZE; i++)
+		sum += buf[i];
+	if (((sum % 255U) + 1U) != buf[IMX766_QSC_SIZE])
+		return -EBADMSG;
+
+	sensor->qsc_data = devm_kmemdup(&sensor->client->dev, buf,
+					IMX766_QSC_SIZE, GFP_KERNEL);
+	if (!sensor->qsc_data)
+		return -ENOMEM;
+
+	sensor->qsc_checksum = buf[IMX766_QSC_SIZE];
+	sensor->qsc_valid = true;
+	return 0;
+}
+
+static int imx766_load_qsc_i2c(struct mindone_imx766 *sensor)
+{
+	u8 valid_flag = 0;
+	u8 *buf;
+	int ret;
+
+	ret = imx766_read_eeprom_i2c(sensor, IMX766_EEPROM_OTP_VALID_OFF, &valid_flag, 1);
+	if (ret)
+		return ret;
+	if (valid_flag != 0x01) {
+		sensor->qsc_attempted = true;
+		return -ENODATA;
+	}
+
+	buf = kmalloc(IMX766_QSC_SIZE + 1, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+
+	ret = imx766_read_eeprom_i2c(sensor, IMX766_EEPROM_QSC_OFF, buf, IMX766_QSC_SIZE + 1);
+	if (!ret) {
+		sensor->qsc_attempted = true;
+		ret = imx766_validate_and_store_qsc(sensor, buf, IMX766_QSC_SIZE + 1);
+	}
+	kfree(buf);
+	return ret;
+}
+
+static int imx766_load_qsc_nvmem(struct mindone_imx766 *sensor)
+{
+	struct nvmem_cell *valid_cell;
+	struct nvmem_cell *cell;
+	size_t len = 0;
+	u8 *buf;
+	int ret;
+
+	if (sensor->qsc_valid)
+		return 0;
+
+	valid_cell = nvmem_cell_get(&sensor->client->dev, "otp_valid");
+	if (!IS_ERR(valid_cell)) {
+		buf = nvmem_cell_read(valid_cell, &len);
+		nvmem_cell_put(valid_cell);
+		if (IS_ERR(buf))
+			return imx766_load_qsc_i2c(sensor);
+		if (len < 1 || buf[0] != 0x01) {
+			kfree(buf);
+			sensor->qsc_attempted = true;
+			return -ENODATA;
+		}
+		kfree(buf);
+	}
+
+	cell = nvmem_cell_get(&sensor->client->dev, "qsc");
+	if (IS_ERR(cell))
+		return imx766_load_qsc_i2c(sensor);
+
+	buf = nvmem_cell_read(cell, &len);
+	nvmem_cell_put(cell);
+	if (IS_ERR(buf))
+		return imx766_load_qsc_i2c(sensor);
+
+	sensor->qsc_attempted = true;
+	ret = imx766_validate_and_store_qsc(sensor, buf, len);
+	kfree(buf);
+	return ret;
+}
+
+static int imx766_upload_qsc(struct mindone_imx766 *sensor)
+{
+	u8 tx[2 + IMX766_BURST_CHUNK];
+	size_t off = 0;
+	int ret;
+
+	if (!sensor->qsc_valid && !sensor->qsc_attempted)
+		imx766_load_qsc_nvmem(sensor);
+
+	if (!sensor->qsc_valid || !sensor->qsc_data) {
+		ret = imx766_write_reg8(sensor, IMX766_REG_QSC_EN, 0x00);
+		if (ret)
+			return ret;
+		return imx766_write_reg8(sensor, IMX766_REG_QSC_CFG, 0x4e);
+	}
+
+	if (!sensor->qsc_uploaded) {
+		ret = imx766_write_reg8(sensor, IMX766_REG_QSC_EN, 0x00);
+		if (ret)
+			return ret;
+		ret = imx766_write_reg8(sensor, IMX766_REG_QSC_CFG, 0x4e);
+		if (ret)
+			return ret;
+		while (off < IMX766_QSC_SIZE) {
+			size_t n = min_t(size_t, IMX766_QSC_SIZE - off, IMX766_BURST_CHUNK);
+			u16 reg = IMX766_REG_QSC_BASE + off;
+
+			tx[0] = reg >> 8;
+			tx[1] = reg & 0xff;
+			memcpy(tx + 2, sensor->qsc_data + off, n);
+			ret = i2c_master_send(sensor->client, tx, 2 + n);
+			if (ret != (int)(2 + n))
+				return ret < 0 ? ret : -EIO;
+			off += n;
+		}
+		sensor->qsc_uploaded = true;
+	}
+	return imx766_write_reg8(sensor, IMX766_REG_QSC_EN, 0x01);
+}
+
+static int imx766_power_on(struct device *dev)
+{
+	struct v4l2_subdev *sd = dev_get_drvdata(dev);
+	struct mindone_imx766 *sensor = to_imx766(sd);
+	int ret;
+
+	gpiod_set_value_cansleep(sensor->reset_gpio, 0);
+	usleep_range(1000, 1500);
+
+	gpiod_set_value_cansleep(sensor->vcama_gpio, 1);
+	usleep_range(3000, 3500);
+
+	if (sensor->vcama1_reg) {
+		regulator_set_voltage(sensor->vcama1_reg, IMX766_VCAMA1_UV, IMX766_VCAMA1_UV);
+		ret = regulator_enable(sensor->vcama1_reg);
+		if (ret)
+			goto err_vcama;
+	}
+
+	if (sensor->vcamaf_reg) {
+		ret = regulator_enable(sensor->vcamaf_reg);
+		if (ret)
+			goto err_vcama1;
+	} else {
+		gpiod_set_value_cansleep(sensor->vcamaf_gpio, 1);
+	}
+	usleep_range(3000, 3500);
+
+	gpiod_set_value_cansleep(sensor->vcamd_gpio, 1);
+	usleep_range(4000, 4500);
+
+	if (sensor->vcamio_reg) {
+		ret = regulator_enable(sensor->vcamio_reg);
+		if (ret)
+			goto err_vcamd;
+	} else {
+		gpiod_set_value_cansleep(sensor->vcamio_gpio, 1);
+	}
+	usleep_range(1000, 1500);
+
+	if (sensor->pinctrl && sensor->pins_mclk_on)
+		pinctrl_select_state(sensor->pinctrl, sensor->pins_mclk_on);
+
+	if (sensor->mclk) {
+		if (sensor->mclk_src)
+			clk_set_parent(sensor->mclk, sensor->mclk_src);
+		else
+			clk_set_rate(sensor->mclk, IMX766_MCLK_HZ);
+		ret = clk_prepare_enable(sensor->mclk);
+		if (ret)
+			goto err_mclk;
+	}
+	usleep_range(6000, 6500);
+
+	gpiod_set_value_cansleep(sensor->reset_gpio, 1);
+	usleep_range(5000, 5500);
+	sensor->qsc_uploaded = false;
+	sensor->lshift_reg = -1;
+	sensor->auto_extend_reg = -1;
+	sensor->fast_mode_on = false;
+	return 0;
+
+err_mclk:
+	if (sensor->pinctrl && sensor->pins_mclk_off)
+		pinctrl_select_state(sensor->pinctrl, sensor->pins_mclk_off);
+	if (sensor->vcamio_reg)
+		regulator_disable(sensor->vcamio_reg);
+	else
+		gpiod_set_value_cansleep(sensor->vcamio_gpio, 0);
+err_vcamd:
+	gpiod_set_value_cansleep(sensor->vcamd_gpio, 0);
+	if (sensor->vcamaf_reg)
+		regulator_disable(sensor->vcamaf_reg);
+	else
+		gpiod_set_value_cansleep(sensor->vcamaf_gpio, 0);
+err_vcama1:
+	if (sensor->vcama1_reg)
+		regulator_disable(sensor->vcama1_reg);
+err_vcama:
+	gpiod_set_value_cansleep(sensor->vcama_gpio, 0);
+	return ret;
+}
+
+static int imx766_power_off(struct device *dev)
+{
+	struct v4l2_subdev *sd = dev_get_drvdata(dev);
+	struct mindone_imx766 *sensor = to_imx766(sd);
+
+	gpiod_set_value_cansleep(sensor->reset_gpio, 0);
+	usleep_range(1000, 1500);
+	if (sensor->mclk)
+		clk_disable_unprepare(sensor->mclk);
+	if (sensor->pinctrl && sensor->pins_mclk_off)
+		pinctrl_select_state(sensor->pinctrl, sensor->pins_mclk_off);
+	if (sensor->vcamio_reg)
+		regulator_disable(sensor->vcamio_reg);
+	else
+		gpiod_set_value_cansleep(sensor->vcamio_gpio, 0);
+	gpiod_set_value_cansleep(sensor->vcamd_gpio, 0);
+	if (sensor->vcamaf_reg)
+		regulator_disable(sensor->vcamaf_reg);
+	else
+		gpiod_set_value_cansleep(sensor->vcamaf_gpio, 0);
+	if (sensor->vcama1_reg)
+		regulator_disable(sensor->vcama1_reg);
+	gpiod_set_value_cansleep(sensor->vcama_gpio, 0);
+	sensor->qsc_uploaded = false;
+	sensor->lshift_reg = -1;
+	sensor->auto_extend_reg = -1;
+	return 0;
+}
+
+static int imx766_identify(struct mindone_imx766 *sensor)
+{
+	u8 id_buf[2];
+	u16 chip_id;
+	int ret;
+
+	ret = imx766_read_reg(sensor, IMX766_REG_CHIP_ID, id_buf, sizeof(id_buf));
+	if (ret)
+		return ret;
+	chip_id = get_unaligned_be16(id_buf);
+	if (chip_id != IMX766_CHIP_ID) {
+		dev_err(&sensor->client->dev, "unexpected sensor id 0x%04x\n", chip_id);
+		return -ENODEV;
+	}
+	return 0;
+}
+
+static int imx766_apply_exposure_gain(struct mindone_imx766 *sensor)
+{
+	const struct imx766_mode *mode = sensor->cur_mode;
+	u32 max_shutter = IMX766_MAX_FLL - IMX766_SHUTTER_MARGIN;
+	u32 shutter = (u32)sensor->exposure->val;
+	u32 fll = mode->height + (u32)sensor->vblank->val;
+	u8 l_shift = 0;
+	u16 reg_gain = imx766_gain_to_reg((u32)sensor->analogue_gain->val, mode->is_quad_bayer);
+	int ret;
+
+	if (mode->is_quad_bayer)
+		shutter = shutter > 2U ? shutter - 2U : IMX766_MIN_SHUTTER;
+
+	if (shutter > max_shutter) {
+		for (l_shift = 1; l_shift < IMX766_MAX_CIT_LSHIFT; l_shift++) {
+			if ((shutter >> l_shift) < max_shutter)
+				break;
+		}
+		shutter = min_t(u32, round_up(shutter >> l_shift, 4U), max_shutter);
+	} else {
+		shutter = round_up(shutter, 4U);
+	}
+	if (shutter < IMX766_MIN_SHUTTER)
+		shutter = IMX766_MIN_SHUTTER;
+
+	if (fll < mode->frame_length)
+		fll = mode->frame_length;
+	if (shutter + IMX766_SHUTTER_MARGIN > fll)
+		fll = shutter + IMX766_SHUTTER_MARGIN;
+	fll = min_t(u32, round_up(fll, 4U), IMX766_MAX_FLL);
+
+	ret = imx766_write_reg8(sensor, IMX766_REG_GROUP_HOLD, 0x01);
+	if (ret)
+		return ret;
+
+	ret = imx766_write_reg16(sensor, IMX766_REG_FLL, (u16)fll);
+	if (!ret && sensor->fast_mode_on) {
+		sensor->fast_mode_on = false;
+		ret = imx766_write_reg8(sensor, IMX766_REG_FAST_MODE_TRANS, 0x00);
+	}
+	if (!ret)
+		ret = imx766_write_lshift(sensor, l_shift);
+	if (!ret)
+		ret = imx766_write_auto_extend(sensor, 0x01);
+	if (!ret)
+		ret = imx766_write_reg16(sensor, IMX766_REG_CIT, (u16)shutter);
+	if (!ret)
+		ret = imx766_write_reg16(sensor, IMX766_REG_ANALOG_GAIN, reg_gain);
+	imx766_write_reg8(sensor, IMX766_REG_GROUP_HOLD, 0x00);
+	return ret;
+}
+
+static int imx766_apply_orientation(struct mindone_imx766 *sensor, bool hflip, bool vflip)
+{
+	u8 val = 0;
+	int ret;
+
+	ret = imx766_read_reg(sensor, IMX766_REG_ORIENTATION, &val, 1);
+	if (ret)
+		val = 0;
+	val &= ~0x03;
+	if (hflip)
+		val |= BIT(0);
+	if (vflip)
+		val |= BIT(1);
+	return imx766_write_reg8(sensor, IMX766_REG_ORIENTATION, val);
+}
+
+static int imx766_set_ctrl(struct v4l2_ctrl *ctrl)
+{
+	struct mindone_imx766 *sensor =
+		container_of(ctrl->handler, struct mindone_imx766, ctrl_handler);
+	bool hflip = sensor->hflip && sensor->hflip->val;
+	bool vflip = sensor->vflip && sensor->vflip->val;
+	int ret = 0;
+
+	if (ctrl->id == V4L2_CID_HFLIP || ctrl->id == V4L2_CID_VFLIP) {
+		if (sensor->sd.active_state) {
+			struct v4l2_mbus_framefmt *active_fmt =
+				v4l2_subdev_state_get_format(sensor->sd.active_state, 0);
+
+			active_fmt->code = imx766_code_from_flips(hflip, vflip);
+		}
+	}
+
+	if (pm_runtime_get_if_in_use(&sensor->client->dev) <= 0)
+		return 0;
+
+	switch (ctrl->id) {
+	case V4L2_CID_VBLANK:
+	case V4L2_CID_EXPOSURE:
+	case V4L2_CID_ANALOGUE_GAIN:
+		ret = imx766_apply_exposure_gain(sensor);
+		break;
+	case V4L2_CID_HFLIP:
+	case V4L2_CID_VFLIP:
+		ret = imx766_apply_orientation(sensor, hflip, vflip);
+		break;
+	case V4L2_CID_TEST_PATTERN:
+		ret = imx766_write_reg8(sensor, IMX766_REG_TEST_PATTERN, (u8)ctrl->val);
+		break;
+	default:
+		ret = -EINVAL;
+		break;
+	}
+
+	pm_runtime_mark_last_busy(&sensor->client->dev);
+	pm_runtime_put_autosuspend(&sensor->client->dev);
+	return ret;
+}
+
+static const struct v4l2_ctrl_ops imx766_ctrl_ops = {
+	.s_ctrl = imx766_set_ctrl,
+};
+
+static void imx766_update_mode_controls(struct mindone_imx766 *sensor,
+					const struct imx766_mode *mode)
+{
+	u32 hblank = mode->line_length - mode->width;
+	u32 vblank_min = mode->frame_length - mode->height;
+	u32 vblank_max = IMX766_MAX_FLL - mode->height;
+	u32 exp_max = (IMX766_MAX_FLL - IMX766_SHUTTER_MARGIN) << IMX766_MAX_CIT_LSHIFT;
+	u32 exp_def = min_t(u32, 976U, mode->frame_length - IMX766_SHUTTER_MARGIN);
+
+	__v4l2_ctrl_s_ctrl_int64(sensor->pixel_rate, mode->pixel_rate);
+	__v4l2_ctrl_s_ctrl(sensor->link_freq, mode->link_freq_idx);
+	__v4l2_ctrl_modify_range(sensor->hblank, hblank, hblank, 1, hblank);
+	__v4l2_ctrl_modify_range(sensor->vblank, vblank_min, vblank_max, 1, vblank_min);
+	__v4l2_ctrl_modify_range(sensor->exposure, IMX766_MIN_SHUTTER, exp_max, 1, exp_def);
+	__v4l2_ctrl_modify_range(sensor->analogue_gain,
+				 IMX766_MIN_GAIN_64,
+				 mode->is_quad_bayer ? IMX766_MAX_GAIN_FULL_64
+						     : IMX766_MAX_GAIN_BINNED_64,
+				 1, IMX766_MIN_GAIN_64);
+}
+
+static int imx766_s_stream(struct v4l2_subdev *sd, int enable)
+{
+	struct mindone_imx766 *sensor = to_imx766(sd);
+	int ret = 0;
+
+	mutex_lock(&sensor->lock);
+	if (sensor->streaming == (bool)enable) {
+		mutex_unlock(&sensor->lock);
+		return 0;
+	}
+
+	if (enable) {
+		ret = pm_runtime_resume_and_get(&sensor->client->dev);
+		if (ret < 0)
+			goto out_unlock;
+		ret = imx766_write_table(sensor, mindone_imx766_init_regs,
+					 ARRAY_SIZE(mindone_imx766_init_regs));
+		if (ret)
+			goto err_pm;
+		ret = imx766_write_reg8(sensor, IMX766_REG_TEMP_EN, 0x01);
+		if (ret)
+			goto err_pm;
+		ret = imx766_write_table(sensor, sensor->cur_mode->regs,
+					 sensor->cur_mode->num_regs);
+		if (ret)
+			goto err_pm;
+		if (sensor->cur_mode->is_quad_bayer) {
+			ret = imx766_upload_qsc(sensor);
+			if (ret)
+				goto err_pm;
+		} else {
+			ret = imx766_write_reg8(sensor, IMX766_REG_QSC_EN, 0x00);
+			if (ret)
+				goto err_pm;
+		}
+		ret = imx766_apply_orientation(sensor,
+					       sensor->hflip && sensor->hflip->cur.val,
+					       sensor->vflip && sensor->vflip->cur.val);
+		if (ret)
+			goto err_pm;
+		ret = __v4l2_ctrl_handler_setup(&sensor->ctrl_handler);
+		if (ret)
+			goto err_pm;
+		ret = imx766_write_reg8(sensor, IMX766_REG_MODE_SELECT, 0x01);
+		if (ret)
+			goto err_pm;
+		sensor->streaming = true;
+	} else {
+		ret = imx766_write_reg8(sensor, IMX766_REG_MODE_SELECT, 0x00);
+		sensor->streaming = false;
+		pm_runtime_mark_last_busy(&sensor->client->dev);
+		pm_runtime_put_autosuspend(&sensor->client->dev);
+	}
+
+	__v4l2_ctrl_grab(sensor->hflip, sensor->streaming);
+	__v4l2_ctrl_grab(sensor->vflip, sensor->streaming);
+	mutex_unlock(&sensor->lock);
+	return ret;
+
+err_pm:
+	pm_runtime_mark_last_busy(&sensor->client->dev);
+	pm_runtime_put_autosuspend(&sensor->client->dev);
+out_unlock:
+	mutex_unlock(&sensor->lock);
+	return ret;
+}
+
+static int imx766_enum_mbus_code(struct v4l2_subdev *sd,
+				 struct v4l2_subdev_state *sd_state,
+				 struct v4l2_subdev_mbus_code_enum *code)
+{
+	struct mindone_imx766 *sensor = to_imx766(sd);
+
+	if (code->index > 0)
+		return -EINVAL;
+	code->code = imx766_get_format_code(sensor);
+	return 0;
+}
+
+static int imx766_enum_frame_size(struct v4l2_subdev *sd,
+				  struct v4l2_subdev_state *sd_state,
+				  struct v4l2_subdev_frame_size_enum *fse)
+{
+	struct mindone_imx766 *sensor = to_imx766(sd);
+
+	if (fse->index >= ARRAY_SIZE(imx766_modes) ||
+	    fse->code != imx766_get_format_code(sensor))
+		return -EINVAL;
+	fse->min_width = imx766_modes[fse->index].width;
+	fse->max_width = fse->min_width;
+	fse->min_height = imx766_modes[fse->index].height;
+	fse->max_height = fse->min_height;
+	return 0;
+}
+
+static int imx766_enum_frame_interval(struct v4l2_subdev *sd,
+				      struct v4l2_subdev_state *sd_state,
+				      struct v4l2_subdev_frame_interval_enum *fie)
+{
+	struct mindone_imx766 *sensor = to_imx766(sd);
+	unsigned int matched = 0;
+	size_t i;
+
+	if (fie->code != imx766_get_format_code(sensor))
+		return -EINVAL;
+
+	for (i = 0; i < ARRAY_SIZE(imx766_modes); i++) {
+		if (imx766_modes[i].width != fie->width ||
+		    imx766_modes[i].height != fie->height)
+			continue;
+		if (matched == fie->index) {
+			fie->interval.numerator = imx766_modes[i].interval_num;
+			fie->interval.denominator = imx766_modes[i].interval_den;
+			return 0;
+		}
+		matched++;
+	}
+	return -EINVAL;
+}
+
+static void imx766_fill_format(struct mindone_imx766 *sensor,
+			       const struct imx766_mode *mode,
+			       struct v4l2_mbus_framefmt *fmt)
+{
+	fmt->width = mode->width;
+	fmt->height = mode->height;
+	fmt->code = imx766_get_format_code(sensor);
+	fmt->field = V4L2_FIELD_NONE;
+	fmt->colorspace = V4L2_COLORSPACE_RAW;
+	fmt->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
+	fmt->quantization = V4L2_QUANTIZATION_FULL_RANGE;
+	fmt->xfer_func = V4L2_XFER_FUNC_NONE;
+}
+
+static int imx766_set_pad_format(struct v4l2_subdev *sd,
+				 struct v4l2_subdev_state *sd_state,
+				 struct v4l2_subdev_format *fmt)
+{
+	struct mindone_imx766 *sensor = to_imx766(sd);
+	const struct imx766_mode *mode;
+	struct v4l2_mbus_framefmt *framefmt;
+
+	if (fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE && sensor->streaming)
+		return -EBUSY;
+
+	if (fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE &&
+	    sensor->cur_mode->width == fmt->format.width &&
+	    sensor->cur_mode->height == fmt->format.height)
+		mode = sensor->cur_mode;
+	else
+		mode = imx766_find_mode_by_size(fmt->format.width, fmt->format.height);
+
+	imx766_fill_format(sensor, mode, &fmt->format);
+	framefmt = v4l2_subdev_state_get_format(sd_state, fmt->pad);
+	*framefmt = fmt->format;
+
+	if (fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE) {
+		sensor->cur_mode = mode;
+		imx766_update_mode_controls(sensor, mode);
+	}
+	return 0;
+}
+
+static int imx766_get_frame_interval(struct v4l2_subdev *sd,
+				     struct v4l2_subdev_state *sd_state,
+				     struct v4l2_subdev_frame_interval *fi)
+{
+	struct mindone_imx766 *sensor = to_imx766(sd);
+	const struct imx766_mode *mode;
+
+	if (fi->which == V4L2_SUBDEV_FORMAT_TRY) {
+		struct v4l2_mbus_framefmt *fmt = v4l2_subdev_state_get_format(sd_state, 0);
+
+		mode = imx766_find_mode_by_size(fmt->width, fmt->height);
+	} else {
+		mode = sensor->cur_mode;
+	}
+
+	fi->interval.numerator = mode->interval_num;
+	fi->interval.denominator = mode->interval_den;
+	return 0;
+}
+
+static u32 imx766_mode_fps_x100(const struct imx766_mode *mode)
+{
+	return (u32)div_u64((u64)mode->interval_den * 100ULL, mode->interval_num);
+}
+
+static int imx766_set_frame_interval(struct v4l2_subdev *sd,
+				     struct v4l2_subdev_state *sd_state,
+				     struct v4l2_subdev_frame_interval *fi)
+{
+	struct mindone_imx766 *sensor = to_imx766(sd);
+	const struct imx766_mode *base_mode;
+	const struct imx766_mode *best;
+	u32 target_fps_x100;
+	size_t i;
+
+	if (fi->which == V4L2_SUBDEV_FORMAT_ACTIVE && sensor->streaming)
+		return -EBUSY;
+
+	if (fi->which == V4L2_SUBDEV_FORMAT_TRY) {
+		struct v4l2_mbus_framefmt *fmt = v4l2_subdev_state_get_format(sd_state, 0);
+
+		base_mode = imx766_find_mode_by_size(fmt->width, fmt->height);
+	} else {
+		base_mode = sensor->cur_mode;
+	}
+
+	best = base_mode;
+	target_fps_x100 = fi->interval.numerator
+			  ? (u32)div_u64((u64)fi->interval.denominator * 100ULL,
+					 fi->interval.numerator)
+			  : imx766_mode_fps_x100(best);
+	for (i = 0; i < ARRAY_SIZE(imx766_modes); i++) {
+		if (imx766_modes[i].width != base_mode->width ||
+		    imx766_modes[i].height != base_mode->height)
+			continue;
+		if (abs((int)imx766_mode_fps_x100(&imx766_modes[i]) - (int)target_fps_x100) <
+		    abs((int)imx766_mode_fps_x100(best) - (int)target_fps_x100))
+			best = &imx766_modes[i];
+	}
+
+	if (fi->which == V4L2_SUBDEV_FORMAT_ACTIVE) {
+		sensor->cur_mode = best;
+		imx766_update_mode_controls(sensor, best);
+	}
+	fi->interval.numerator = best->interval_num;
+	fi->interval.denominator = best->interval_den;
+	return 0;
+}
+
+static int imx766_get_selection(struct v4l2_subdev *sd,
+				struct v4l2_subdev_state *sd_state,
+				struct v4l2_subdev_selection *sel)
+{
+	struct mindone_imx766 *sensor = to_imx766(sd);
+	const struct imx766_mode *mode;
+
+	switch (sel->target) {
+	case V4L2_SEL_TGT_NATIVE_SIZE:
+	case V4L2_SEL_TGT_CROP_BOUNDS:
+	case V4L2_SEL_TGT_CROP_DEFAULT:
+		sel->r.left = 0;
+		sel->r.top = 0;
+		sel->r.width = IMX766_NATIVE_WIDTH;
+		sel->r.height = IMX766_NATIVE_HEIGHT;
+		return 0;
+	case V4L2_SEL_TGT_CROP:
+		if (sel->which == V4L2_SUBDEV_FORMAT_TRY) {
+			struct v4l2_mbus_framefmt *fmt =
+				v4l2_subdev_state_get_format(sd_state, 0);
+
+			mode = imx766_find_mode_by_size(fmt->width, fmt->height);
+		} else {
+			mode = sensor->cur_mode;
+		}
+		sel->r.left = 0;
+		sel->r.top = mode->crop_top;
+		sel->r.width = IMX766_NATIVE_WIDTH;
+		sel->r.height = mode->crop_height;
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
+static int imx766_get_frame_desc(struct v4l2_subdev *sd, unsigned int pad,
+				 struct v4l2_mbus_frame_desc *fd)
+{
+	struct mindone_imx766 *sensor = to_imx766(sd);
+
+	if (pad != 0)
+		return -EINVAL;
+
+	mutex_lock(&sensor->lock);
+	fd->type = V4L2_MBUS_FRAME_DESC_TYPE_CSI2;
+	fd->num_entries = 1;
+	fd->entry[0].flags = 0;
+	fd->entry[0].pixelcode = imx766_get_format_code(sensor);
+	fd->entry[0].bus.csi2.vc = 0;
+	fd->entry[0].bus.csi2.dt = MINDONE_CSI2_DT_RAW10;
+	fd->entry[0].length = (sensor->cur_mode->width * 10U / 8U) * sensor->cur_mode->height;
+
+	if (sensor->cur_mode->has_pdaf) {
+		fd->num_entries = 2;
+		fd->entry[1].flags = V4L2_MBUS_FRAME_DESC_FL_LEN_MAX;
+		fd->entry[1].pixelcode = MEDIA_BUS_FMT_FIXED;
+		fd->entry[1].bus.csi2.vc = 0;
+		fd->entry[1].bus.csi2.dt = MINDONE_CSI2_DT_PDAF;
+		fd->entry[1].length =
+			sensor->cur_mode->pdaf_width_bytes * sensor->cur_mode->pdaf_height_lines;
+	}
+	mutex_unlock(&sensor->lock);
+	return 0;
+}
+
+static int imx766_init_state(struct v4l2_subdev *sd, struct v4l2_subdev_state *sd_state)
+{
+	struct mindone_imx766 *sensor = to_imx766(sd);
+	struct v4l2_mbus_framefmt *fmt = v4l2_subdev_state_get_format(sd_state, 0);
+
+	imx766_fill_format(sensor, &imx766_modes[0], fmt);
+	return 0;
+}
+
+static ssize_t temp_c_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct v4l2_subdev *sd = dev_get_drvdata(dev);
+	struct mindone_imx766 *sensor = to_imx766(sd);
+	u8 raw_temp = 0;
+	int temp_c;
+	int ret;
+
+	if (pm_runtime_get_if_in_use(dev) <= 0)
+		return -EAGAIN;
+	mutex_lock(&sensor->lock);
+	ret = imx766_read_reg(sensor, IMX766_REG_TEMP_VAL, &raw_temp, 1);
+	mutex_unlock(&sensor->lock);
+	pm_runtime_mark_last_busy(dev);
+	pm_runtime_put_autosuspend(dev);
+	if (ret)
+		return ret;
+	if (raw_temp <= 0x60)
+		temp_c = raw_temp;
+	else if (raw_temp <= 0x7f)
+		temp_c = 97;
+	else if (raw_temp <= 0xe2)
+		temp_c = -30;
+	else
+		temp_c = (s8)raw_temp;
+	return sysfs_emit(buf, "%d\n", temp_c);
+}
+static DEVICE_ATTR_RO(temp_c);
+
+static ssize_t qsc_status_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct v4l2_subdev *sd = dev_get_drvdata(dev);
+	struct mindone_imx766 *sensor = to_imx766(sd);
+	bool valid;
+	bool uploaded;
+	u8 checksum;
+
+	mutex_lock(&sensor->lock);
+	valid = sensor->qsc_valid;
+	uploaded = sensor->qsc_uploaded;
+	checksum = sensor->qsc_checksum;
+	mutex_unlock(&sensor->lock);
+
+	return sysfs_emit(buf, "valid=%u uploaded=%u checksum=0x%02x\n",
+			  valid ? 1U : 0U, uploaded ? 1U : 0U, checksum);
+}
+static DEVICE_ATTR_RO(qsc_status);
+
+static struct attribute *imx766_attrs[] = {
+	&dev_attr_temp_c.attr,
+	&dev_attr_qsc_status.attr,
+	NULL,
+};
+
+static const struct attribute_group imx766_attr_group = {
+	.attrs = imx766_attrs,
+};
+
+static const struct v4l2_subdev_core_ops imx766_core_ops = {
+	.subscribe_event = v4l2_ctrl_subdev_subscribe_event,
+	.unsubscribe_event = v4l2_event_subdev_unsubscribe,
+};
+
+static const struct v4l2_subdev_video_ops imx766_video_ops = {
+	.s_stream = imx766_s_stream,
+};
+
+static const struct v4l2_subdev_pad_ops imx766_pad_ops = {
+	.enum_mbus_code = imx766_enum_mbus_code,
+	.enum_frame_size = imx766_enum_frame_size,
+	.enum_frame_interval = imx766_enum_frame_interval,
+	.get_fmt = v4l2_subdev_get_fmt,
+	.set_fmt = imx766_set_pad_format,
+	.get_selection = imx766_get_selection,
+	.get_frame_interval = imx766_get_frame_interval,
+	.set_frame_interval = imx766_set_frame_interval,
+	.get_frame_desc = imx766_get_frame_desc,
+};
+
+static const struct v4l2_subdev_ops imx766_subdev_ops = {
+	.core = &imx766_core_ops,
+	.video = &imx766_video_ops,
+	.pad = &imx766_pad_ops,
+};
+
+static const struct v4l2_subdev_internal_ops imx766_internal_ops = {
+	.init_state = imx766_init_state,
+};
+
+static int imx766_init_controls(struct mindone_imx766 *sensor)
+{
+	struct v4l2_ctrl_handler *hdl = &sensor->ctrl_handler;
+	struct v4l2_fwnode_device_properties props;
+	const struct imx766_mode *m = sensor->cur_mode;
+	u32 exp_max = (IMX766_MAX_FLL - IMX766_SHUTTER_MARGIN) << IMX766_MAX_CIT_LSHIFT;
+	int ret;
+
+	ret = v4l2_ctrl_handler_init(hdl, 12);
+	if (ret)
+		return ret;
+	hdl->lock = &sensor->lock;
+
+	sensor->pixel_rate = v4l2_ctrl_new_std(hdl, NULL,
+					       V4L2_CID_PIXEL_RATE,
+					       IMX766_PCLK_FULL_HZ,
+					       IMX766_PCLK_BINNED_HZ, 1,
+					       m->pixel_rate);
+	sensor->link_freq = v4l2_ctrl_new_int_menu(hdl, NULL,
+						   V4L2_CID_LINK_FREQ,
+						   ARRAY_SIZE(imx766_link_freq_menu) - 1,
+						   m->link_freq_idx,
+						   imx766_link_freq_menu);
+	if (sensor->link_freq)
+		sensor->link_freq->flags |= V4L2_CTRL_FLAG_READ_ONLY;
+
+	sensor->hblank = v4l2_ctrl_new_std(hdl, NULL,
+					   V4L2_CID_HBLANK,
+					   m->line_length - m->width,
+					   m->line_length - m->width, 1,
+					   m->line_length - m->width);
+	if (sensor->hblank)
+		sensor->hblank->flags |= V4L2_CTRL_FLAG_READ_ONLY;
+
+	sensor->vblank = v4l2_ctrl_new_std(hdl, &imx766_ctrl_ops,
+					   V4L2_CID_VBLANK,
+					   m->frame_length - m->height,
+					   IMX766_MAX_FLL - m->height, 1,
+					   m->frame_length - m->height);
+	sensor->exposure = v4l2_ctrl_new_std(hdl, &imx766_ctrl_ops,
+					     V4L2_CID_EXPOSURE,
+					     IMX766_MIN_SHUTTER, exp_max,
+					     1, 976);
+	sensor->analogue_gain = v4l2_ctrl_new_std(hdl, &imx766_ctrl_ops,
+						  V4L2_CID_ANALOGUE_GAIN,
+						  IMX766_MIN_GAIN_64,
+						  IMX766_MAX_GAIN_BINNED_64,
+						  1, IMX766_MIN_GAIN_64);
+	sensor->hflip = v4l2_ctrl_new_std(hdl, &imx766_ctrl_ops,
+					  V4L2_CID_HFLIP, 0, 1, 1, 0);
+	sensor->vflip = v4l2_ctrl_new_std(hdl, &imx766_ctrl_ops,
+					  V4L2_CID_VFLIP, 0, 1, 1, 0);
+	sensor->test_pattern = v4l2_ctrl_new_std_menu_items(hdl, &imx766_ctrl_ops,
+							    V4L2_CID_TEST_PATTERN,
+							    ARRAY_SIZE(imx766_test_pattern_menu) - 1,
+							    0, 0,
+							    imx766_test_pattern_menu);
+	if (v4l2_fwnode_device_parse(&sensor->client->dev, &props) == 0)
+		v4l2_ctrl_new_fwnode_properties(hdl, NULL, &props);
+
+	if (hdl->error) {
+		ret = hdl->error;
+		v4l2_ctrl_handler_free(hdl);
+		return ret;
+	}
+	sensor->ae_cluster[0] = sensor->vblank;
+	sensor->ae_cluster[1] = sensor->exposure;
+	sensor->ae_cluster[2] = sensor->analogue_gain;
+	v4l2_ctrl_cluster(3, sensor->ae_cluster);
+	sensor->sd.ctrl_handler = hdl;
+	return 0;
+}
+
+static int imx766_probe(struct i2c_client *client)
+{
+	struct mindone_imx766 *sensor;
+	int ret;
+
+	sensor = devm_kzalloc(&client->dev, sizeof(*sensor), GFP_KERNEL);
+	if (!sensor)
+		return -ENOMEM;
+
+	sensor->client = client;
+	sensor->cur_mode = &imx766_modes[0];
+	sensor->lshift_reg = -1;
+	sensor->auto_extend_reg = -1;
+	mutex_init(&sensor->lock);
+
+	sensor->mclk = devm_clk_get_optional(&client->dev, "mclk");
+	if (IS_ERR(sensor->mclk))
+		return PTR_ERR(sensor->mclk);
+	sensor->mclk_src = devm_clk_get_optional(&client->dev, "mclk_src");
+	if (IS_ERR(sensor->mclk_src))
+		return PTR_ERR(sensor->mclk_src);
+
+	sensor->pinctrl = devm_pinctrl_get(&client->dev);
+	if (IS_ERR(sensor->pinctrl)) {
+		ret = PTR_ERR(sensor->pinctrl);
+		if (ret == -EPROBE_DEFER)
+			return ret;
+		sensor->pinctrl = NULL;
+	} else {
+		sensor->pins_mclk_on = pinctrl_lookup_state(sensor->pinctrl, "mclk_on");
+		if (IS_ERR(sensor->pins_mclk_on))
+			sensor->pins_mclk_on = NULL;
+		sensor->pins_mclk_off = pinctrl_lookup_state(sensor->pinctrl, "mclk_off");
+		if (IS_ERR(sensor->pins_mclk_off))
+			sensor->pins_mclk_off = NULL;
+	}
+
+	sensor->reset_gpio = devm_gpiod_get_optional(&client->dev, "reset", GPIOD_OUT_LOW);
+	if (IS_ERR(sensor->reset_gpio))
+		return PTR_ERR(sensor->reset_gpio);
+	sensor->vcama_gpio = devm_gpiod_get_optional(&client->dev, "vcama", GPIOD_OUT_LOW);
+	if (IS_ERR(sensor->vcama_gpio))
+		return PTR_ERR(sensor->vcama_gpio);
+	sensor->vcamd_gpio = devm_gpiod_get_optional(&client->dev, "vcamd", GPIOD_OUT_LOW);
+	if (IS_ERR(sensor->vcamd_gpio))
+		return PTR_ERR(sensor->vcamd_gpio);
+	sensor->vcamio_gpio = devm_gpiod_get_optional(&client->dev, "vcamio", GPIOD_OUT_LOW);
+	if (IS_ERR(sensor->vcamio_gpio))
+		return PTR_ERR(sensor->vcamio_gpio);
+	sensor->vcamaf_gpio = devm_gpiod_get_optional(&client->dev, "vcamaf", GPIOD_OUT_LOW);
+	if (IS_ERR(sensor->vcamaf_gpio))
+		return PTR_ERR(sensor->vcamaf_gpio);
+
+	sensor->vcama1_reg = devm_regulator_get_optional(&client->dev, "vcama1");
+	if (IS_ERR(sensor->vcama1_reg)) {
+		ret = PTR_ERR(sensor->vcama1_reg);
+		if (ret == -EPROBE_DEFER)
+			return ret;
+		sensor->vcama1_reg = NULL;
+	}
+	sensor->vcamio_reg = devm_regulator_get_optional(&client->dev, "vcamio");
+	if (IS_ERR(sensor->vcamio_reg)) {
+		ret = PTR_ERR(sensor->vcamio_reg);
+		if (ret == -EPROBE_DEFER)
+			return ret;
+		sensor->vcamio_reg = NULL;
+	}
+	sensor->vcamaf_reg = devm_regulator_get_optional(&client->dev, "vcamaf");
+	if (IS_ERR(sensor->vcamaf_reg)) {
+		ret = PTR_ERR(sensor->vcamaf_reg);
+		if (ret == -EPROBE_DEFER)
+			return ret;
+		sensor->vcamaf_reg = NULL;
+	}
+
+	v4l2_i2c_subdev_init(&sensor->sd, client, &imx766_subdev_ops);
+	sensor->sd.internal_ops = &imx766_internal_ops;
+	sensor->sd.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE | V4L2_SUBDEV_FL_HAS_EVENTS;
+	sensor->sd.entity.function = MEDIA_ENT_F_CAM_SENSOR;
+	sensor->pad.flags = MEDIA_PAD_FL_SOURCE;
+
+	ret = imx766_init_controls(sensor);
+	if (ret)
+		return ret;
+	sensor->sd.state_lock = &sensor->lock;
+
+	ret = media_entity_pads_init(&sensor->sd.entity, 1, &sensor->pad);
+	if (ret)
+		goto err_ctrl;
+
+	ret = v4l2_subdev_init_finalize(&sensor->sd);
+	if (ret)
+		goto err_entity;
+
+	ret = imx766_power_on(&client->dev);
+	if (ret)
+		goto err_subdev;
+
+	ret = imx766_identify(sensor);
+	if (ret) {
+		imx766_power_off(&client->dev);
+		goto err_subdev;
+	}
+
+	imx766_load_qsc_nvmem(sensor);
+	ret = sysfs_create_group(&client->dev.kobj, &imx766_attr_group);
+	if (ret) {
+		imx766_power_off(&client->dev);
+		goto err_subdev;
+	}
+
+	pm_runtime_set_active(&client->dev);
+	pm_runtime_get_noresume(&client->dev);
+	pm_runtime_set_autosuspend_delay(&client->dev, IMX766_AUTOSUSPEND_MS);
+	pm_runtime_use_autosuspend(&client->dev);
+	pm_runtime_enable(&client->dev);
+
+	ret = v4l2_async_register_subdev(&sensor->sd);
+	if (ret)
+		goto err_pm;
+
+	pm_runtime_mark_last_busy(&client->dev);
+	pm_runtime_put_autosuspend(&client->dev);
+	return 0;
+
+err_pm:
+	sysfs_remove_group(&client->dev.kobj, &imx766_attr_group);
+	pm_runtime_disable(&client->dev);
+	pm_runtime_put_noidle(&client->dev);
+	pm_runtime_dont_use_autosuspend(&client->dev);
+	if (!pm_runtime_status_suspended(&client->dev))
+		imx766_power_off(&client->dev);
+	pm_runtime_set_suspended(&client->dev);
+err_subdev:
+	v4l2_subdev_cleanup(&sensor->sd);
+err_entity:
+	media_entity_cleanup(&sensor->sd.entity);
+err_ctrl:
+	v4l2_ctrl_handler_free(&sensor->ctrl_handler);
+	return ret;
+}
+
+static void imx766_remove(struct i2c_client *client)
+{
+	struct v4l2_subdev *sd = i2c_get_clientdata(client);
+	struct mindone_imx766 *sensor = to_imx766(sd);
+
+	v4l2_async_unregister_subdev(&sensor->sd);
+	sysfs_remove_group(&client->dev.kobj, &imx766_attr_group);
+	pm_runtime_disable(&client->dev);
+	pm_runtime_dont_use_autosuspend(&client->dev);
+	if (!pm_runtime_status_suspended(&client->dev))
+		imx766_power_off(&client->dev);
+	pm_runtime_set_suspended(&client->dev);
+	v4l2_subdev_cleanup(&sensor->sd);
+	media_entity_cleanup(&sensor->sd.entity);
+	v4l2_ctrl_handler_free(&sensor->ctrl_handler);
+}
+
+static const struct dev_pm_ops imx766_pm_ops = {
+	SET_RUNTIME_PM_OPS(imx766_power_off, imx766_power_on, NULL)
+};
+
+static const struct of_device_id imx766_of_match[] = {
+	{ .compatible = "sony,imx766-mindone" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, imx766_of_match);
+
+static struct i2c_driver mindone_imx766_driver = {
+	.driver = {
+		.name = "mindone-imx766",
+		.of_match_table = imx766_of_match,
+		.pm = &imx766_pm_ops,
+	},
+	.probe = imx766_probe,
+	.remove = imx766_remove,
+};
+module_i2c_driver(mindone_imx766_driver);
+
+MODULE_DESCRIPTION("Sony IMX766 V4L2 camera sensor driver for iKKO MindOne");
+MODULE_LICENSE("GPL");
