@@ -110,5 +110,5 @@ static void __exit mtk_boot_common_exit(void)
 module_init(mtk_boot_common_init);
 module_exit(mtk_boot_common_exit);
 
-MODULE_DESCRIPTION("mind_one: minimal /sys/class/BOOT/BOOT/boot/boot_mode");
+MODULE_DESCRIPTION("mindone: minimal /sys/class/BOOT/BOOT/boot/boot_mode");
 MODULE_LICENSE("GPL");

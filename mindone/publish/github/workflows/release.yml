@@ -63,15 +63,23 @@ jobs:
             TAG="$IN_TAG"
             REF="${IN_REF:-android17-6.18}"
           fi
-          echo "$TAG" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "ref=$REF" >> "$GITHUB_OUTPUT"
+          if [[ "$TAG" == *$'\n'* || "$TAG" == *$'\r'* ]] || ! [[ "$TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]]; then
+            echo "FATAL: invalid tag '$TAG'" >&2
+            exit 1
+          fi
+          if [[ "$REF" == *$'\n'* || "$REF" == *$'\r'* ]] || ! [[ "$REF" =~ ^(android17-6\.18|refs/heads/android17-6\.18|refs/tags/[A-Za-z0-9][A-Za-z0-9._-]{0,127}|[0-9a-f]{40})$ ]]; then
+            echo "FATAL: invalid ref '$REF'" >&2
+            exit 1
+          fi
+          printf 'tag=%s\n' "$TAG" >> "$GITHUB_OUTPUT"
+          printf 'ref=%s\n' "$REF" >> "$GITHUB_OUTPUT"
 
       - name: Checkout kernel source
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ steps.meta.outputs.ref }}
           fetch-depth: 0
+          persist-credentials: false
           path: src
 
       - name: Read pinned GKI base metadata
@@ -79,14 +87,27 @@ jobs:
         run: |
           python3 -B - src/mindone/gki-base.json >> "$GITHUB_OUTPUT" <<'PY'
           import json
+          import re
           import sys
           from pathlib import Path
 
           pin = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-          print(f"ack_tag={pin['ack_tag']}")
-          print(f"ack_commit={pin['ack_commit']}")
-          print(f"build_id={pin['gki_build_id']}")
-          print(f"target={pin['gki_target']}")
+          ack_tag = str(pin["ack_tag"])
+          ack_commit = str(pin["ack_commit"])
+          build_id = str(pin["gki_build_id"])
+          target = str(pin["gki_target"])
+          if not re.fullmatch(r"android[0-9]+-[0-9]+\.[0-9]+-[0-9]{4}-[0-9]{2}_r[0-9]+", ack_tag):
+              raise SystemExit(f"invalid ack_tag: {ack_tag!r}")
+          if not re.fullmatch(r"[0-9a-f]{40}", ack_commit):
+              raise SystemExit(f"invalid ack_commit: {ack_commit!r}")
+          if not re.fullmatch(r"[0-9]+", build_id):
+              raise SystemExit(f"invalid gki_build_id: {build_id!r}")
+          if target != "kernel_aarch64":
+              raise SystemExit(f"invalid gki_target: {target!r}")
+          print(f"ack_tag={ack_tag}")
+          print(f"ack_commit={ack_commit}")
+          print(f"build_id={build_id}")
+          print(f"target={target}")
           PY
 
       - name: Free runner disk space
@@ -113,7 +134,7 @@ jobs:
           vars.GCP_WIF_PROVIDER != '' &&
           vars.GCP_UPLOADER_SA != '' &&
           vars.GCP_ASSETS_BUCKET != ''
-        uses: google-github-actions/auth@v3
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093
         with:
           workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
           service_account: ${{ vars.GCP_UPLOADER_SA }}
@@ -123,12 +144,13 @@ jobs:
           vars.GCP_WIF_PROVIDER != '' &&
           vars.GCP_UPLOADER_SA != '' &&
           vars.GCP_ASSETS_BUCKET != ''
-        uses: google-github-actions/setup-gcloud@v3
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db
 
       - name: Fetch pinned Google GKI prebuilts
         env:
           GCP_ASSETS_BUCKET: ${{ vars.GCP_ASSETS_BUCKET }}
           GKI_BUILD_ID: ${{ steps.gki.outputs.build_id }}
+          ACK_COMMIT: ${{ steps.gki.outputs.ack_commit }}
         run: |
           set -euo pipefail
           GKI_DIR="$RUNNER_TEMP/gki-prebuilt"
@@ -161,7 +183,7 @@ jobs:
               rm -f "$CACHE_TMP"
             fi
           fi
-          python3 -B - "$GKI_DIR/manifest.xml" "${{ steps.gki.outputs.ack_commit }}" <<'PY'
+          python3 -B - "$GKI_DIR/manifest.xml" "$ACK_COMMIT" <<'PY'
           import sys
           import xml.etree.ElementTree as ET
 
@@ -519,7 +541,7 @@ jobs:
 
       - name: Generate SLSA build provenance attestations
         if: github.event.repository.visibility == 'public'
-        uses: actions/attest-build-provenance@v4
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
         with:
           subject-path: |
             ${{ runner.temp }}/release-assets/*.tar.gz
@@ -536,7 +558,7 @@ jobs:
           vars.GCP_UPLOADER_SA != '' &&
           vars.GCP_ASSETS_BUCKET != '' &&
           (github.event_name == 'release' || inputs.upload_to_gcs == true)
-        uses: google-github-actions/auth@v3
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093
         with:
           workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
           service_account: ${{ vars.GCP_UPLOADER_SA }}
@@ -570,7 +592,7 @@ jobs:
           gcloud storage ls -l "${DEST}/" "gs://${GCP_ASSETS_BUCKET}/kernel/"
 
       - name: Upload workflow artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: ${{ steps.bundle.outputs.kit_name }}
           path: ${{ runner.temp }}/release-assets/
@@ -594,7 +616,7 @@ jobs:
             build-manifest.json \
             SHA256SUMS \
             --clobber \
-            --repo "${{ github.repository }}"
+            --repo "$GITHUB_REPOSITORY"
 
       - name: Create or update draft GitHub Release on manual dispatch
         if: github.event_name == 'workflow_dispatch' && inputs.create_draft_release == true
@@ -607,6 +629,7 @@ jobs:
           SRC_COMMIT: ${{ steps.bundle.outputs.source_commit }}
           ACK_TAG: ${{ steps.gki.outputs.ack_tag }}
           GKI_BUILD_ID: ${{ steps.gki.outputs.build_id }}
+          REPO_VISIBILITY: ${{ github.event.repository.visibility }}
         run: |
           set -euo pipefail
           NOTES_FILE="$RUNNER_TEMP/kernel-release-notes.md"
@@ -617,7 +640,7 @@ jobs:
             printf -- '- Built on GitHub Actions `ubuntu-24.04` via Kleaf DDK: %s/%s/actions/runs/%s\n' \
               "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
             printf -- '- Verify checksums: `sha256sum -c SHA256SUMS`\n'
-            if [ "${{ github.event.repository.visibility }}" = "public" ]; then
+            if [ "$REPO_VISIBILITY" = "public" ]; then
               printf -- '- Verify SLSA provenance: `gh attestation verify %s.tar.gz --repo %s`\n' \
                 "$KIT_NAME" "$GITHUB_REPOSITORY"
             fi
@@ -629,7 +652,7 @@ jobs:
             printf '\n' >> "$NOTES_FILE"
           fi
           cd "$RUNNER_TEMP/release-assets"
-          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" \
               "${KIT_NAME}.tar.gz" \
               "${KIT_NAME}.tar.zst" \
@@ -639,8 +662,8 @@ jobs:
               build-manifest.json \
               SHA256SUMS \
               --clobber \
-              --repo "${{ github.repository }}"
-            gh release edit "$TAG" --draft --notes-file "$NOTES_FILE" --repo "${{ github.repository }}"
+              --repo "$GITHUB_REPOSITORY"
+            gh release edit "$TAG" --draft --notes-file "$NOTES_FILE" --repo "$GITHUB_REPOSITORY"
           else
             gh release create "$TAG" \
               "${KIT_NAME}.tar.gz" \
@@ -652,7 +675,7 @@ jobs:
               SHA256SUMS \
               --draft \
               --target "$SRC_COMMIT" \
-              --repo "${{ github.repository }}" \
+              --repo "$GITHUB_REPOSITORY" \
               --title "MindOne kernel ${TAG}" \
               --notes-file "$NOTES_FILE"
           fi

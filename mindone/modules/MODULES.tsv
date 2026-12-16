@@ -213,7 +213,7 @@ trusted_mem	trusted_mem.ko	ddk	yes	vendor_dlkm	trusted_mem
 ufs_mediatek	ufs-mediatek.ko	ddk	yes	vendor_boot,recovery	ufs_mediatek
 ufs_mtk_rpmb	ufs_mtk_rpmb.ko	ddk	yes	vendor_boot,recovery	ufs_mtk_rpmb
 vdec_fmt	vdec_fmt.ko	ddk	yes	vendor_dlkm	vdec_fmt
-widevine_driver	widevine_driver.ko	ddk	yes	vendor_dlkm	widevine_driver
+widevine_driver	widevine_driver.ko	ddk	no	-	widevine_driver
 wlan_drv_gen4m_6789	wlan_drv_gen4m_6789.ko	ddk	yes	vendor_dlkm	wlan_drv_gen4m_6789
 wmt_chrdev_wifi	wmt_chrdev_wifi.ko	ddk	yes	vendor_dlkm	wmt_chrdev_wifi
 wmt_drv	wmt_drv.ko	ddk	yes	vendor_dlkm	wmt_drv

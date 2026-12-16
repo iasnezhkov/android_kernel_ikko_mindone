@@ -125,7 +125,6 @@ gz_irq_mod.ko
 gz_virtio_mod.ko
 gz_main_mod.ko
 camera_mem.ko
-widevine_driver.ko
 mtk_disp_sec.ko
 camera_fdvt_isp51.ko
 mtk_dvfsrc_start.ko

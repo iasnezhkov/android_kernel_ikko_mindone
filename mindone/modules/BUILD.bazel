@@ -5857,7 +5857,6 @@ ddk_module(
         ":gz_main_mod",
         ":mtk-vcu",
         ":mtk_disp_sec",
-        ":widevine_driver",
     ],
 )
 

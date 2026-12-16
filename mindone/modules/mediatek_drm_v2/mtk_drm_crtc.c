@@ -3551,7 +3551,7 @@ static void mtk_crtc_update_hrt_state(struct drm_crtc *crtc,
 	}
 
 	if (crtc_idx == 0 && crtc->state && crtc->state->active && bw < 5500) {
-		DDPINFO("%s CRTC0 HRT bw %u -> 5500 (mind_one floor)\n", __func__, bw);
+		DDPINFO("%s CRTC0 HRT bw %u -> 5500 (mindone floor)\n", __func__, bw);
 		bw = 5500;
 	}
 

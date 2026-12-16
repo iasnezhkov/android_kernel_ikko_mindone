@@ -44,12 +44,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-# NOTE (published copy): the original mind_one lab copy of this script re-execs itself inside
-# a separate Linux VM when run from macOS. That hack is intentionally removed
-# here — this script needs a real Linux host (aarch64 or x86_64) with the toolchain below; run
-# it directly on/inside whatever Linux environment you use to build the kernel.
-
-REPO_SELF = Path(__file__).resolve().parent.parent.parent  # tools/scripts/../.. = the module treemods checkout
+REPO_SELF = Path(__file__).resolve().parent.parent.parent
 # Defaults come from the checkout itself rather than from any particular machine's layout:
 # REPO_SELF is <kernel tree>/mindone/modules, so its grandparent is the kernel tree, and the
 # build directory defaults to the ../k612-out that docs/BUILD.md uses.

@@ -17,8 +17,11 @@ concurrency:
 jobs:
   hygiene:
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
 
       - name: No references to trees outside this repository
         run: python3 -B mindone/modules/tools/scripts/extpathcheck.py
@@ -71,8 +74,11 @@ jobs:
 
   host-tests:
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
 
       - name: Ensure clang and dtc are available
         run: |
