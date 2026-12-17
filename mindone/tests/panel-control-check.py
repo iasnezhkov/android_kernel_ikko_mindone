@@ -5,11 +5,15 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-PANELS = ['panel_ch13721c_fhd_dsi_vdo_amoled_ocp2133', 'panel_sd5302h_fhd1240_dsi_vdo_amoled_ocp2133_61']
+PANELS = [
+    'panel_alpha_ch13726a',
+    'panel_ch13721c_fhd_dsi_vdo_amoled_ocp2133',
+    'panel_sd5302h_fhd1240_dsi_vdo_amoled_ocp2133_61',
+]
 
 
 def main():
-    parser = argparse.ArgumentParser(description='Run host checks of the C panel operation controller and both init tables')
+    parser = argparse.ArgumentParser(description='Run host checks of the C panel operation controller and all three init tables')
     parser.add_argument('--tree', type=Path, default=Path(__file__).resolve().parents[2])
     parser.add_argument('--cc', default='cc')
     args = parser.parse_args()

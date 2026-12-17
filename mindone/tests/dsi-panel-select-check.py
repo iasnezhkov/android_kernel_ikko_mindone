@@ -12,6 +12,7 @@ HEADER = ROOT / 'modules/include/mindone/dsi-panel-select.h'
 DTSO = ROOT / 'dts/mindone-overlay.dtso'
 CALLERS = (
     ROOT / 'modules/mediatek_drm_v2/mtk_dsi.c',
+    ROOT / 'modules/panel_alpha_ch13726a/panel-alpha-ch13726a-vdo-120hz-hfp.c',
     ROOT / 'modules/panel_sd5302h_fhd1240_dsi_vdo_amoled_ocp2133_61/panel-sd5302h-fhd1240-dsi-vdo-amoled-ocp2133.c',
     ROOT / 'modules/panel_ch13721c_fhd_dsi_vdo_amoled_ocp2133/panel_ch13721c_fhd_dsi_vdo_amoled_ocp2133.c',
 )
@@ -58,7 +59,7 @@ def main():
     check_dtso()
     check_callers()
     check_c_harness()
-    print('PASS dsi-panel-select-check: DTBO V14 layout + 3 callers + 9 C/ASan/UBSan cases')
+    print(f'PASS dsi-panel-select-check: DTBO V14 layout + {len(CALLERS)} callers + 9 C/ASan/UBSan cases')
 
 
 if __name__ == '__main__':
