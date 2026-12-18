@@ -510,8 +510,7 @@ static void hyn_suspend_enter_sleep_locked(struct hyn_ts_data *ts_data)
             if (ret == 0)
                 ts_data->gesture_irq_wake_enabled = true;
         }
-        ret |= irq_set_irq_type(ts_data->gpio_irq,
-                                IRQF_TRIGGER_FALLING | IRQF_NO_SUSPEND | IRQF_ONESHOT);
+        ret |= irq_set_irq_type(ts_data->gpio_irq, IRQF_TRIGGER_FALLING);
         if (ret < 0)
             HYN_ERROR("gesture irq_set_irq failed");
         hyn_fun->tp_set_workmode(GESTURE_MODE, 0);
@@ -1034,8 +1033,9 @@ static int hyn_ts_probe_locked(struct spi_device *client)
 #endif
 
     ts_data->gpio_irq =  gpio_to_irq(ts_data->plat_data.irq_gpio);
+    ts_data->plat_data.irq_gpio_flags = IRQF_TRIGGER_FALLING;
     ret = request_threaded_irq(ts_data->gpio_irq, NULL, hyn_irq_handler,
-                                (IRQF_TRIGGER_FALLING | IRQF_ONESHOT), HYN_DRIVER_NAME, ts_data);
+                                (ts_data->plat_data.irq_gpio_flags | IRQF_ONESHOT), HYN_DRIVER_NAME, ts_data);
     if(ret){
         HYN_ERROR("request_threaded_irq failed");
         goto FREE_RESOURCE;

@@ -44,6 +44,8 @@ struct mindone_panel_step {
 
 extern const struct mindone_panel_step mindone_panel_init_steps[];
 extern const size_t mindone_panel_init_count;
+extern const u32 mindone_panel_unprepare_off_ms;
+extern const u32 mindone_panel_unprepare_sleep_ms;
 
 void mindone_panel_operation_lock(void *context);
 void mindone_panel_operation_unlock(void *context);

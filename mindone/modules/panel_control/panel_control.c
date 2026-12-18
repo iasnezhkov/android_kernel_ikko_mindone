@@ -70,9 +70,9 @@ static int panel_unprepare(void *context)
 	if (!mindone_panel_state(context, PANEL_STATE_PREPARED))
 		return 0;
 	panel_send(context, display_off, sizeof(display_off));
-	mindone_panel_sleep(context, 20);
+	mindone_panel_sleep(context, mindone_panel_unprepare_off_ms);
 	panel_send(context, sleep_in, sizeof(sleep_in));
-	mindone_panel_sleep(context, 120);
+	mindone_panel_sleep(context, mindone_panel_unprepare_sleep_ms);
 	panel_send(context, deep_standby, sizeof(deep_standby));
 	status = mindone_panel_state(context, PANEL_STATE_ERROR);
 	panel_power_down(context);

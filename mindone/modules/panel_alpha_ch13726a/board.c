@@ -19,15 +19,17 @@ const struct mindone_panel_step mindone_panel_init_steps[] = {
 	PANEL_STEP_WRITE(0xc0, 0x2d),
 	PANEL_STEP_WRITE(0xc1, 0x18),
 	PANEL_STEP_WRITE(0xc3, 0x45),
-	PANEL_STEP_WRITE(0x53, 0x00),
 	PANEL_STEP_BRIGHTNESS,
-	PANEL_STEP_WRITE(0x11, 0x00),
+	PANEL_STEP_WRITE(0x53, 0x00),
+	PANEL_STEP_WRITE(0x11),
 	PANEL_STEP_SLEEP(140),
-	PANEL_STEP_WRITE(0x29, 0x00),
+	PANEL_STEP_WRITE(0x29),
 	PANEL_STEP_SLEEP(50),
 };
 
 const size_t mindone_panel_init_count = ARRAY_SIZE(mindone_panel_init_steps);
+const u32 mindone_panel_unprepare_off_ms = 140;
+const u32 mindone_panel_unprepare_sleep_ms = 120;
 
 static int __init mindone_panel_module_init(void)
 {

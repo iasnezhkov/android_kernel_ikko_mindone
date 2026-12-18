@@ -92,7 +92,12 @@ static ssize_t hyn_dbg_store(struct device *dev,struct device_attribute *attr,co
 	next_ptr = (u8*)buf;
 	str[0] = '\0';
 	ret = get_word(&next_ptr,str);
-	if(0 == strcmp(str,"fd")){ //updata fw
+	if(0 == strcmp(str,"fd")){
+#if !HYN_POWER_ON_UPDATA
+		hyn_protocol_end(hyn_fs_data);
+		mutex_unlock(&hyn_fs_data->mutex_fs);
+		return -EOPNOTSUPP;
+#else
 		ret = get_word(&next_ptr,str);
 		if(strlen(str)<4){
 			strcpy(str,"/sdcard/app.bin");
@@ -100,10 +105,7 @@ static ssize_t hyn_dbg_store(struct device *dev,struct device_attribute *attr,co
 		HYN_INFO("filename = %s",str);
 		strcpy(hyn_fs_data->fw_file_name,str);
 		ret = hyn_fun->tp_updata_fw(hyn_fs_data->fw_updata_addr,hyn_fs_data->fw_updata_len);
-		// if(0 == hyn_read_fw_file(str, &pdata, &bin_len)){
-		// 	ret = hyn_fun->tp_updata_fw(pdata,bin_len);
-		// 	kfree(pdata);
-		// }
+#endif
 	}
 	else if(0 == strcmp(str,"w")){
 		u8 i = 0;

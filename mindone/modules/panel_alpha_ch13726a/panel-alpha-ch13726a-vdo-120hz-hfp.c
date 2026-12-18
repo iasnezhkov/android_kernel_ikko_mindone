@@ -452,10 +452,10 @@ static int lcm_probe(struct mipi_dsi_device *dsi)
 	attached = true;
 
 #if defined(CONFIG_MTK_PANEL_EXT)
-	mtk_panel_tch_handle_reg(&ctx->panel);
 	ret = mtk_panel_ext_create(dev, &ext_params, &ext_funcs, &ctx->panel);
 	if (ret < 0)
 		goto release_pm;
+	mtk_panel_tch_handle_reg(&ctx->panel);
 #endif
 
 	return ret;

@@ -59,7 +59,7 @@ def main():
     check_dtso()
     check_callers()
     check_c_harness()
-    print(f'PASS dsi-panel-select-check: DTBO V14 layout + {len(CALLERS)} callers + 9 C/ASan/UBSan cases')
+    print(f'PASS dsi-panel-select-check: DTBO V14 layout + {len(CALLERS)} callers + 10 C/ASan/UBSan cases')
 
 
 if __name__ == '__main__':

@@ -50,7 +50,8 @@ static inline const char *mindone_lcm_compat_from_bootargs(void)
 			compat = "sd5302h,dsi,vdo,amoled";
 		else if (len >= 8 && !strncmp(lcm, "ch13721c", 8))
 			compat = "ch13721c,dsi,vdo,amoled";
-		else if (len >= 20 && !strncmp(lcm, "panel_alpha_ch13726a", 20))
+		else if ((len >= 20 && !strncmp(lcm, "panel_alpha_ch13726a", 20)) ||
+			 (len >= 8 && !strncmp(lcm, "ch13726a", 8)))
 			compat = "ch13726a,boe,mipi4,hdp,vdo";
 	}
 

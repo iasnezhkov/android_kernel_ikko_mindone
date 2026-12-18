@@ -107,6 +107,12 @@ int main(void)
 	assert(got == &p1);
 	of_node_put(got);
 
+	g_endpoint.remote = &p3;
+	g_bootargs = "lcm=1-ch13726a_boe_mipi4_hdp_vdo";
+	got = mindone_dsi_get_active_panel(&dsi);
+	assert(got == &p1);
+	of_node_put(got);
+
 	g_endpoint.remote = &p1;
 	g_bootargs = "nolcm=1-ch13721c_fhd lcm=12-sd5302h_fhd1240_dsi_vdo_amoled_ocp2133";
 	got = mindone_dsi_get_active_panel(&dsi);
@@ -134,6 +140,6 @@ int main(void)
 	assert(g_chosen.refcnt == 0);
 	assert(g_endpoint.refcnt == 0);
 	assert(p1.refcnt == 0 && p2.refcnt == 0 && p3.refcnt == 0);
-	puts("PASS C harness (9 cases, refcounts balanced)");
+	puts("PASS C harness (10 cases, refcounts balanced)");
 	return 0;
 }

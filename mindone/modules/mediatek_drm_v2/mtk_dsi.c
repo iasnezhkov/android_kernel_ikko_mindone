@@ -3032,8 +3032,10 @@ void mtk_mipi_dsi_write_6382(struct mtk_dsi *dsi, struct cmdq_pkt *handle,
 			tx_buf[i] << ((goto_addr & 0x3u) * 8),
 			(0xFFu << ((goto_addr & 0x3u) * 8)));
 	}
-	if (msg->tx_len > 2)
+	if (msg->tx_len > 2 || msg->tx_len == 0)
 		cmdq_mask = CONFIG | DATA_ID | DATA_0 | DATA_1;
+	else if (msg->tx_len == 1)
+		cmdq_mask = CONFIG | DATA_ID | DATA_1;
 	else
 		cmdq_mask = CONFIG | DATA_ID;
 
@@ -5821,8 +5823,10 @@ static void mtk_dsi_cmdq(struct mtk_dsi *dsi, const struct mipi_dsi_msg *msg)
 			     (0xFFu << ((goto_addr & 0x3u) * 8)),
 			     tx_buf[i] << ((goto_addr & 0x3u) * 8));
 	}
-	if (msg->tx_len > 2)
+	if (msg->tx_len > 2 || msg->tx_len == 0)
 		cmdq_mask = CONFIG | DATA_ID | DATA_0 | DATA_1;
+	else if (msg->tx_len == 1)
+		cmdq_mask = CONFIG | DATA_ID | DATA_1;
 	else
 		cmdq_mask = CONFIG | DATA_ID;
 
@@ -5930,8 +5934,10 @@ static void mtk_dsi_cmdq_gce(struct mtk_dsi *dsi, struct cmdq_pkt *handle,
 		DDPINFO("set cmdqaddr 0x%08lx, val:0x%08x, mask 0x%08x\n", goto_addr,
 			tx_buf[i] << ((goto_addr & 0x3u) * 8), (0xFFu << ((goto_addr & 0x3u) * 8)));
 	}
-	if (msg->tx_len > 2)
+	if (msg->tx_len > 2 || msg->tx_len == 0)
 		cmdq_mask = CONFIG | DATA_ID | DATA_0 | DATA_1;
+	else if (msg->tx_len == 1)
+		cmdq_mask = CONFIG | DATA_ID | DATA_1;
 	else
 		cmdq_mask = CONFIG | DATA_ID;
 
@@ -6518,8 +6524,10 @@ static void _mtk_mipi_dsi_write_gce(struct mtk_dsi *dsi,
 			tx_buf[i] << ((goto_addr & 0x3u) * 8),
 			(0xFFu << ((goto_addr & 0x3u) * 8)));
 	}
-	if (msg->tx_len > 2)
+	if (msg->tx_len > 2 || msg->tx_len == 0)
 		cmdq_mask = CONFIG | DATA_ID | DATA_0 | DATA_1;
+	else if (msg->tx_len == 1)
+		cmdq_mask = CONFIG | DATA_ID | DATA_1;
 	else
 		cmdq_mask = CONFIG | DATA_ID;
 
