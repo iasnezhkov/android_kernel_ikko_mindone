@@ -60,8 +60,8 @@ product. Proprietary userspace, firmware, and prebuilt release artifacts are not
 | Device tree | `mindone/dts/`, reconstructed and adapted for the MindOne board (1080x1240 96/60 Hz panel, single flip IMX766) |
 | Configuration | `mindone/mindone.fragment` layered over `gki_defconfig` |
 | Device modules | `mindone/modules/BUILD.bazel` DDK targets and platform module outputs in `mindone/BUILD.bazel` |
-| Normal boot lists | `mindone/vendor_boot.modules.load` (21) and `mindone/vendor_dlkm.modules.load` (191); combined `mindone/modules/modules.load` (212) |
-| Recovery list | `mindone/vendor_boot.modules.load.recovery` (107), selected by `modules_recovery_list` |
+| Normal boot lists | `mindone/vendor_boot.modules.load` (21) and `mindone/vendor_dlkm.modules.load` (189); combined `mindone/modules/modules.load` (210) |
+| Recovery list | `mindone/vendor_boot.modules.load.recovery` (108), selected by `modules_recovery_list` |
 | Version compat | Kernel-version differences isolated in `mindone/modules/include/mindone/compat-*.h` |
 | KMI contract | Google's release `abi_symbollist` and `__kflagstab` export protection; no unsigned import of protected core exports |
 

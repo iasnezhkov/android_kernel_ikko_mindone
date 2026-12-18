@@ -93,6 +93,7 @@ CHECKS = {
     'power-misc-setup': ('power-misc-setup-check.py', [TREE]),
     'ptim-sample': ('ptim-sample-check.py', [TREE]),
     'ptim-vbat': ('ptim-vbat-check.py', [TREE]),
+    'publish-docs': ('publish-docs-check.py', [TREE]),
     'pwrap-mt6789': ('pwrap-mt6789-check.py', [TREE]),
     'scpsys-mt6789': ('scpsys-mt6789-check.py', [TREE]),
     'shutdown-voltage': ('shutdown-voltage-check.py', [TREE]),

@@ -13,8 +13,9 @@ using `@gki_prebuilts//kernel_aarch64` as the base. It does not rebuild the ship
 `vmlinux` or `Image`.
 
 `mindone/BUILD.bazel` defines 20 in-tree `module_outs`, all 20 in the normal boot
-load lists. `mindone/modules/BUILD.bazel` defines 189 `ddk_module` targets, all
-189 in those lists. Four further modules come from GKI: **213 listed modules**.
+load lists. `mindone/modules/BUILD.bazel` defines 196 `ddk_module` targets (187
+selected by `mindone_modules`, all 187 in those lists; 9 optional experimental
+targets unselected). Three further modules come from GKI: **210 listed modules**.
 
 External imports must resolve through Google's `abi_symbollist` of the release.
 There is no private mindone symbol list or `mindone_abi` target. The candidate gate
@@ -110,22 +111,24 @@ tools/bazel build //common/mindone/modules:hf_manager
 ```
 
 Count non-empty, non-comment lines to measure the requested module lists.
-`mindone/modules/modules.load` contains 213 entries; its set equals the disjoint union
+`mindone/modules/modules.load` contains 210 entries; its set equals the disjoint union
 of the two normal boot lists wired into `mindone/BUILD.bazel`:
 `mindone/vendor_boot.modules.load` (21 modules, the
 first-stage set that goes in the ramdisk) and
-`mindone/vendor_dlkm.modules.load` (192, the rest) —
-213 modules with no overlap between the two files. Both are wired directly into the
+`mindone/vendor_dlkm.modules.load` (189, the rest) —
+210 modules with no overlap between the two files. Both are wired directly into the
 `mindone_images` `kernel_images` target in `mindone/BUILD.bazel`, so a Kleaf build stages them
 using the requested lists; order is not cosmetic; several modules hold devices that others
 depend on, and getting it wrong usually looks like some unrelated device never probing.
 
-Of the 213 listed modules, all 189 come from the 189 DDK targets. Twenty are in-tree
+Of the 210 listed modules, 187 come from the 187 selected DDK targets (out of 196
+declared in `mindone/modules/BUILD.bazel`). Twenty are in-tree
 `mindone` outputs: `8250_mtk`, `arm_dsu_pmu`, `cfg80211`, `cqhci`, `drm_display_helper`,
 `drm_dma_helper`, `i2c-dev`, `mediatek-cpufreq-hw`, `mmc_hsq`, `mtk-eint`, `mtk-sd`,
 `mtk-uart-apdma`, `mtk_wdt`, `phy-generic`, `pinctrl-mtk-common-v2`, `pinctrl-paris`,
 `reboot-mode`, `reset-ti-syscon`, `syscon-reboot-mode` and `thermal-generic-adc`.
-The last four listed modules — `libarc4`, `rfkill`, `zram`, `zsmalloc` — come from GKI.
+The last 3 listed modules — `rfkill`, `zram`, `zsmalloc` — come from GKI (`libarc4`
+ships in `system_dlkm`).
 The clocks (the ACK 6.18 clk-mtk core as `clk-mtk-ack` and the MT6789 clock data drivers),
 the power domains, the PMIC wrapper, the LVTS thermal driver (`lvts_thermal`), the
 `pinctrl-mt6789` data driver, Type-C (`tcpci_rt1711h`), UFS and the dma-buf helpers
@@ -134,7 +137,7 @@ are DDK targets.
 The build selects recovery through `modules_recovery_list` in `mindone/BUILD.bazel`:
 there is a third, shorter list:
 `mindone/vendor_boot.modules.load.recovery`
-(107 modules, counted by the same non-empty, non-comment rule).
+(108 modules, counted by the same non-empty, non-comment rule).
 These counts describe requested staging entries.
 
 `mindone/modules/MODULES.tsv` is the module inventory: module name, `.ko` file, source
@@ -191,5 +194,5 @@ flashing notes first.
 | Modules build, then nothing loads on the device | a build that did not go through Kleaf, or an ABI check that was skipped. Compare `module_layout` against what the running kernel reports |
 | Device does not start, no console, no pstore | raw `Image` in `boot.img` instead of the prebuilt `Image.gz` |
 | `modpost` warns about undefined symbols | missing provider or mismatched prebuilt metadata; external kernel imports must also pass Google's symbol-list gate — drop or replace nonlisted imports |
-| The device boots but has no Wi-Fi | `cfg80211` (device in-tree output) or `rfkill`/`libarc4` (GKI modules) missing from the image — check `vendor_dlkm.modules.load` and dependencies |
+| The device boots but has no Wi-Fi | `cfg80211` (device in-tree output), `rfkill` (GKI module in `vendor_dlkm`) or `libarc4` (`system_dlkm`) missing from the image — check `vendor_dlkm.modules.load` and dependencies |
 | A driver never probes, and an unrelated device stops working | load order. Check the module's position in `vendor_boot.modules.load` / `vendor_dlkm.modules.load` |

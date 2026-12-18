@@ -61,7 +61,7 @@ jobs:
           groups = [
               ("Device Tree & Thermal", ("mindone/dts/", "mindone/modules/mtk_gpufreq", "mindone/modules/lvts")),
               ("USB-C, Charging & Battery", ("mindone/modules/mtk_charger", "mindone/modules/mtk_battery", "mindone/modules/tcpci", "mindone/modules/musb", "mindone/modules/eta6965")),
-              ("GPU, Display & Media", ("mindone/modules/mali", "mindone/modules/mtk_drm", "mindone/modules/mtk_vcodec", "mindone/modules/mtk_jpeg", "mindone/modules/imgsensor")),
+              ("GPU, Display & Media", ("mindone/modules/mali", "mindone/modules/mtk_drm", "mindone/modules/panel", "mindone/modules/mtk_vcodec", "mindone/modules/mtk_jpeg", "mindone/modules/imgsensor")),
               ("Wi-Fi, Modem & Connectivity", ("mindone/modules/wlan", "mindone/modules/wmt", "mindone/modules/ccci", "mindone/modules/pn553")),
               ("Build, Kleaf & Tests", (".github/", "mindone/tests/", "mindone/BUILD.bazel", "mindone/gki-base.json", "docs/", "README.md")),
           ]

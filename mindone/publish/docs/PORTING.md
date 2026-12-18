@@ -40,8 +40,9 @@ That happened here twice.
 Not everything in the load list is out-of-tree. Here, twenty listed modules are
 `module_outs` of the device Kleaf `kernel_build`, ACK drivers such as `8250_mtk`,
 `mtk-sd`, `cfg80211` and the pin-controller libraries `pinctrl-paris`,
-`pinctrl-mtk-common-v2` and `mtk-eint` (see the build guide for the full list). Four
-more (`rfkill`, `libarc4`, `zram`, `zsmalloc`) come from the GKI prebuilt. The clocks,
+`pinctrl-mtk-common-v2` and `mtk-eint` (see the build guide for the full list). Three
+more (`rfkill`, `zram`, `zsmalloc`) come from the GKI prebuilt (`libarc4` ships in
+`system_dlkm`). The clocks,
 on the ACK clk-mtk core, the power domains, the PMIC wrapper, the pinctrl data driver
 and UFS are DDK targets. Check actual providers and dependencies rather than assuming
 every module comes from the out-of-tree group.

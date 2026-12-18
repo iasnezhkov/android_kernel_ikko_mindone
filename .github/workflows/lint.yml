@@ -50,6 +50,9 @@ jobs:
       - name: Module inventory matches BUILD.bazel and load lists
         run: python3 -B mindone/tests/modules-tsv-check.py .
 
+      - name: Published docs match module counts and GKI base pin
+        run: python3 -B mindone/tests/publish-docs-check.py .
+
       - name: Validate GKI base pin metadata
         run: |
           python3 -B - <<'PY'
