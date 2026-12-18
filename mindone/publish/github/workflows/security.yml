@@ -75,6 +75,7 @@ jobs:
       - name: Audit GitHub Actions security with zizmor
         uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1
         with:
+          inputs: .github/workflows .github/dependabot.yml
           min-severity: medium
           min-confidence: medium
           advanced-security: true
