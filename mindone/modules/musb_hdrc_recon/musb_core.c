@@ -1401,9 +1401,14 @@ static void gadget_stop(struct musb *musb)
 			#endif
 		}
 		musb->g.speed = USB_SPEED_UNKNOWN;
+		musb_clear_vbus_draw(musb);
 	#if IS_ENABLED(CONFIG_MTK_MUSB_PORT0_LOWPOWER_MODE)
 	} else {
+		musb_clear_vbus_draw(musb);
 		spin_unlock(&musb->lock);
+	#else
+	} else {
+		musb_clear_vbus_draw(musb);
 	#endif
 	}
 }
@@ -4477,6 +4482,8 @@ void do_disconnect_check_work(struct work_struct *data)
 		}
 		musb->g.speed = USB_SPEED_UNKNOWN;
 	}
+	if (!musb->is_host)
+		musb_clear_vbus_draw(musb);
 	DBG(1, "speed <%d>\n", musb->g.speed);
 	spin_unlock_irqrestore(&mtk_musb->lock, flags);
 }

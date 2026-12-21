@@ -64,6 +64,7 @@ static int hall_state;
 static bool hall_wake;
 static unsigned long hall_settle;
 static struct input_dev *hall_input;
+static struct device *hall_dev;
 static struct wakeup_source *hall_ws;
 static DEFINE_MUTEX(hall_lock);
 
@@ -71,11 +72,15 @@ static void hall_report(struct work_struct *work)
 {
 	unsigned int key;
 	int pos;
+	bool changed = false;
+	struct device *dev = NULL;
 
 	mutex_lock(&hall_lock);
 	pos = gpio_get_value(hall_gpio) ? 0 : 1;
 	if (pos != hall_state) {
 		hall_state = pos;
+		changed = true;
+		dev = hall_dev;
 		key = pos ? KEY_F2 : KEY_F3;
 		input_report_key(hall_input, key, 1);
 		input_sync(hall_input);
@@ -84,6 +89,8 @@ static void hall_report(struct work_struct *work)
 		pr_info("hall position=%d\n", pos);
 	}
 	mutex_unlock(&hall_lock);
+	if (changed && dev)
+		sysfs_notify(&dev->kobj, NULL, "hall_position");
 	__pm_relax(hall_ws);
 }
 
@@ -140,8 +147,10 @@ static void hall_eint_register(struct input_dev *input)
 
 	hall_ws = wakeup_source_register(NULL, "hall");
 	hall_input = input;
-	hall_gpio = gpio;
+	mutex_lock(&hall_lock);
 	hall_state = gpio_get_value(gpio) ? 0 : 1;
+	hall_gpio = gpio;
+	mutex_unlock(&hall_lock);
 
 	__set_bit(KEY_F2, input->keybit);
 	__set_bit(KEY_F3, input->keybit);
@@ -198,8 +207,11 @@ static void hall_resume(void)
 static ssize_t hall_position_show(struct device *dev,
 			       struct device_attribute *attr, char *buf)
 {
-	int state = hall_gpio >= 0 ? hall_state : -1;
+	int state;
 
+	mutex_lock(&hall_lock);
+	state = hall_gpio >= 0 ? hall_state : -1;
+	mutex_unlock(&hall_lock);
 	return scnprintf(buf, PAGE_SIZE, "%d\n", state);
 }
 static DEVICE_ATTR_RO(hall_position);
@@ -592,10 +604,15 @@ static int kpd_pdrv_probe(struct platform_device *pdev)
 	 * live, so a probe failure above never leaves hall resources
 	 * registered against an input_dev that devm is about to free.
 	 */
+	if (device_create_file(&pdev->dev, &dev_attr_hall_position)) {
+		dev_warn(&pdev->dev, "hall_position attribute not created\n");
+	} else {
+		mutex_lock(&hall_lock);
+		hall_dev = &pdev->dev;
+		mutex_unlock(&hall_lock);
+	}
 	hall_eint_register(keypad->input_dev);
 	touch_key_eint_register(keypad->input_dev);
-	if (device_create_file(&pdev->dev, &dev_attr_hall_position))
-		dev_warn(&pdev->dev, "hall_position attribute not created\n");
 
 	platform_set_drvdata(pdev,keypad);
 	enable_kpd(keypad->base, 1);
@@ -618,9 +635,12 @@ static void kpd_pdrv_remove(struct platform_device *pdev)
 {
 	struct mtk_keypad *keypad = platform_get_drvdata(pdev);
 
-	device_remove_file(&pdev->dev, &dev_attr_hall_position);
 	touch_key_eint_unregister(keypad->input_dev);
 	hall_eint_unregister(keypad->input_dev);
+	mutex_lock(&hall_lock);
+	hall_dev = NULL;
+	mutex_unlock(&hall_lock);
+	device_remove_file(&pdev->dev, &dev_attr_hall_position);
 	free_irq(keypad->irqnr, keypad);
 	tasklet_kill(&keypad->tasklet);
 	wakeup_source_unregister(keypad->suspend_lock);

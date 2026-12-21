@@ -326,12 +326,16 @@ def check_dtbo(compiler, tree, mindone, dtso_text, work_dir):
 
         if 'mtk_seninf_isp6s_v4l2' in paths:
             sp = paths['mtk_seninf_isp6s_v4l2']
+            if fdtget(merged, sp, 'mediatek,csi-port') != [1]:
+                errors.append('seninf csi-port must be 1')
+            if fdtget(merged, sp, 'mediatek,seninf-port') != [2]:
+                errors.append('seninf seninf-port must be 2')
             if fdtget(merged, sp, 'mediatek,cama-mux-id') != [0]:
                 errors.append('seninf cama-mux-id must be 0')
-            if fdtget(merged, sp, 'mediatek,raw-mux-id') != [2]:
-                errors.append('seninf raw-mux-id must be 2')
-            if fdtget(merged, sp, 'mediatek,pdaf-mux-id') != [3]:
-                errors.append('seninf pdaf-mux-id must be 3')
+            if fdtget(merged, sp, 'mediatek,raw-mux-id') != [5]:
+                errors.append('seninf raw-mux-id must be 5')
+            if fdtget(merged, sp, 'mediatek,pdaf-mux-id') != [6]:
+                errors.append('seninf pdaf-mux-id must be 6')
 
         if 'mtk_isp6s_v4l2' in paths:
             ip = paths['mtk_isp6s_v4l2']
@@ -390,9 +394,9 @@ MUTANTS = (
      '\tseninf_phy_power_ctrl(seninf, false);\n',
      ''),
     ('seninf-wrong-cama-mux', 'mtk_seninf_isp6s.c',
-     'seninf_program_cam_mux(seninf, seninf->cama_mux_id, seninf->src_port,\n'
+     'seninf_program_cam_mux(seninf, seninf->cama_mux_id, 0U,\n'
      '\t\t\t\t       raw_vc, raw_dt, seninf->cama_w, seninf->cama_h, true);',
-     'seninf_program_cam_mux(seninf, seninf->raw_mux_id, seninf->src_port,\n'
+     'seninf_program_cam_mux(seninf, seninf->raw_mux_id, 0U,\n'
      '\t\t\t\t       raw_vc, raw_dt, seninf->cama_w, seninf->cama_h, true);'),
     ('isp6s-drop-no-autoen', 'mtk_isp6s_v4l2.c',
      'request_irq(irq, handler, IRQF_NO_AUTOEN, name, node)',
@@ -400,9 +404,9 @@ MUTANTS = (
     ('isp6s-starvation-uaf', 'mtk_isp6s_v4l2.c',
      'if (node->active->latched && node->next) {',
      'if (node->active->latched) {'),
-    ('isp6s-enable-fbc', 'mtk_isp6s_v4l2.c',
-     '\twritel(0, node->regs + CAMSV_REG_FBC_IMGO_CTL1);\n',
-     '\twritel(ISP6S_FBC_EN, node->regs + CAMSV_REG_FBC_IMGO_CTL1);\n'),
+    ('isp6s-disable-fbc', 'mtk_isp6s_v4l2.c',
+     '\twritel(CAMSV_FBC_ENABLE, node->regs + CAMSV_REG_FBC_IMGO_CTL1);\n',
+     '\twritel(0, node->regs + CAMSV_REG_FBC_IMGO_CTL1);\n'),
     ('isp6s-mono-instead-of-boottime', 'mtk_isp6s_v4l2.c',
      '\t\tnow_boot_ns = ktime_get_boottime_ns();\n',
      '\t\tnow_boot_ns = ktime_get_ns();\n'),

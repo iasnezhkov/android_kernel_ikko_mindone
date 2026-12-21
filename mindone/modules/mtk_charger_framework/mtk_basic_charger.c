@@ -127,6 +127,7 @@ static void set_algorithm_current_limit(struct mtk_charger *info,
 {
 	struct chg_limit_setting setting = info->setting;
 	struct charger_data *pdata = &info->chg_data[CHG1_SETTING];
+	struct charger_data *pdata2 = &info->chg_data[CHG2_SETTING];
 
 	if (alg->alg_id == PDC_ID) {
 		setting.input_current_limit1 = setting.input_current_limit1 < 0 ?
@@ -135,6 +136,18 @@ static void set_algorithm_current_limit(struct mtk_charger *info,
 		setting.charging_current_limit1 = setting.charging_current_limit1 < 0 ?
 			pdata->charging_current_limit :
 			min(setting.charging_current_limit1, pdata->charging_current_limit);
+		if (info->config == DUAL_CHARGERS_IN_SERIES) {
+			if (pdata2->input_current_limit >= 0) {
+				setting.input_current_limit2 = setting.input_current_limit2 < 0 ?
+					pdata2->input_current_limit :
+					min(setting.input_current_limit2, pdata2->input_current_limit);
+			}
+			if (pdata2->charging_current_limit >= 0) {
+				setting.charging_current_limit2 = setting.charging_current_limit2 < 0 ?
+					pdata2->charging_current_limit :
+					min(setting.charging_current_limit2, pdata2->charging_current_limit);
+			}
+		}
 	}
 	chg_alg_set_current_limit(alg, &setting);
 }
@@ -309,43 +322,6 @@ static bool select_charging_current_limit(struct mtk_charger *info,
 		is_basic = true;
 	}
 
-	if (usb_limit < 0 && support_fast_charging(info))
-		is_basic = false;
-	else {
-		is_basic = true;
-		/* AICL */
-		if (usb_limit < 0 && !info->disable_aicl &&
-		    pdata->input_current_limit_by_aicl == -1)
-			charger_dev_run_aicl(info->chg1_dev,
-				&pdata->input_current_limit_by_aicl);
-		if (info->enable_dynamic_mivr) {
-			if (pdata->input_current_limit_by_aicl >
-				info->data.max_dmivr_charger_current)
-				pdata->input_current_limit_by_aicl =
-					info->data.max_dmivr_charger_current;
-		}
-		if (is_typec_adapter(info)) {
-			if (adapter_dev_get_property(info->pd_adapter, TYPEC_RP_LEVEL)
-				== 3000) {
-				pdata->input_current_limit = 3000000;
-				pdata->charging_current_limit = 3000000;
-			} else if (adapter_dev_get_property(info->pd_adapter,
-				TYPEC_RP_LEVEL) == 1500) {
-				pdata->input_current_limit = 1500000;
-				pdata->charging_current_limit = 2000000;
-			} else {
-				chr_err("type-C: inquire rp error\n");
-				pdata->input_current_limit = 500000;
-				pdata->charging_current_limit = 500000;
-			}
-
-			chr_err("type-C:%d current:%d\n",
-				info->pd_type,
-				adapter_dev_get_property(info->pd_adapter,
-					TYPEC_RP_LEVEL));
-		}
-	}
-
 	if (info->enable_sw_jeita) {
 		if (IS_ENABLED(CONFIG_USBIF_COMPLIANCE)
 			&& info->chr_type == POWER_SUPPLY_TYPE_USB)
@@ -364,6 +340,10 @@ static bool select_charging_current_limit(struct mtk_charger *info,
 						min(pdata->input_current_limit, jeita_limit);
 					pdata->charging_current_limit =
 						min(pdata->charging_current_limit, jeita_limit);
+					pdata2->charging_current_limit = 0;
+				} else if (info->sw_jeita.sm == TEMP_BELOW_T0 ||
+					   info->sw_jeita.sm == TEMP_ABOVE_T4) {
+					pdata2->charging_current_limit = 0;
 				}
 			}
 
@@ -418,18 +398,9 @@ static bool select_charging_current_limit(struct mtk_charger *info,
 	} else
 		info->setting.input_current_limit2 = -1;
 
-	if (is_basic == true && pdata->input_current_limit_by_aicl != -1
-		&& !info->charger_unlimited
-		&& !info->disable_aicl) {
-		if (pdata->input_current_limit_by_aicl <
-		    pdata->input_current_limit)
-			pdata->input_current_limit =
-					pdata->input_current_limit_by_aicl;
-	}
 	info->setting.input_current_limit_dvchg1 =
 		pdata_dvchg->thermal_input_current_limit;
 
-// drv mod by liuruiqian for battery_ntc charge limit 20240726 start
 	if (bat_psy == NULL || IS_ERR(bat_psy)) {
 		chr_err("%s retry to get bat_psy\n", __func__);
 		bat_psy = mindone_devm_power_supply_get_by_reference(&info->pdev->dev, "gauge");
@@ -438,10 +409,101 @@ static bool select_charging_current_limit(struct mtk_charger *info,
 	if (bat_psy == NULL || IS_ERR(bat_psy)) {
 		chr_err("%s Couldn't get bat_psy\n", __func__);
 		battery_ntc = 300;
+		if (info->config == DUAL_CHARGERS_IN_SERIES) {
+			pdata2->charging_current_limit = 0;
+			info->setting.charging_current_limit2 = 0;
+		}
 	} else {
-		power_supply_get_property(bat_psy,POWER_SUPPLY_PROP_TEMP, &prop);
-		battery_ntc = prop.intval;
+		if (power_supply_get_property(bat_psy, POWER_SUPPLY_PROP_TEMP, &prop) == 0) {
+			battery_ntc = prop.intval;
+			if (info->config == DUAL_CHARGERS_IN_SERIES &&
+			    (battery_ntc < 150 || battery_ntc >= 400)) {
+				pdata2->charging_current_limit = 0;
+				info->setting.charging_current_limit2 = 0;
+			}
+		} else {
+			battery_ntc = 300;
+			if (info->config == DUAL_CHARGERS_IN_SERIES) {
+				pdata2->charging_current_limit = 0;
+				info->setting.charging_current_limit2 = 0;
+			}
+		}
 	}
+
+	if (usb_limit < 0 && support_fast_charging(info))
+		is_basic = false;
+	else {
+		is_basic = true;
+		if (usb_limit < 0 && !info->disable_aicl &&
+		    pdata->input_current_limit_by_aicl == -1)
+			charger_dev_run_aicl(info->chg1_dev,
+				&pdata->input_current_limit_by_aicl);
+		if (info->enable_dynamic_mivr) {
+			if (pdata->input_current_limit_by_aicl >
+				info->data.max_dmivr_charger_current)
+				pdata->input_current_limit_by_aicl =
+					info->data.max_dmivr_charger_current;
+		}
+		if (is_typec_adapter(info)) {
+			if (adapter_dev_get_property(info->pd_adapter, TYPEC_RP_LEVEL)
+				== 3000) {
+				pdata->input_current_limit = 3000000;
+				pdata->charging_current_limit = 3000000;
+			} else if (adapter_dev_get_property(info->pd_adapter,
+				TYPEC_RP_LEVEL) == 1500) {
+				pdata->input_current_limit = 1500000;
+				pdata->charging_current_limit = 2000000;
+			} else {
+				chr_err("type-C: inquire rp error\n");
+				pdata->input_current_limit = 500000;
+				pdata->charging_current_limit = 500000;
+			}
+
+			chr_err("type-C:%d current:%d\n",
+				info->pd_type,
+				adapter_dev_get_property(info->pd_adapter,
+					TYPEC_RP_LEVEL));
+			if (info->enable_sw_jeita) {
+				int jeita_limit = -1;
+
+				if (info->sw_jeita.sm == TEMP_T0_TO_T1)
+					jeita_limit = 500000;
+				else if (info->sw_jeita.sm == TEMP_T1_TO_T2)
+					jeita_limit = 1320000;
+				else if (info->sw_jeita.sm == TEMP_T3_TO_T4)
+					jeita_limit = 1500000;
+				if (jeita_limit > 0) {
+					pdata->input_current_limit =
+						min(pdata->input_current_limit, jeita_limit);
+					pdata->charging_current_limit =
+						min(pdata->charging_current_limit, jeita_limit);
+				}
+			}
+			if (!info->sc.disable_in_this_plug &&
+			    (info->sc.solution == SC_REDUCE || info->sc.solution == SC_KEEP) &&
+			    info->sc.sc_ibat >= 0 &&
+			    info->sc.sc_ibat < pdata->charging_current_limit)
+				pdata->charging_current_limit = info->sc.sc_ibat;
+			if (pdata->thermal_charging_current_limit != -1 &&
+			    pdata->thermal_charging_current_limit <= pdata->charging_current_limit)
+				pdata->charging_current_limit =
+					pdata->thermal_charging_current_limit;
+			if (pdata->thermal_input_current_limit != -1 &&
+			    pdata->thermal_input_current_limit <= pdata->input_current_limit)
+				pdata->input_current_limit =
+					pdata->thermal_input_current_limit;
+		}
+	}
+
+	if (is_basic == true && pdata->input_current_limit_by_aicl != -1
+		&& !info->charger_unlimited
+		&& !info->disable_aicl) {
+		if (pdata->input_current_limit_by_aicl <
+		    pdata->input_current_limit)
+			pdata->input_current_limit =
+					pdata->input_current_limit_by_aicl;
+	}
+
 	if (alg_pe != NULL) {
 		if (chg_alg_is_algo_ready(alg_pe) == ALG_RUNNING ||
 		    skip_legacy_algorithm(info, alg_pe)) {
@@ -678,8 +740,8 @@ static int do_algorithm(struct mtk_charger *info)
 				break;
 			} else if (ret == ALG_READY || ret == ALG_RUNNING) {
 				is_basic = false;
-				//chg_alg_set_setting(alg, &info->setting);
-				chg_alg_start_algo(alg);
+				if (chg_alg_start_algo(alg) == ALG_DONE)
+					is_basic = true;
 				break;
 			} else {
 				chr_err("algorithm ret is error");

@@ -201,6 +201,10 @@ static int parse_md_limit_table(struct device *dev)
 
 	return 0;
 }
+#if IS_ENABLED(CONFIG_MTK_LOW_BATTERY_POWER_THROTTLING)
+static bool md_lbat_registered;
+#endif
+
 static int mtk_md_power_throttling_probe(struct platform_device *pdev)
 {
 	int ret;
@@ -221,8 +225,13 @@ static int mtk_md_power_throttling_probe(struct platform_device *pdev)
 				return ret;
 			}
 			pr_info("%s: dedicate voltge throttle\n", __func__);
-		} else {
-			register_low_battery_notify(&md_pt_low_battery_cb, LOW_BATTERY_PRIO_MD);
+		} else if (!md_lbat_registered && try_module_get(THIS_MODULE)) {
+			ret = register_low_battery_notify(&md_pt_low_battery_cb,
+							  LOW_BATTERY_PRIO_MD);
+			if (ret < 0)
+				module_put(THIS_MODULE);
+			else
+				md_lbat_registered = true;
 		}
 	}
 #endif
@@ -234,6 +243,10 @@ static int mtk_md_power_throttling_probe(struct platform_device *pdev)
 }
 static void mtk_md_power_throttling_remove(struct platform_device *pdev)
 {
+#if IS_ENABLED(CONFIG_MTK_BATTERY_OC_POWER_THROTTLING)
+	if (md_pt_info[OC_POWER_THROTTLING].max_lv > 0)
+		register_battery_oc_notify(NULL, BATTERY_OC_PRIO_MD);
+#endif
 #if IS_ENABLED(CONFIG_MTK_LOW_BATTERY_POWER_THROTTLING)
 	lbat_user_unregister(xchg(&md_pt_info[LBAT_POWER_THROTTLING].lbat_user, NULL));
 #endif

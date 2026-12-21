@@ -33,7 +33,5 @@ struct panfrost_device;
 int panfrost_mt6789_init(struct panfrost_device *pfdev);
 void panfrost_mt6789_quirk(struct panfrost_device *pfdev);
 int panfrost_mt6789_rails_init(struct panfrost_device *pfdev);
-int panfrost_mt6789_rails_enable(struct panfrost_device *pfdev);
-void panfrost_mt6789_rails_disable(struct panfrost_device *pfdev);
 
 #endif

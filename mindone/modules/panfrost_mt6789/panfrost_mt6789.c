@@ -87,48 +87,7 @@ int panfrost_mt6789_rails_init(struct panfrost_device *pfdev)
 	pfdev->vsram_reg = vsram;
 	pfdev->vgpu_reg = vgpu;
 
-	return 0;
-}
-
-int panfrost_mt6789_rails_enable(struct panfrost_device *pfdev)
-{
-	int ret;
-
-	if (!pfdev->vsram_reg || !pfdev->vgpu_reg || pfdev->rails_enabled)
-		return 0;
-
-	ret = panfrost_mt6789_rails_verify(pfdev);
-	if (ret)
-		return ret;
-
-	ret = regulator_enable(pfdev->vsram_reg);
-	if (ret) {
-		dev_err(pfdev->dev, "failed to enable the sram supply: %d\n",
-			ret);
-		return ret;
-	}
-
-	ret = regulator_enable(pfdev->vgpu_reg);
-	if (ret) {
-		dev_err(pfdev->dev, "failed to enable the mali supply: %d\n",
-			ret);
-		regulator_disable(pfdev->vsram_reg);
-		return ret;
-	}
-
-	pfdev->rails_enabled = true;
-
-	return 0;
-}
-
-void panfrost_mt6789_rails_disable(struct panfrost_device *pfdev)
-{
-	if (!pfdev->rails_enabled)
-		return;
-
-	pfdev->rails_enabled = false;
-	regulator_disable(pfdev->vgpu_reg);
-	regulator_disable(pfdev->vsram_reg);
+	return panfrost_mt6789_rails_verify(pfdev);
 }
 
 void panfrost_mt6789_quirk(struct panfrost_device *pfdev)

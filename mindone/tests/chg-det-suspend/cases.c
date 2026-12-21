@@ -341,8 +341,20 @@ static void case_eta_otg_off_recheck(void)
 	eta.is_secondary = true;
 	eta.otg_off_work.scheduled = 0;
 	eta.otg_off_checks = 0;
-	assert(eta_regulator_disable(&rdev) == 0);
+	assert(eta_regulator_disable(&rdev) == -EOPNOTSUPP);
 	assert(!eta.otg_off_work.scheduled && eta.otg_off_checks == 0);
+
+	eta.is_secondary = false;
+	assert(eta_regulator_enable(&rdev) == 0);
+	assert(eta6965_primary_otg_active && eta6965_primary_otg_hw_active);
+	assert(eta6965_suspend(&client.dev) == 0);
+	assert(eta_regulator_enable(&rdev) == 0);
+	sim.eta_otg_err = -EIO;
+	assert(eta6965_resume(&client.dev) == 0);
+	assert(eta6965_primary_otg_active && eta6965_primary_otg_hw_active);
+	sim.eta_otg_err = 0;
+	assert(eta_regulator_disable(&rdev) == 0);
+	assert(!eta6965_primary_otg_active && !eta6965_primary_otg_hw_active);
 }
 
 int main(int argc, char **argv)

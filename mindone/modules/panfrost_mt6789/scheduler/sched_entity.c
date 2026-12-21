@@ -214,13 +214,22 @@ EXPORT_SYMBOL(drm_sched_entity_flush);
 
 void drm_sched_entity_fini(struct drm_sched_entity *entity)
 {
+	struct dma_fence *dep;
 
 	drm_sched_entity_kill(entity);
 
-	if (entity->dependency) {
-		dma_fence_remove_callback(entity->dependency, &entity->cb);
-		dma_fence_put(entity->dependency);
-		entity->dependency = NULL;
+	rcu_read_lock();
+	dep = smp_load_acquire(&entity->dependency);
+	if (dep && !dma_fence_get_rcu(dep))
+		dep = NULL;
+	rcu_read_unlock();
+
+	if (dep) {
+		if (dma_fence_remove_callback(dep, &entity->cb)) {
+			WRITE_ONCE(entity->dependency, NULL);
+			dma_fence_put(dep);
+		}
+		dma_fence_put(dep);
 	}
 
 	dma_fence_put(rcu_dereference_check(entity->last_scheduled, true));
@@ -240,10 +249,11 @@ static void drm_sched_entity_wakeup(struct dma_fence *f,
 {
 	struct drm_sched_entity *entity =
 		container_of(cb, struct drm_sched_entity, cb);
+	struct drm_gpu_scheduler *sched = entity->rq->sched;
 
-	entity->dependency = NULL;
+	smp_store_release(&entity->dependency, NULL);
+	drm_sched_wakeup(sched);
 	dma_fence_put(f);
-	drm_sched_wakeup(entity->rq->sched);
 }
 
 void drm_sched_entity_set_priority(struct drm_sched_entity *entity,

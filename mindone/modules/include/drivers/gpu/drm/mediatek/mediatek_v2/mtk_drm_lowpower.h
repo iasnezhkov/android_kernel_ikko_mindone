@@ -26,6 +26,7 @@ struct mtk_drm_idlemgr_context {
 	int session_mode_before_enter_idle;
 	int is_idle;
 	int cur_lp_cust_mode;
+	bool vfp_idle_applied;
 };
 
 struct mtk_drm_idlemgr {

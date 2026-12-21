@@ -45,6 +45,7 @@ struct mtk_pd {
 	int state;
 	int cv;
 	int input_current_limit1;
+	int input_current_limit2;
 	int charging_current_limit1;
 	int charging_current_limit2;
 	int dcs_input_current;
@@ -80,6 +81,9 @@ struct mock_hal {
 	int chg2_mivr_calls;
 	int chg2_chip_on_calls;
 	int chg2_chip_off_calls;
+	int chg1_iin_at_chg2_on;
+	int max_combined_iin;
+	int pdc_reset_calls;
 	int sc_calls;
 };
 
@@ -93,17 +97,27 @@ static int pd_hal_charger_enable_chip(struct chg_alg_device *a, int c, bool en)
 	(void)a;
 	assert(c == CHG2);
 	hal.chg2_chip_en = en;
-	if (en)
+	if (en) {
 		hal.chg2_chip_on_calls++;
-	else
+		hal.chg1_iin_at_chg2_on = hal.chg1_iin;
+	} else {
 		hal.chg2_chip_off_calls++;
+	}
 	return 0;
 }
 static int pd_hal_enable_charger(struct chg_alg_device *a, int c, bool en) { (void)a; assert(c == CHG2); hal.chg2_en = en; return 0; }
+static int pd_hal_get_input_current(struct chg_alg_device *a, int c, unsigned int *ua)
+{
+	(void)a;
+	*ua = (unsigned int)(c == CHG1 ? hal.chg1_iin : hal.chg2_iin);
+	return 0;
+}
 static int pd_hal_set_input_current(struct chg_alg_device *a, int c, int ua)
 {
 	(void)a;
 	if (c == CHG1) hal.chg1_iin = ua; else hal.chg2_iin = ua;
+	if (hal.chg2_chip_en && hal.chg1_iin + hal.chg2_iin > hal.max_combined_iin)
+		hal.max_combined_iin = hal.chg1_iin + hal.chg2_iin;
 	return 0;
 }
 static int pd_hal_set_charging_current(struct chg_alg_device *a, int c, int ua)
@@ -140,6 +154,7 @@ static int __mtk_pdc_get_setting(struct chg_alg_device *a, int *vbus, int *cur, 
 	return 0;
 }
 static int __mtk_pdc_setup(struct chg_alg_device *a, int idx) { (void)a; (void)idx; return 0; }
+static void mtk_pdc_reset(struct chg_alg_device *a) { (void)a; hal.pdc_reset_calls++; }
 static void mtk_pd_input_current_protection(struct chg_alg_device *a, int vbus) { (void)a; (void)vbus; }
 static int pd_sc_set_charger(struct chg_alg_device *a) { (void)a; hal.sc_calls++; return 0; }
 '''
@@ -155,6 +170,7 @@ static void init_pd(struct mtk_pd *pd, struct chg_alg_device *alg)
 	pd->state = PD_RUN;
 	pd->cv = 4400000;
 	pd->input_current_limit1 = 2000000;
+	pd->input_current_limit2 = -1;
 	pd->charging_current_limit1 = 2000000;
 	pd->charging_current_limit2 = 2000000;
 	pd->dcs_input_current = 3000000;
@@ -183,15 +199,49 @@ int main(void)
 
 	init_pd(&pd, &alg);
 	pd.cv = 4040000;
+	hal.chg1_iin = 2000000;
 	hal.vbus = 9000;
 	hal.cur = 2000;
 	hal.idx = 1;
 	assert(__pd_run(&alg) == ALG_RUNNING);
 	assert(hal.chg2_chip_en && hal.chg2_en && hal.chg2_chip_on_calls == 1);
+	assert(hal.chg1_iin == 1000000 && hal.chg2_iin == 1000000);
+	assert(hal.chg1_iin + hal.chg2_iin <= 2000000);
+	assert(hal.chg1_iin_at_chg2_on == 1000000);
 	assert(hal.chg2_cv == 4040000 && hal.chg1_cv == 4040000);
 	assert(hal.chg2_mivr_calls == 1 && hal.chg1_mivr == 7800000);
 	assert(!hal.chg1_term);
 
+	pd.state = PD_TUNING;
+	pd.input_current_limit1 = 1500000;
+	assert(__pd_run(&alg) == ALG_RUNNING);
+	assert(hal.chg1_iin == 800000 && hal.chg2_iin == 700000);
+	assert(hal.chg1_iin + hal.chg2_iin <= 1500000);
+
+	pd.state = PD_RUN;
+	pd.input_current_limit1 = 2000000;
+	pd.input_current_limit2 = 500000;
+	assert(__pd_run(&alg) == ALG_RUNNING);
+	assert(hal.chg1_iin == 1500000 && hal.chg2_iin == 500000);
+	hal.max_combined_iin = 0;
+	pd.input_current_limit2 = -1;
+	assert(__pd_run(&alg) == ALG_RUNNING);
+	assert(hal.chg1_iin == 1000000 && hal.chg2_iin == 1000000);
+	assert(hal.max_combined_iin <= 2000000);
+
+	pd.state = PD_RUN;
+	pd.charging_current_limit2 = 0;
+	assert(__pd_run(&alg) == ALG_DONE);
+	assert(!hal.chg2_chip_en && !hal.chg2_en);
+	assert(pd.state == PD_HW_READY);
+	assert(hal.pdc_reset_calls == 1);
+
+	init_pd(&pd, &alg);
+	hal.vbus = 9000;
+	hal.cur = 2000;
+	hal.idx = 1;
+	assert(__pd_run(&alg) == ALG_RUNNING);
+	assert(hal.chg2_chip_en && hal.chg2_en);
 	hal.uisoc = 80;
 	assert(__pd_run(&alg) == ALG_DONE);
 	assert(!hal.chg2_chip_en && !hal.chg2_en);
@@ -218,11 +268,23 @@ MUTATIONS = [
     ('enable CHG1 termination at 5V',
      '\t\tpd_hal_enable_termination(alg, CHG1, false);\n\t} else if (pd->state == PD_RUN) {',
      '\t\tpd_hal_enable_termination(alg, CHG1, true);\n\t} else if (pd->state == PD_RUN) {'),
-    ('drop CHG2 CV programming', '\t\tpd_hal_set_cv(alg, CHG2, pd->cv);\n\t\tif (!chg2_chip_enabled) {\n\t\t\tmivr = pd->min_charger_voltage / 1000;\n\t\t\tif (vbus > PD_VBUS_IR_DROP_THRESHOLD &&\n\t\t\t    (unsigned int)(vbus - PD_VBUS_IR_DROP_THRESHOLD) > mivr)\n\t\t\t\tmivr = vbus - PD_VBUS_IR_DROP_THRESHOLD;\n\t\t\tpd_hal_set_mivr(alg, CHG1, mivr * 1000);\n\t\t}\n\n\t\tpd_hal_set_eoc_current(alg, CHG1,',
-     '\t\tif (!chg2_chip_enabled) {\n\t\t\tmivr = pd->min_charger_voltage / 1000;\n\t\t\tif (vbus > PD_VBUS_IR_DROP_THRESHOLD &&\n\t\t\t    (unsigned int)(vbus - PD_VBUS_IR_DROP_THRESHOLD) > mivr)\n\t\t\t\tmivr = vbus - PD_VBUS_IR_DROP_THRESHOLD;\n\t\t\tpd_hal_set_mivr(alg, CHG1, mivr * 1000);\n\t\t}\n\n\t\tpd_hal_set_eoc_current(alg, CHG1,'),
+    ('drop CHG2 CV programming',
+     '\t\tpd_hal_set_cv(alg, CHG2, pd->cv);\n\t\tif (!chg2_chip_enabled)\n\t\t\tpd_hal_charger_enable_chip(alg, CHG2, true);\n\t\tpd_hal_enable_charger(alg, CHG2, true);\n\t\tif (!chg2_chip_enabled) {\n\t\t\tmivr = pd->min_charger_voltage / 1000;\n\t\t\tif (vbus > PD_VBUS_IR_DROP_THRESHOLD &&\n\t\t\t    (unsigned int)(vbus - PD_VBUS_IR_DROP_THRESHOLD) > mivr)\n\t\t\t\tmivr = vbus - PD_VBUS_IR_DROP_THRESHOLD;\n\t\t\tpd_hal_set_mivr(alg, CHG1, mivr * 1000);\n\t\t}\n\n\t\tpd_hal_set_eoc_current(alg, CHG1,',
+     '\t\tif (!chg2_chip_enabled)\n\t\t\tpd_hal_charger_enable_chip(alg, CHG2, true);\n\t\tpd_hal_enable_charger(alg, CHG2, true);\n\t\tif (!chg2_chip_enabled) {\n\t\t\tmivr = pd->min_charger_voltage / 1000;\n\t\t\tif (vbus > PD_VBUS_IR_DROP_THRESHOLD &&\n\t\t\t    (unsigned int)(vbus - PD_VBUS_IR_DROP_THRESHOLD) > mivr)\n\t\t\t\tmivr = vbus - PD_VBUS_IR_DROP_THRESHOLD;\n\t\t\tpd_hal_set_mivr(alg, CHG1, mivr * 1000);\n\t\t}\n\n\t\tpd_hal_set_eoc_current(alg, CHG1,'),
     ('drop SOC 80 exit', 'if (uisoc >= pd->pd_stop_battery_soc ||', 'if (0 && (uisoc >= pd->pd_stop_battery_soc ||'),
     ('drop CHG2 MIVR sync', 'pd_hal_set_mivr(alg, CHG1, mivr * 1000);\n\t\t}\n\n\t\tpd_hal_set_eoc_current(alg, CHG1,',
      '(void)mivr;\n\t\t}\n\n\t\tpd_hal_set_eoc_current(alg, CHG1,'),
+    ('drop 9V input current split', 'if (chg2_enable && (pd->state == PD_RUN || pd->state == PD_TUNING)) {',
+     'if (0 && chg2_enable && (pd->state == PD_RUN || pd->state == PD_TUNING)) {'),
+    ('enable CHG2 before lowering CHG1 IINLIM',
+     '\t\t} else {\n\t\t\tpd_hal_set_input_current(alg, CHG1, pd->input_current1);\n\t\t\tpd_hal_set_input_current(alg, CHG2, pd->input_current2);\n\t\t}\n\t\tpd_hal_set_charging_current(alg, CHG2, pd->charging_current2);\n\t\tpd_hal_set_cv(alg, CHG2, pd->cv);\n\t\tif (!chg2_chip_enabled)\n\t\t\tpd_hal_charger_enable_chip(alg, CHG2, true);\n\t\tpd_hal_enable_charger(alg, CHG2, true);\n\t\tif (!chg2_chip_enabled) {\n\t\t\tmivr = pd->min_charger_voltage / 1000;\n\t\t\tif (vbus > PD_VBUS_IR_DROP_THRESHOLD &&\n\t\t\t    (unsigned int)(vbus - PD_VBUS_IR_DROP_THRESHOLD) > mivr)\n\t\t\t\tmivr = vbus - PD_VBUS_IR_DROP_THRESHOLD;\n\t\t\tpd_hal_set_mivr(alg, CHG1, mivr * 1000);\n\t\t}\n\n\t\tpd_hal_set_eoc_current(alg, CHG1,',
+     '\t\t} else {\n\t\t\tpd_hal_set_input_current(alg, CHG2, pd->input_current2);\n\t\t}\n\t\tpd_hal_set_charging_current(alg, CHG2, pd->charging_current2);\n\t\tpd_hal_set_cv(alg, CHG2, pd->cv);\n\t\tif (!chg2_chip_enabled)\n\t\t\tpd_hal_charger_enable_chip(alg, CHG2, true);\n\t\tpd_hal_enable_charger(alg, CHG2, true);\n\t\tif (!chg2_chip_enabled) {\n\t\t\tmivr = pd->min_charger_voltage / 1000;\n\t\t\tif (vbus > PD_VBUS_IR_DROP_THRESHOLD &&\n\t\t\t    (unsigned int)(vbus - PD_VBUS_IR_DROP_THRESHOLD) > mivr)\n\t\t\t\tmivr = vbus - PD_VBUS_IR_DROP_THRESHOLD;\n\t\t\tpd_hal_set_mivr(alg, CHG1, mivr * 1000);\n\t\t}\n\n\t\tpd_hal_set_eoc_current(alg, CHG1,'),
+    ('skip CHG2 disable on early zero limit',
+     '\t\tpr_notice("input/charging current is 0, end PD\\n");\n\t\tpd_hal_enable_charger(alg, CHG2, false);\n\t\tpd_hal_charger_enable_chip(alg, CHG2, false);',
+     '\t\tpr_notice("input/charging current is 0, end PD\\n");'),
+    ('leave pd->state stuck on zero limit',
+     '\t\tpd_hal_enable_termination(alg, CHG1, false);\n\t\tmtk_pdc_reset(alg);\n\t\tpd->state = PD_HW_READY;\n\t\treturn -1;\n\t}\n\n\tmutex_lock(&pd->data_lock);',
+     '\t\tpd_hal_enable_termination(alg, CHG1, false);\n\t\treturn -1;\n\t}\n\n\tmutex_lock(&pd->data_lock);'),
 ]
 
 

@@ -4,6 +4,7 @@
  * Copyright 2019 Collabora ltd.
  */
 
+#include <linux/capability.h>
 #include <linux/delay.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
@@ -11,6 +12,7 @@
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/dma-resv.h>
+#include <drm/drm_auth.h>
 #include <drm/gpu_scheduler.h>
 #include <drm/panfrost_drm.h>
 
@@ -25,7 +27,7 @@
 #include "panfrost_mmu.h"
 #include "panfrost_dump.h"
 
-#define JOB_TIMEOUT_MS 500
+#define JOB_TIMEOUT_MS 2500
 
 #define job_write(dev, reg, data) writel(data, dev->iomem + (reg))
 #define job_read(dev, reg) readl(dev->iomem + (reg))
@@ -189,7 +191,7 @@ panfrost_enqueue_job(struct panfrost_device *pfdev, int slot,
 	return 1;
 }
 
-static void panfrost_job_hw_submit(struct panfrost_job *job, int js)
+static int panfrost_job_hw_submit(struct panfrost_job *job, int js)
 {
 	struct panfrost_device *pfdev = job->pfdev;
 	unsigned int subslot;
@@ -200,11 +202,17 @@ static void panfrost_job_hw_submit(struct panfrost_job *job, int js)
 	panfrost_devfreq_record_busy(&pfdev->pfdevfreq);
 
 	ret = pm_runtime_get_sync(pfdev->dev);
-	if (ret < 0)
-		return;
+	if (ret < 0) {
+		pm_runtime_put_noidle(pfdev->dev);
+		panfrost_devfreq_record_idle(&pfdev->pfdevfreq);
+		return ret;
+	}
 
 	if (WARN_ON(job_read(pfdev, JS_COMMAND_NEXT(js)))) {
-		return;
+		panfrost_devfreq_record_idle(&pfdev->pfdevfreq);
+		pm_runtime_mark_last_busy(pfdev->dev);
+		pm_runtime_put_autosuspend(pfdev->dev);
+		return -EINVAL;
 	}
 
 	cfg = panfrost_mmu_as_get(pfdev, job->mmu);
@@ -231,10 +239,19 @@ static void panfrost_job_hw_submit(struct panfrost_job *job, int js)
 		job_write(pfdev, JS_FLUSH_ID_NEXT(js), job->flush_id);
 
 	spin_lock(&pfdev->js->job_lock);
+	if (READ_ONCE(job->jm_ctx->killed)) {
+		spin_unlock(&pfdev->js->job_lock);
+		panfrost_mmu_as_put(pfdev, job->mmu);
+		panfrost_devfreq_record_idle(&pfdev->pfdevfreq);
+		pm_runtime_mark_last_busy(pfdev->dev);
+		pm_runtime_put_autosuspend(pfdev->dev);
+		return -ECANCELED;
+	}
 	subslot = panfrost_enqueue_job(pfdev, js, job);
 
 	if (!atomic_read(&pfdev->reset.pending)) {
-		job->is_profiled = pfdev->profile_mode;
+		job->is_profiled = pfdev->profile_mode &&
+				   !READ_ONCE(job->jm_ctx->killed);
 
 		if (job->requirements & PANFROST_JD_REQ_CYCLE_COUNT ||
 		    job->is_profiled)
@@ -251,6 +268,7 @@ static void panfrost_job_hw_submit(struct panfrost_job *job, int js)
 			job, js, subslot, jc_head, cfg & 0xf);
 	}
 	spin_unlock(&pfdev->js->job_lock);
+	return 0;
 }
 
 static int panfrost_acquire_object_fences(struct drm_gem_object **bos,
@@ -295,6 +313,11 @@ int panfrost_job_push(struct panfrost_job *job)
 		return ret;
 
 	mutex_lock(&pfdev->sched_lock);
+	if (job->jm_ctx->killed) {
+		mutex_unlock(&pfdev->sched_lock);
+		ret = -ECANCELED;
+		goto unlock;
+	}
 	drm_sched_job_arm(&job->base);
 
 	job->render_done_fence = dma_fence_get(&job->base.s_fence->finished);
@@ -348,6 +371,12 @@ static void panfrost_job_cleanup(struct kref *ref)
 		kvfree(job->bos);
 	}
 
+	if (job->jm_ctx)
+		panfrost_jm_ctx_put(job->jm_ctx);
+
+	if (job->mmu)
+		panfrost_mmu_ctx_put(job->mmu);
+
 	kfree(job);
 }
 
@@ -371,6 +400,10 @@ static struct dma_fence *panfrost_job_run(struct drm_sched_job *sched_job)
 	struct panfrost_device *pfdev = job->pfdev;
 	int slot = panfrost_job_get_slot(job);
 	struct dma_fence *fence = NULL;
+	int ret;
+
+	if (READ_ONCE(job->jm_ctx->killed))
+		return ERR_PTR(-ECANCELED);
 
 	if (unlikely(job->base.s_fence->finished.error))
 		return NULL;
@@ -386,7 +419,14 @@ static struct dma_fence *panfrost_job_run(struct drm_sched_job *sched_job)
 		dma_fence_put(job->done_fence);
 	job->done_fence = dma_fence_get(fence);
 
-	panfrost_job_hw_submit(job, slot);
+	ret = panfrost_job_hw_submit(job, slot);
+	if (ret) {
+		pfdev->js->queue[slot].emit_seqno--;
+		dma_fence_put(job->done_fence);
+		job->done_fence = NULL;
+		dma_fence_put(fence);
+		return ERR_PTR(ret);
+	}
 
 	return fence;
 }
@@ -525,8 +565,11 @@ static void panfrost_job_handle_irq(struct panfrost_device *pfdev, u32 status)
 				done[j][1] = panfrost_dequeue_job(pfdev, j);
 		}
 
-		for (i = 0; i < ARRAY_SIZE(done[0]) && done[j][i]; i++)
+		for (i = 0; i < ARRAY_SIZE(done[0]) && done[j][i]; i++) {
+			if (!done[j][i]->jc)
+				dma_fence_set_error(done[j][i]->done_fence, -ECANCELED);
 			panfrost_job_handle_done(pfdev, done[j][i]);
+		}
 	}
 
 	for (j = 0; j < NUM_JOB_SLOTS; j++) {
@@ -812,62 +855,231 @@ void panfrost_job_fini(struct panfrost_device *pfdev)
 	destroy_workqueue(pfdev->reset.wq);
 }
 
-int panfrost_job_open(struct panfrost_file_priv *panfrost_priv)
+#define MAX_JM_CTX_PER_FILE 64
+
+static void panfrost_job_hard_stop_locked(struct panfrost_device *pfdev,
+					  struct panfrost_job *job,
+					  int slot, int subslot)
 {
-	struct panfrost_device *pfdev = panfrost_priv->pfdev;
+	u32 cmd;
+
+	if (subslot == 1) {
+		job_write(pfdev, JS_COMMAND_NEXT(slot), JS_COMMAND_NOP);
+		job->jc = 0;
+	}
+
+	if (panfrost_has_hw_feature(pfdev, HW_FEATURE_JOBCHAIN_DISAMBIGUATION)) {
+		cmd = panfrost_get_job_chain_flag(job) ?
+		      JS_COMMAND_HARD_STOP_1 :
+		      JS_COMMAND_HARD_STOP_0;
+	} else {
+		cmd = JS_COMMAND_HARD_STOP;
+	}
+
+	job_write(pfdev, JS_COMMAND(slot), cmd);
+	job->engine_usage = NULL;
+}
+
+static void panfrost_jm_ctx_kill(struct panfrost_jm_ctx *jm_ctx)
+{
+	struct panfrost_device *pfdev = jm_ctx->pfdev;
+	int i, j;
+
+	mutex_lock(&pfdev->sched_lock);
+	if (jm_ctx->killed) {
+		mutex_unlock(&pfdev->sched_lock);
+		return;
+	}
+	WRITE_ONCE(jm_ctx->killed, true);
+	mutex_unlock(&pfdev->sched_lock);
+
+	for (i = 0; i < NUM_JOB_SLOTS; i++)
+		drm_sched_entity_fini(&jm_ctx->sched_entity[i]);
+
+	spin_lock(&pfdev->js->job_lock);
+	for (i = 0; i < NUM_JOB_SLOTS; i++) {
+		for (j = ARRAY_SIZE(pfdev->jobs[0]) - 1; j >= 0; j--) {
+			struct panfrost_job *job = pfdev->jobs[i][j];
+
+			if (job && job->jm_ctx == jm_ctx)
+				panfrost_job_hard_stop_locked(pfdev, job, i, j);
+		}
+	}
+	spin_unlock(&pfdev->js->job_lock);
+}
+
+static void panfrost_jm_ctx_release(struct kref *kref)
+{
+	struct panfrost_jm_ctx *jm_ctx =
+		container_of(kref, struct panfrost_jm_ctx, refcount);
+
+	WARN_ON(!jm_ctx->killed);
+	kfree(jm_ctx);
+}
+
+void panfrost_jm_ctx_put(struct panfrost_jm_ctx *jm_ctx)
+{
+	if (jm_ctx)
+		kref_put(&jm_ctx->refcount, panfrost_jm_ctx_release);
+}
+
+static struct panfrost_jm_ctx *
+panfrost_jm_ctx_alloc(struct panfrost_device *pfdev,
+		      enum drm_sched_priority prio)
+{
 	struct panfrost_job_slot *js = pfdev->js;
+	struct panfrost_jm_ctx *jm_ctx;
 	struct drm_gpu_scheduler *sched;
 	int ret, i;
 
+	jm_ctx = kzalloc(sizeof(*jm_ctx), GFP_KERNEL);
+	if (!jm_ctx)
+		return ERR_PTR(-ENOMEM);
+
+	kref_init(&jm_ctx->refcount);
+	jm_ctx->pfdev = pfdev;
+	jm_ctx->killed = false;
+
 	for (i = 0; i < NUM_JOB_SLOTS; i++) {
 		sched = &js->queue[i].sched;
-		ret = drm_sched_entity_init(&panfrost_priv->sched_entity[i],
-					    DRM_SCHED_PRIORITY_NORMAL, &sched,
-					    1, NULL);
-		if (WARN_ON(ret))
-			return ret;
+		ret = drm_sched_entity_init(&jm_ctx->sched_entity[i],
+					    prio, &sched, 1, NULL);
+		if (WARN_ON(ret)) {
+			while (--i >= 0)
+				drm_sched_entity_destroy(&jm_ctx->sched_entity[i]);
+			kfree(jm_ctx);
+			return ERR_PTR(ret);
+		}
 	}
+
+	return jm_ctx;
+}
+
+static void panfrost_jm_ctx_kill_and_put(struct panfrost_jm_ctx *jm_ctx)
+{
+	panfrost_jm_ctx_kill(jm_ctx);
+	panfrost_jm_ctx_put(jm_ctx);
+}
+
+int panfrost_jm_ctx_create(struct drm_file *file,
+			   struct drm_panfrost_jm_ctx_create *args)
+{
+	struct panfrost_file_priv *priv = file->driver_priv;
+	struct panfrost_jm_ctx *jm_ctx;
+	enum drm_sched_priority prio;
+	int ret;
+
+	switch (args->priority) {
+	case PANFROST_JM_CTX_PRIORITY_LOW:
+		prio = DRM_SCHED_PRIORITY_LOW;
+		break;
+	case PANFROST_JM_CTX_PRIORITY_MEDIUM:
+		prio = DRM_SCHED_PRIORITY_NORMAL;
+		break;
+	case PANFROST_JM_CTX_PRIORITY_HIGH:
+		if (!capable(CAP_SYS_NICE) && !drm_is_current_master(file))
+			return -EACCES;
+		prio = DRM_SCHED_PRIORITY_HIGH;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	jm_ctx = panfrost_jm_ctx_alloc(priv->pfdev, prio);
+	if (IS_ERR(jm_ctx))
+		return PTR_ERR(jm_ctx);
+
+	ret = xa_alloc(&priv->jm_ctxs, &args->handle, jm_ctx,
+		       XA_LIMIT(1, MAX_JM_CTX_PER_FILE), GFP_KERNEL);
+	if (ret) {
+		panfrost_jm_ctx_kill_and_put(jm_ctx);
+		return ret;
+	}
+
+	return 0;
+}
+
+int panfrost_jm_ctx_destroy(struct drm_file *file, u32 handle)
+{
+	struct panfrost_file_priv *priv = file->driver_priv;
+	struct panfrost_jm_ctx *jm_ctx;
+
+	if (!handle)
+		return -EINVAL;
+
+	jm_ctx = xa_erase(&priv->jm_ctxs, handle);
+	if (!jm_ctx)
+		return -EINVAL;
+
+	panfrost_jm_ctx_kill_and_put(jm_ctx);
+	return 0;
+}
+
+struct panfrost_jm_ctx *panfrost_jm_ctx_from_handle(struct drm_file *file,
+						    u32 handle)
+{
+	struct panfrost_file_priv *priv = file->driver_priv;
+	struct panfrost_jm_ctx *jm_ctx;
+
+	if (!handle) {
+		kref_get(&priv->default_jm_ctx->refcount);
+		return priv->default_jm_ctx;
+	}
+
+	xa_lock(&priv->jm_ctxs);
+	jm_ctx = xa_load(&priv->jm_ctxs, handle);
+	if (jm_ctx && !kref_get_unless_zero(&jm_ctx->refcount))
+		jm_ctx = NULL;
+	xa_unlock(&priv->jm_ctxs);
+
+	return jm_ctx;
+}
+
+int panfrost_job_open(struct panfrost_file_priv *panfrost_priv)
+{
+	struct panfrost_jm_ctx *jm_ctx;
+
+	xa_init_flags(&panfrost_priv->jm_ctxs, XA_FLAGS_ALLOC1);
+
+	jm_ctx = panfrost_jm_ctx_alloc(panfrost_priv->pfdev,
+				       DRM_SCHED_PRIORITY_NORMAL);
+	if (IS_ERR(jm_ctx)) {
+		xa_destroy(&panfrost_priv->jm_ctxs);
+		return PTR_ERR(jm_ctx);
+	}
+
+	panfrost_priv->default_jm_ctx = jm_ctx;
 	return 0;
 }
 
 void panfrost_job_close(struct panfrost_file_priv *panfrost_priv)
 {
 	struct panfrost_device *pfdev = panfrost_priv->pfdev;
-	int i;
+	struct panfrost_jm_ctx *jm_ctx;
+	unsigned long idx;
+	int i, j;
 
-	for (i = 0; i < NUM_JOB_SLOTS; i++)
-		drm_sched_entity_destroy(&panfrost_priv->sched_entity[i]);
+	xa_for_each(&panfrost_priv->jm_ctxs, idx, jm_ctx) {
+		xa_erase(&panfrost_priv->jm_ctxs, idx);
+		panfrost_jm_ctx_kill_and_put(jm_ctx);
+	}
+	xa_destroy(&panfrost_priv->jm_ctxs);
+
+	if (panfrost_priv->default_jm_ctx) {
+		panfrost_jm_ctx_kill_and_put(panfrost_priv->default_jm_ctx);
+		panfrost_priv->default_jm_ctx = NULL;
+	}
 
 	spin_lock(&pfdev->js->job_lock);
 	for (i = 0; i < NUM_JOB_SLOTS; i++) {
-		struct drm_sched_entity *entity = &panfrost_priv->sched_entity[i];
-		int j;
-
 		for (j = ARRAY_SIZE(pfdev->jobs[0]) - 1; j >= 0; j--) {
 			struct panfrost_job *job = pfdev->jobs[i][j];
-			u32 cmd;
 
-			if (!job || job->base.entity != entity)
+			if (!job || (job->mmu != panfrost_priv->mmu &&
+				     job->engine_usage != &panfrost_priv->engine_usage))
 				continue;
 
-			if (j == 1) {
-
-				job_write(pfdev, JS_COMMAND_NEXT(i), JS_COMMAND_NOP);
-
-				job->jc = 0;
-			}
-
-			if (panfrost_has_hw_feature(pfdev, HW_FEATURE_JOBCHAIN_DISAMBIGUATION)) {
-				cmd = panfrost_get_job_chain_flag(job) ?
-				      JS_COMMAND_HARD_STOP_1 :
-				      JS_COMMAND_HARD_STOP_0;
-			} else {
-				cmd = JS_COMMAND_HARD_STOP;
-			}
-
-			job_write(pfdev, JS_COMMAND(i), cmd);
-
-			job->engine_usage = NULL;
+			panfrost_job_hard_stop_locked(pfdev, job, i, j);
 		}
 	}
 	spin_unlock(&pfdev->js->job_lock);

@@ -13,6 +13,7 @@
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 #include <linux/spinlock.h>
+#include <linux/xarray.h>
 #include <drm/drm_device.h>
 #include <drm/drm_mm.h>
 #include <drm/gpu_scheduler.h>
@@ -38,7 +39,8 @@ enum panfrost_drv_comp_bits {
 enum panfrost_gpu_pm {
 	GPU_PM_CLK_DIS,
 	GPU_PM_VREG_OFF,
-	GPU_PM_RT
+	GPU_PM_RT,
+	GPU_PM_RT_OPP_OFF
 };
 
 enum panfrost_gpu_quirks {
@@ -94,10 +96,6 @@ struct panfrost_compatible {
 
 	int (*vendor_rails_init)(struct panfrost_device *pfdev);
 
-	int (*vendor_rails_enable)(struct panfrost_device *pfdev);
-
-	void (*vendor_rails_disable)(struct panfrost_device *pfdev);
-
 	u8 pm_features;
 
 	u8 gpu_quirks;
@@ -123,9 +121,9 @@ struct panfrost_device {
 	struct regulator_bulk_data *regulators;
 	struct regulator *vgpu_reg;
 	struct regulator *vsram_reg;
-	bool rails_enabled;
 	struct reset_control *rstc;
 	struct regmap *mfg_top_config;
+	bool core_clk_enabled;
 	bool bus_clk_enabled;
 
 	struct device *pm_domain_devs[MAX_PM_DOMAINS];
@@ -196,10 +194,18 @@ struct panfrost_engine_usage {
 	unsigned long long cycles[NUM_JOB_SLOTS];
 };
 
+struct panfrost_jm_ctx {
+	struct kref refcount;
+	struct panfrost_device *pfdev;
+	struct drm_sched_entity sched_entity[NUM_JOB_SLOTS];
+	bool killed;
+};
+
 struct panfrost_file_priv {
 	struct panfrost_device *pfdev;
 
-	struct drm_sched_entity sched_entity[NUM_JOB_SLOTS];
+	struct panfrost_jm_ctx *default_jm_ctx;
+	struct xarray jm_ctxs;
 
 	struct panfrost_mmu *mmu;
 

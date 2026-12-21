@@ -215,10 +215,12 @@ static void mtk_drm_vdo_mode_enter_idle(struct drm_crtc *crtc)
 	struct cmdq_pkt *handle;
 	struct cmdq_client *client = mtk_crtc->gce_obj.client[CLIENT_CFG];
 	struct mtk_ddp_comp *comp;
+	bool standard_kms = mtk_crtc_is_standard_kms(crtc);
 
 	mtk_crtc_pkt_create(&handle, crtc, client);
 
-	if (mtk_drm_helper_get_opt(priv->helper_opt,
+	if (!standard_kms &&
+	    mtk_drm_helper_get_opt(priv->helper_opt,
 				   MTK_DRM_OPT_IDLEMGR_BY_REPAINT) &&
 	    atomic_read(&state->plane_enabled_num) > 1) {
 		atomic_set(&priv->idle_need_repaint, 1);
@@ -235,7 +237,13 @@ static void mtk_drm_vdo_mode_enter_idle(struct drm_crtc *crtc)
 	comp = mtk_ddp_comp_request_output(mtk_crtc);
 	if (comp) {
 		int en = 0;
-		mtk_ddp_comp_io_cmd(comp, handle, DSI_VFP_IDLE_MODE, NULL);
+		bool vfp_applied = false;
+
+		mtk_ddp_comp_io_cmd(comp, handle, DSI_VFP_IDLE_MODE,
+				    &vfp_applied);
+		if (mtk_crtc->idlemgr && mtk_crtc->idlemgr->idlemgr_ctx)
+			mtk_crtc->idlemgr->idlemgr_ctx->vfp_idle_applied =
+				vfp_applied;
 		mtk_ddp_comp_io_cmd(comp, handle, DSI_LFR_SET, &en);
 	}
 	cmdq_pkt_flush(handle);
@@ -259,18 +267,25 @@ static void mtk_drm_vdo_mode_leave_idle(struct drm_crtc *crtc)
 
 	mtk_crtc_pkt_create(&handle, crtc, client);
 
+	comp = mtk_ddp_comp_request_output(mtk_crtc);
+	if (comp) {
+		int en = 1;
+
+		if (mtk_crtc->idlemgr && mtk_crtc->idlemgr->idlemgr_ctx &&
+		    mtk_crtc->idlemgr->idlemgr_ctx->vfp_idle_applied) {
+			mtk_ddp_comp_io_cmd(comp, handle, DSI_VFP_DEFAULT_MODE,
+					    NULL);
+			mtk_crtc->idlemgr->idlemgr_ctx->vfp_idle_applied =
+				false;
+		}
+		mtk_ddp_comp_io_cmd(comp, handle, DSI_LFR_SET, &en);
+	}
+
 	if (mtk_drm_helper_get_opt(priv->helper_opt,
 				   MTK_DRM_OPT_IDLEMGR_DISABLE_ROUTINE_IRQ)) {
 		mtk_disp_mutex_inten_enable_cmdq(mtk_crtc->mutex[0], handle);
 		for_each_comp_in_cur_crtc_path(comp, mtk_crtc, i, j)
 			mtk_ddp_comp_io_cmd(comp, handle, IRQ_LEVEL_NORMAL, NULL);
-	}
-
-	comp = mtk_ddp_comp_request_output(mtk_crtc);
-	if (comp) {
-		int en = 1;
-		mtk_ddp_comp_io_cmd(comp, handle, DSI_VFP_DEFAULT_MODE, NULL);
-		mtk_ddp_comp_io_cmd(comp, handle, DSI_LFR_SET, &en);
 	}
 
 	cmdq_pkt_flush(handle);

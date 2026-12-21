@@ -9,10 +9,13 @@
 #include <linux/dma-buf.h>
 #include <linux/dma-mapping.h>
 
+#include <drm/drm_drv.h>
+#include <drm/drm_prime.h>
 #include <drm/panfrost_drm.h>
 #include "panfrost_device.h"
 #include "panfrost_gem.h"
 #include "panfrost_mmu.h"
+#include "panfrost_uapi_ext.h"
 
 #ifdef CONFIG_DEBUG_FS
 static void panfrost_gem_debugfs_bo_add(struct panfrost_device *pfdev,
@@ -241,6 +244,161 @@ static size_t panfrost_gem_rss(struct drm_gem_object *obj)
 	return 0;
 }
 
+static struct sg_table *
+panfrost_gem_prime_map_dma_buf(struct dma_buf_attachment *attach,
+			       enum dma_data_direction dir)
+{
+	struct panfrost_gem_object *bo = to_panfrost_bo(attach->dmabuf->priv);
+	struct sg_table *sgt = drm_gem_map_dma_buf(attach, dir);
+
+	if (IS_ERR(sgt))
+		return sgt;
+
+	if (!bo->base.map_wc)
+		dma_sync_sgtable_for_device(attach->dev, sgt, dir);
+
+	return sgt;
+}
+
+static void
+panfrost_gem_prime_unmap_dma_buf(struct dma_buf_attachment *attach,
+				 struct sg_table *sgt,
+				 enum dma_data_direction dir)
+{
+	struct panfrost_gem_object *bo = to_panfrost_bo(attach->dmabuf->priv);
+
+	if (!bo->base.map_wc)
+		dma_sync_sgtable_for_cpu(attach->dev, sgt, dir);
+
+	drm_gem_unmap_dma_buf(attach, sgt, dir);
+}
+
+static int
+panfrost_gem_prime_sync_cpu_access(struct dma_buf *dmabuf,
+				   enum dma_data_direction dir,
+				   bool begin)
+{
+	struct drm_gem_object *obj = dmabuf->priv;
+	struct panfrost_gem_object *bo = to_panfrost_bo(obj);
+	struct panfrost_device *pfdev = obj->dev->dev_private;
+	struct sg_table *sgt;
+	int ret;
+
+	if (bo->base.map_wc || pfdev->coherent)
+		return 0;
+
+	if (bo->is_heap)
+		return -EINVAL;
+
+	if (begin) {
+		bool write = (dir == DMA_BIDIRECTIONAL || dir == DMA_TO_DEVICE);
+		long wret;
+
+		wret = dma_resv_wait_timeout(obj->resv, dma_resv_usage_rw(write),
+					     true, MAX_SCHEDULE_TIMEOUT);
+		if (wret < 0)
+			return wret;
+	}
+
+	ret = dma_resv_lock_interruptible(obj->resv, NULL);
+	if (ret)
+		return ret;
+
+	if (bo->base.madv < 0) {
+		dma_resv_unlock(obj->resv);
+		return -ENOMEM;
+	}
+
+	sgt = bo->base.sgt;
+	if (!sgt) {
+		dma_resv_unlock(obj->resv);
+		sgt = drm_gem_shmem_get_pages_sgt(&bo->base);
+		if (IS_ERR(sgt))
+			return PTR_ERR(sgt);
+
+		ret = dma_resv_lock_interruptible(obj->resv, NULL);
+		if (ret)
+			return ret;
+
+		if (bo->base.madv < 0 || !bo->base.sgt) {
+			dma_resv_unlock(obj->resv);
+			return -ENOMEM;
+		}
+		sgt = bo->base.sgt;
+	}
+
+	if (begin)
+		dma_sync_sgtable_for_cpu(pfdev->dev, sgt, dir);
+	else
+		dma_sync_sgtable_for_device(pfdev->dev, sgt, dir);
+
+	dma_resv_unlock(obj->resv);
+	return 0;
+}
+
+static int
+panfrost_gem_prime_begin_cpu_access(struct dma_buf *dmabuf,
+				    enum dma_data_direction dir)
+{
+	return panfrost_gem_prime_sync_cpu_access(dmabuf, dir, true);
+}
+
+static int
+panfrost_gem_prime_end_cpu_access(struct dma_buf *dmabuf,
+				  enum dma_data_direction dir)
+{
+	return panfrost_gem_prime_sync_cpu_access(dmabuf, dir, false);
+}
+
+static const struct dma_buf_ops panfrost_dma_buf_ops = {
+	.attach = drm_gem_map_attach,
+	.detach = drm_gem_map_detach,
+	.map_dma_buf = panfrost_gem_prime_map_dma_buf,
+	.unmap_dma_buf = panfrost_gem_prime_unmap_dma_buf,
+	.release = drm_gem_dmabuf_release,
+	.begin_cpu_access = panfrost_gem_prime_begin_cpu_access,
+	.end_cpu_access = panfrost_gem_prime_end_cpu_access,
+	.mmap = drm_gem_dmabuf_mmap,
+	.vmap = drm_gem_dmabuf_vmap,
+	.vunmap = drm_gem_dmabuf_vunmap,
+};
+
+static struct dma_buf *
+panfrost_gem_prime_export(struct drm_gem_object *obj, int flags)
+{
+	struct drm_device *dev = obj->dev;
+	struct panfrost_gem_object *bo = to_panfrost_bo(obj);
+	struct dma_buf_export_info exp_info = {
+		.exp_name = KBUILD_MODNAME,
+		.owner = dev->driver->fops->owner,
+		.ops = &panfrost_dma_buf_ops,
+		.size = obj->size,
+		.flags = flags,
+		.priv = obj,
+		.resv = obj->resv,
+	};
+
+	if (bo->is_heap)
+		return ERR_PTR(-EINVAL);
+
+	return drm_gem_dmabuf_export(dev, &exp_info);
+}
+
+struct drm_gem_object *
+panfrost_gem_prime_import(struct drm_device *dev, struct dma_buf *dma_buf)
+{
+	if (dma_buf->ops == &panfrost_dma_buf_ops) {
+		struct drm_gem_object *obj = dma_buf->priv;
+
+		if (obj->dev == dev) {
+			drm_gem_object_get(obj);
+			return obj;
+		}
+	}
+
+	return drm_gem_prime_import(dev, dma_buf);
+}
+
 static const struct drm_gem_object_funcs panfrost_gem_funcs = {
 	.free = panfrost_gem_free_object,
 	.open = panfrost_gem_open,
@@ -252,6 +410,7 @@ static const struct drm_gem_object_funcs panfrost_gem_funcs = {
 	.vmap = drm_gem_shmem_object_vmap,
 	.vunmap = drm_gem_shmem_object_vunmap,
 	.mmap = drm_gem_shmem_object_mmap,
+	.export = panfrost_gem_prime_export,
 	.status = panfrost_gem_status,
 	.rss = panfrost_gem_rss,
 	.vm_ops = &drm_gem_shmem_vm_ops,
@@ -291,8 +450,11 @@ panfrost_gem_create(struct drm_device *dev, size_t size, u32 flags)
 		return ERR_CAST(shmem);
 
 	bo = to_panfrost_bo(&shmem->base);
+	bo->create_flags = flags;
 	bo->noexec = !!(flags & PANFROST_BO_NOEXEC);
 	bo->is_heap = !!(flags & PANFROST_BO_HEAP);
+	if (flags & PANFROST_BO_WB_MMAP)
+		bo->base.map_wc = false;
 
 	return bo;
 }

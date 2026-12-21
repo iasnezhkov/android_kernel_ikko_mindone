@@ -242,6 +242,51 @@ static void case_runtime_pm(void)
 	stub_free_all();
 }
 
+static void case_sleep_pm(void)
+{
+	struct i2c_adapter adap;
+	struct i2c_client client;
+	struct ois_mindone *ois = setup_client(&adap, &client);
+
+	assert(ois_mindone_pm_ops.suspend == ois_mindone_suspend);
+	assert(ois_mindone_pm_ops.resume == ois_mindone_resume);
+	assert(ois_mindone_pm_ops.suspend_late == pm_runtime_force_suspend);
+	assert(ois_mindone_pm_ops.resume_early == pm_runtime_force_resume);
+
+	sim.pm_suspended = 1;
+	atomic_set(&client.dev.power.usage_count, 1);
+	assert(ois_mindone_suspend(&client.dev) == 0);
+	assert(ois_mindone_resume(&client.dev) == 0);
+	assert(atomic_read(&ois->powered) == 0 && !ois->boot_work.scheduled);
+
+	sim.pm_suspended = 0;
+	atomic_set(&client.dev.power.usage_count, 2);
+	assert(ois_mindone_runtime_resume(&client.dev) == 0);
+	stub_now_ms += 550;
+	ois->boot_work.scheduled = 0;
+	ois_boot_work(&ois->boot_work.work);
+	assert(ois->ready && sim.regs[0x0a] == 0x0001);
+
+	assert(ois_mindone_suspend(&client.dev) == 0);
+	assert(atomic_read(&ois->powered) == 0 && sim.regs[0x0a] == 0x0000);
+	assert(ois_mindone_resume(&client.dev) == 0);
+	assert(atomic_read(&ois->powered) == 1 && ois->boot_work.scheduled);
+
+	stub_now_ms += 550;
+	ois->boot_work.scheduled = 0;
+	ois_boot_work(&ois->boot_work.work);
+	assert(ois_mindone_suspend(&client.dev) == 0);
+	atomic_set(&client.dev.power.usage_count, 1);
+	assert(ois_mindone_resume(&client.dev) == 0);
+	assert(atomic_read(&ois->powered) == 0 && !ois->boot_work.scheduled);
+
+	assert(pm_runtime_force_suspend(&client.dev) == 0);
+	assert(pm_runtime_status_suspended(&client.dev));
+	assert(ois_mindone_resume(&client.dev) == 0);
+	assert(atomic_read(&ois->powered) == 0);
+	stub_free_all();
+}
+
 int main(int argc, char **argv)
 {
 	assert(argc == 2);
@@ -259,6 +304,8 @@ int main(int argc, char **argv)
 		case_slow_boot();
 	else if (!strcmp(argv[1], "runtime-pm"))
 		case_runtime_pm();
+	else if (!strcmp(argv[1], "sleep-pm"))
+		case_sleep_pm();
 	else
 		return 2;
 	printf("PASS %s\n", argv[1]);

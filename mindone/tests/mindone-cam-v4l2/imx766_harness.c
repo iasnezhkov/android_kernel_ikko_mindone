@@ -404,6 +404,7 @@ static struct mindone_imx766 *setup_sensor(struct i2c_adapter *adap, struct i2c_
 	client->adapter = adap;
 	client->addr = 0x10;
 	client->dev.of_node = &isim.sensor_np;
+	client->dev.pm_runtime_suspend_cb = imx766_power_off;
 	assert(imx766_probe(client) == 0);
 	return to_imx766(i2c_get_clientdata(client));
 }
@@ -690,6 +691,44 @@ static void case_power_symmetry_and_ois(void)
 	client.dev.pm_active = 0;
 	imx766_remove(&client);
 	assert(isim.ois_client.dev.refcount == 1);
+	stub_free_devm();
+
+	sensor = setup_sensor(&adap, &client);
+	isim.i2c_log_n = 0;
+	assert(imx766_s_stream(&sensor->sd, 1) == 0);
+	assert(sensor->cold_boot_count == 1 && sensor->warm_reopen_count == 0);
+	assert(sensor->hw_initialized);
+	assert(imx766_suspend(&client.dev) == -EBUSY);
+	size_t cold_writes = isim.i2c_log_n;
+	assert(cold_writes > 50);
+	assert(imx766_s_stream(&sensor->sd, 0) == 0);
+	assert(client.dev.pm_autosuspend_ms == 1500);
+
+	isim.i2c_log_n = 0;
+	assert(imx766_s_stream(&sensor->sd, 1) == 0);
+	assert(sensor->cold_boot_count == 1 && sensor->warm_reopen_count == 1);
+	assert(isim.i2c_log_n < cold_writes / 2);
+	char wbuf[128] = {};
+	assert(warm_stats_show(&client.dev, NULL, wbuf) > 0);
+	assert(strstr(wbuf, "cold=1 warm=1 hw_init=1") != NULL);
+	assert(imx766_s_stream(&sensor->sd, 0) == 0);
+	client.dev.pm_active = 1;
+	assert(imx766_suspend(&client.dev) == 0);
+	assert(!sensor->hw_initialized && !sensor->ois_powered);
+	assert(isim.ois_client.dev.pm_usage == 0 && isim.vcama1_reg.enabled == 0);
+
+	assert(imx766_s_stream(&sensor->sd, 1) == 0);
+	assert(sensor->cold_boot_count == 2 && sensor->warm_reopen_count == 1);
+	assert(imx766_s_stream(&sensor->sd, 0) == 0);
+	assert(sensor->hw_initialized);
+
+	isim.sensor_regs[IMX766_REG_TEMP_EN] = 0x00;
+	assert(imx766_s_stream(&sensor->sd, 1) == 0);
+	assert(sensor->cold_boot_count == 3 && sensor->warm_reopen_count == 1);
+	assert(imx766_s_stream(&sensor->sd, 0) == 0);
+
+	client.dev.pm_active = 0;
+	imx766_remove(&client);
 	stub_free_devm();
 }
 

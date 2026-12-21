@@ -348,7 +348,7 @@ static void serialized_requests(void) {
             assert(!result.rc && cooler.target_state == 5 && !cooler.request_dirty && calls == 5);
             assert(info.chg_data[0].thermal_charging_current_limit == 1000000);
             assert(info.chg_data[0].thermal_input_current_limit == -1 && info.enable_hv_charging);
-            assert(info.chg_data[1].thermal_charging_current_limit == 1000000);
+            assert(info.chg_data[1].thermal_charging_current_limit == 0);
         }
     }
     puts("PASS deterministic blocked state/diagnostic readers and serialized latest setter after failed request");

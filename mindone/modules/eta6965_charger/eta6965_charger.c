@@ -109,6 +109,8 @@ struct eta6965_platform {
 static DEFINE_MUTEX(eta6965_binding_lock);
 static struct eta6965_device *g_eta6965;
 static struct eta6965_device *g_eta6965_sec;
+static bool eta6965_primary_otg_active;
+static bool eta6965_primary_otg_hw_active;
 static struct eta6965_platform *eta6965_otg_binding;
 static struct eta6965_platform *eta6965_sec_binding;
 
@@ -259,7 +261,29 @@ static void eta6965_dump_register(struct eta6965_device *eta)
 
 static int eta_op_enable(struct charger_device *dev, bool en)
 {
-	return eta6965_logic(charger_get_data(dev), ETA_OP_ENABLE, en, NULL);
+	struct eta6965_device *eta = charger_get_data(dev);
+	int ret;
+
+	if (eta->is_secondary && en) {
+		bool ready;
+
+		mutex_lock(&eta6965_binding_lock);
+		if (eta6965_primary_otg_active) {
+			mutex_unlock(&eta6965_binding_lock);
+			return -EBUSY;
+		}
+		mutex_lock(&eta->lock);
+		ready = eta->pinctrl != NULL;
+		mutex_unlock(&eta->lock);
+		if (!ready) {
+			mutex_unlock(&eta6965_binding_lock);
+			return -ENODEV;
+		}
+		ret = eta6965_logic(eta, ETA_OP_ENABLE, true, NULL);
+		mutex_unlock(&eta6965_binding_lock);
+		return ret;
+	}
+	return eta6965_logic(eta, ETA_OP_ENABLE, en, NULL);
 }
 
 
@@ -467,9 +491,29 @@ static void eta6965_otg_off_work_fn(struct work_struct *work)
 	mutex_unlock(&eta6965_binding_lock);
 }
 
+static void eta6965_force_secondary_off_locked(void)
+{
+	struct eta6965_device *sec = g_eta6965_sec;
+
+	if (!sec)
+		return;
+	if (eta6965_logic(sec, ETA_OP_ENABLE, 0, NULL)) {
+		mutex_lock(&sec->lock);
+		mindone_eta_io_pin(sec, 0);
+		mutex_unlock(&sec->lock);
+	}
+}
+
 static int eta6965_set_otg(struct eta6965_device *eta, bool en)
 {
-	int ret = eta6965_logic(eta, ETA_OP_ENABLE_OTG, en, NULL);
+	int ret;
+
+	if (eta->is_secondary)
+		return -EOPNOTSUPP;
+	if (en)
+		eta6965_force_secondary_off_locked();
+
+	ret = eta6965_logic(eta, ETA_OP_ENABLE_OTG, en, NULL);
 
 	if (ret == -ENODATA) {
 		bool suspended;
@@ -483,11 +527,16 @@ static int eta6965_set_otg(struct eta6965_device *eta, bool en)
 				eta6965_otg_off_disarm_locked(eta);
 		}
 		mutex_unlock(&eta->lock);
-		if (suspended)
+		if (suspended) {
+			if (en)
+				eta6965_primary_otg_active = true;
 			return 0;
+		}
 		ret = eta6965_logic(eta, ETA_OP_ENABLE_OTG, en, NULL);
 	}
 	if (!ret) {
+		eta6965_primary_otg_hw_active = en;
+		eta6965_primary_otg_active = en;
 		mutex_lock(&eta->lock);
 		eta->otg_pending = false;
 		if (en)
@@ -510,7 +559,11 @@ static int eta_op_enable_otg(struct charger_device *dev, bool en)
 }
 static int eta_op_set_boost_ilim(struct charger_device *dev, u32 uA)
 {
-	return eta6965_logic(charger_get_data(dev), ETA_OP_SET_BOOST_LIMIT, uA, NULL);
+	struct eta6965_device *eta = charger_get_data(dev);
+
+	if (eta->is_secondary)
+		return -EOPNOTSUPP;
+	return eta6965_logic(eta, ETA_OP_SET_BOOST_LIMIT, uA, NULL);
 }
 static int eta_op_dump_registers(struct charger_device *dev)
 {
@@ -897,8 +950,11 @@ static void eta6965_remove(struct i2c_client *client)
 	struct eta6965_device *eta = i2c_get_clientdata(client);
 
 	mutex_lock(&eta6965_binding_lock);
-	if (g_eta6965 == eta)
+	if (g_eta6965 == eta) {
 		g_eta6965 = NULL;
+		eta6965_primary_otg_active = false;
+		eta6965_primary_otg_hw_active = false;
+	}
 	if (g_eta6965_sec == eta)
 		g_eta6965_sec = NULL;
 	mutex_unlock(&eta6965_binding_lock);
@@ -994,16 +1050,23 @@ static int eta6965_resume(struct device *dev)
 		mutex_unlock(&eta->lock);
 
 		if (replay_otg) {
+			if (otg_desired)
+				eta6965_force_secondary_off_locked();
 			rc = eta6965_logic(eta, ETA_OP_ENABLE_OTG, otg_desired,
 					   NULL);
 			if (rc) {
+				eta6965_primary_otg_active = eta6965_primary_otg_hw_active;
 				dev_warn(eta->dev,
 					 "eta6965: deferred otg %u apply failed: %d\n",
 					 otg_desired, rc);
-			} else if (!otg_desired) {
-				mutex_lock(&eta->lock);
-				eta6965_otg_off_arm_locked(eta, false);
-				mutex_unlock(&eta->lock);
+			} else {
+				eta6965_primary_otg_hw_active = otg_desired;
+				eta6965_primary_otg_active = otg_desired;
+				if (!otg_desired) {
+					mutex_lock(&eta->lock);
+					eta6965_otg_off_arm_locked(eta, false);
+					mutex_unlock(&eta->lock);
+				}
 			}
 		}
 		if (notify && eta6965_otg_binding &&

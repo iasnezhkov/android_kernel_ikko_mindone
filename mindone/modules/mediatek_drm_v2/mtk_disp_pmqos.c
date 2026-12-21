@@ -552,27 +552,29 @@ int mtk_disp_hrt_cond_change_cb(struct notifier_block *nb, unsigned long value,
 	}
 
 	switch (value) {
-	case BW_THROTTLE_START: /* CAM on */
+	case BW_THROTTLE_START:
 		DDPMSG("DISP BW Throttle start\n");
-		/* TODO: concider memory session */
-		DDPINFO("CAM trigger repaint\n");
-		hrt_idx = _layering_rule_get_hrt_idx();
-		hrt_idx++;
-		DDP_MUTEX_UNLOCK(&mtk_crtc->lock, __func__, __LINE__);
-		drm_trigger_repaint(DRM_REPAINT_FOR_IDLE, dev_crtc->dev);
-		for (i = 0; i < 5; ++i) {
-			ret = wait_event_timeout(
-				mtk_crtc->qos_ctx->hrt_cond_wq,
-				atomic_read(&mtk_crtc->qos_ctx->hrt_cond_sig),
-				HZ / 5);
-			if (ret == 0)
-				DDPINFO("wait repaint timeout %d\n", i);
-			atomic_set(&mtk_crtc->qos_ctx->hrt_cond_sig, 0);
-			if (atomic_read(&mtk_crtc->qos_ctx->last_hrt_idx) >=
-			    hrt_idx)
-				break;
+		if (!mtk_crtc_is_standard_kms(dev_crtc)) {
+			DDPINFO("CAM trigger repaint\n");
+			hrt_idx = _layering_rule_get_hrt_idx();
+			hrt_idx++;
+			DDP_MUTEX_UNLOCK(&mtk_crtc->lock, __func__, __LINE__);
+			drm_trigger_repaint(DRM_REPAINT_FOR_IDLE,
+					    dev_crtc->dev);
+			for (i = 0; i < 5; ++i) {
+				ret = wait_event_timeout(
+					mtk_crtc->qos_ctx->hrt_cond_wq,
+					atomic_read(&mtk_crtc->qos_ctx->hrt_cond_sig),
+					HZ / 5);
+				if (ret == 0)
+					DDPINFO("wait repaint timeout %d\n", i);
+				atomic_set(&mtk_crtc->qos_ctx->hrt_cond_sig, 0);
+				if (atomic_read(&mtk_crtc->qos_ctx->last_hrt_idx) >=
+				    hrt_idx)
+					break;
+			}
+			DDP_MUTEX_LOCK(&mtk_crtc->lock, __func__, __LINE__);
 		}
-		DDP_MUTEX_LOCK(&mtk_crtc->lock, __func__, __LINE__);
 		break;
 	case BW_THROTTLE_END: /* CAM off */
 		DDPMSG("DISP BW Throttle end\n");

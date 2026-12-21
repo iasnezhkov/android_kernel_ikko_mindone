@@ -18,6 +18,37 @@
 #include <drivers/gpu/drm/mediatek/mediatek_v2/mtk_drm_gem.h>
 #include "mtk_drm_crtc.h"
 
+#define MTK_AFBC_32X8_MOD \
+	DRM_FORMAT_MOD_ARM_AFBC(AFBC_FORMAT_MOD_BLOCK_SIZE_32x8 | \
+				AFBC_FORMAT_MOD_YTR | \
+				AFBC_FORMAT_MOD_SPLIT | \
+				AFBC_FORMAT_MOD_SPARSE)
+
+static bool mtk_drm_fb_afbc_size(unsigned int width, unsigned int height,
+				 unsigned int pitch, unsigned int bpp,
+				 u64 *out_size)
+{
+	u64 tiles_x, tiles_y, tiles, hdr_bytes, body_bytes;
+
+	if (!bpp || !width || !height || !pitch || pitch > 0xffffU)
+		return false;
+	if ((pitch % (32U * bpp)) != 0U)
+		return false;
+	if (pitch < ALIGN(width, 32U) * bpp)
+		return false;
+
+	tiles_x = (u64)(pitch / bpp) / 32ULL;
+	tiles_y = (u64)ALIGN(height, 16U) / 8ULL;
+	tiles = tiles_x * tiles_y;
+	if (!tiles)
+		return false;
+
+	hdr_bytes = ALIGN(tiles * 16ULL, 1024ULL);
+	body_bytes = tiles * 32ULL * 8ULL * (u64)bpp;
+	*out_size = hdr_bytes + body_bytes;
+	return true;
+}
+
 /*
  * mtk specific framebuffer structure.
  *
@@ -231,11 +262,26 @@ mtk_drm_mode_fb_create(struct drm_device *dev, struct drm_file *file,
 
 	mtk_gem = to_mtk_gem_obj(gem);
 
-	if (cmd->modifier[0] & MTK_FMT_SECURE)
+	if (((cmd->modifier[0] >> 56) == DRM_FORMAT_MOD_VENDOR_NONE ||
+	     (cmd->modifier[0] >> 56) == 0x0aULL) &&
+	    (cmd->modifier[0] & MTK_FMT_SECURE))
 		mtk_gem->sec = true;
 
-	//TO-DO: should need remove "!mtk_gem->sec"
-	if (gem->size < size && !mtk_gem->sec) {
+	if (cmd->modifier[0] == MTK_AFBC_32X8_MOD) {
+		u64 afbc_size = 0;
+
+		if (cmd->offsets[0] != 0 ||
+		    !mtk_drm_fb_afbc_size(width, height, cmd->pitches[0],
+					  bpp, &afbc_size) ||
+		    (u64)gem->size < afbc_size) {
+			DRM_ERROR("%s:%d invalid AFBC fb size:(%zu,%llu) w:%u h:%u bpp:%u pitch:%u off:%u\n",
+				  __func__, __LINE__, gem->size, afbc_size,
+				  width, height, bpp, cmd->pitches[0],
+				  cmd->offsets[0]);
+			ret = -EINVAL;
+			goto unreference;
+		}
+	} else if (gem->size < size && !mtk_gem->sec) {
 		DRM_ERROR("%s:%d, size:(%ld,%d), sec:%d\n",
 			__func__, __LINE__,
 			gem->size, size,

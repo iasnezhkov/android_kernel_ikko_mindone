@@ -416,7 +416,40 @@ int __mtk_pdc_setup(struct chg_alg_device *alg, int idx)
 			charger_dev_set_input_current(info->chg1_dev,
 						pd->cap.ma[idx] * 1000);
 #endif
-		if (oldmA > pd->cap.ma[idx])
+		if (alg->config == DUAL_CHARGERS_IN_SERIES &&
+		    pd_hal_is_chip_enable(alg, CHG2)) {
+			unsigned int oldmA2 = 0;
+
+			pd_hal_get_input_current(alg, CHG2, &oldmA2);
+			oldmA2 = oldmA2 / 1000;
+			if (oldmA + oldmA2 > (unsigned int)pd->cap.ma[idx]) {
+				int budget = ((pd->cap.ma[idx] * 1000) / 100000) * 100000;
+				int iin2 = ((budget / 2) / 100000) * 100000;
+				int iin1;
+
+				if (iin2 > 1000000)
+					iin2 = 1000000;
+				if (pd->input_current_limit2 != -1 &&
+				    pd->input_current_limit2 < iin2)
+					iin2 = (pd->input_current_limit2 / 100000) * 100000;
+				iin1 = ((budget - iin2) / 100000) * 100000;
+				if (iin2 < 100000 || iin1 < 100000) {
+					iin2 = 0;
+					iin1 = budget;
+				}
+				if (iin2 == 0) {
+					pd_hal_enable_charger(alg, CHG2, false);
+					pd_hal_charger_enable_chip(alg, CHG2, false);
+					pd_hal_set_input_current(alg, CHG1, iin1);
+				} else if ((unsigned int)iin2 > oldmA2 * 1000) {
+					pd_hal_set_input_current(alg, CHG1, iin1);
+					pd_hal_set_input_current(alg, CHG2, iin2);
+				} else {
+					pd_hal_set_input_current(alg, CHG2, iin2);
+					pd_hal_set_input_current(alg, CHG1, iin1);
+				}
+			}
+		} else if (oldmA > pd->cap.ma[idx])
 			pd_hal_set_input_current(alg, CHG1,
 				pd->cap.ma[idx] * 1000);
 
@@ -437,9 +470,18 @@ int __mtk_pdc_setup(struct chg_alg_device *alg, int idx)
 						pd->cap.ma[idx] * 1000);
 #endif
 
-			if (oldmA < pd->cap.ma[idx]  && !pd->enable_inductor_protect)
-				pd_hal_set_input_current(alg, CHG1,
-					pd->cap.ma[idx] * 1000);
+			if (!(alg->config == DUAL_CHARGERS_IN_SERIES &&
+			      (pd->cap.max_mv[idx] > 5000 ||
+			       pd_hal_is_chip_enable(alg, CHG2))) &&
+			    oldmA < pd->cap.ma[idx] && !pd->enable_inductor_protect) {
+				int new_iin = pd->cap.ma[idx] * 1000;
+
+				if (pd->input_current_limit1 >= 0 &&
+				    pd->input_current_limit1 < new_iin)
+					new_iin = pd->input_current_limit1;
+				if (new_iin > 0)
+					pd_hal_set_input_current(alg, CHG1, new_iin);
+			}
 
 			if ((pd->cap.max_mv[idx] - PD_VBUS_IR_DROP_THRESHOLD)
 				> mivr)
@@ -768,8 +810,14 @@ static int pd_dcs_set_charger(struct chg_alg_device *alg, int vbus)
 	if (pd->input_current_limit1 == 0 ||
 		pd->charging_current_limit1 == 0 ||
 		(chg2_enable && pd->state != PD_POSTCC &&
-		 pd->charging_current_limit2 == 0)) {
+		 (pd->charging_current_limit2 == 0 ||
+		  pd->input_current_limit2 == 0))) {
 		pr_notice("input/charging current is 0, end PD\n");
+		pd_hal_enable_charger(alg, CHG2, false);
+		pd_hal_charger_enable_chip(alg, CHG2, false);
+		pd_hal_enable_termination(alg, CHG1, false);
+		mtk_pdc_reset(alg);
+		pd->state = PD_HW_READY;
 		return -1;
 	}
 
@@ -808,12 +856,34 @@ static int pd_dcs_set_charger(struct chg_alg_device *alg, int vbus)
 			pd->charging_current_limit2 < ichg2_min)
 			pd->charging_current2 = 0;
 	}
+
+	if (chg2_enable && (pd->state == PD_RUN || pd->state == PD_TUNING)) {
+		int budget = (pd->input_current1 / 100000) * 100000;
+		int iin2 = ((budget / 2) / 100000) * 100000;
+		int iin1;
+
+		if (iin2 > 1000000)
+			iin2 = 1000000;
+		if (pd->input_current_limit2 != -1 &&
+		    pd->input_current_limit2 < iin2)
+			iin2 = (pd->input_current_limit2 / 100000) * 100000;
+		iin1 = ((budget - iin2) / 100000) * 100000;
+		if (iin2 < 100000 || iin1 < 100000) {
+			pd->input_current2 = 0;
+		} else {
+			pd->input_current1 = iin1;
+			pd->input_current2 = iin2;
+		}
+	} else {
+		pd->input_current2 = 0;
+	}
 	mutex_unlock(&pd->data_lock);
 
 	if (pd->input_current1 == 0 ||
 		pd->charging_current1 == 0 ||
 		(chg2_enable && pd->state != PD_POSTCC &&
-		 pd->charging_current2 == 0)) {
+		 (pd->charging_current2 == 0 ||
+		  pd->input_current2 == 0))) {
 		pd_err("current is zero %d %d %d\n",
 			pd->input_current1,
 			pd->charging_current1,
@@ -821,6 +891,8 @@ static int pd_dcs_set_charger(struct chg_alg_device *alg, int vbus)
 		pd_hal_enable_charger(alg, CHG2, false);
 		pd_hal_charger_enable_chip(alg, CHG2, false);
 		pd_hal_enable_termination(alg, CHG1, false);
+		mtk_pdc_reset(alg);
+		pd->state = PD_HW_READY;
 		return -1;
 	}
 
@@ -834,14 +906,26 @@ static int pd_dcs_set_charger(struct chg_alg_device *alg, int vbus)
 		}
 		pd_hal_enable_termination(alg, CHG1, false);
 	} else if (pd->state == PD_RUN) {
+		if (chg2_chip_enabled) {
+			unsigned int cur_iin2 = 0;
+
+			pd_hal_get_input_current(alg, CHG2, &cur_iin2);
+			if ((unsigned int)pd->input_current2 > cur_iin2) {
+				pd_hal_set_input_current(alg, CHG1, pd->input_current1);
+				pd_hal_set_input_current(alg, CHG2, pd->input_current2);
+			} else {
+				pd_hal_set_input_current(alg, CHG2, pd->input_current2);
+				pd_hal_set_input_current(alg, CHG1, pd->input_current1);
+			}
+		} else {
+			pd_hal_set_input_current(alg, CHG1, pd->input_current1);
+			pd_hal_set_input_current(alg, CHG2, pd->input_current2);
+		}
+		pd_hal_set_charging_current(alg, CHG2, pd->charging_current2);
+		pd_hal_set_cv(alg, CHG2, pd->cv);
 		if (!chg2_chip_enabled)
 			pd_hal_charger_enable_chip(alg, CHG2, true);
 		pd_hal_enable_charger(alg, CHG2, true);
-		pd_hal_set_input_current(alg,
-			CHG2, pd->charging_current2);
-		pd_hal_set_charging_current(alg,
-			CHG2, pd->charging_current2);
-		pd_hal_set_cv(alg, CHG2, pd->cv);
 		if (!chg2_chip_enabled) {
 			mivr = pd->min_charger_voltage / 1000;
 			if (vbus > PD_VBUS_IR_DROP_THRESHOLD &&
@@ -855,10 +939,26 @@ static int pd_dcs_set_charger(struct chg_alg_device *alg, int vbus)
 		pd_hal_enable_termination(alg, CHG1, false);
 		pd_hal_safety_check(alg, pd->dual_polling_ieoc);
 	} else if (pd->state == PD_TUNING) {
+		if (chg2_chip_enabled) {
+			unsigned int cur_iin2 = 0;
+
+			pd_hal_get_input_current(alg, CHG2, &cur_iin2);
+			if ((unsigned int)pd->input_current2 > cur_iin2) {
+				pd_hal_set_input_current(alg, CHG1, pd->input_current1);
+				pd_hal_set_input_current(alg, CHG2, pd->input_current2);
+			} else {
+				pd_hal_set_input_current(alg, CHG2, pd->input_current2);
+				pd_hal_set_input_current(alg, CHG1, pd->input_current1);
+			}
+		} else {
+			pd_hal_set_input_current(alg, CHG1, pd->input_current1);
+			pd_hal_set_input_current(alg, CHG2, pd->input_current2);
+		}
+		pd_hal_set_charging_current(alg, CHG2, pd->charging_current2);
+		pd_hal_set_cv(alg, CHG2, pd->cv);
 		if (!chg2_chip_enabled)
 			pd_hal_charger_enable_chip(alg, CHG2, true);
 		pd_hal_enable_charger(alg, CHG2, true);
-		pd_hal_set_cv(alg, CHG2, pd->cv);
 		if (!chg2_chip_enabled) {
 			mivr = pd->min_charger_voltage / 1000;
 			if (vbus > PD_VBUS_IR_DROP_THRESHOLD &&
@@ -1046,6 +1146,12 @@ static int _pd_stop_algo(struct chg_alg_device *alg)
 	case PD_TUNING:
 	case PD_POSTCC:
 	case PD_RUN:
+		if (alg->config == DUAL_CHARGERS_IN_SERIES) {
+			pd_hal_enable_charger(alg, CHG2, false);
+			pd_hal_charger_enable_chip(alg,
+				CHG2, false);
+			pd_hal_enable_termination(alg, CHG1, false);
+		}
 		mtk_pdc_reset(alg);
 		pd_hal_set_charging_current(alg,
 			CHG1, PD_FAIL_CURRENT);
@@ -1054,12 +1160,6 @@ static int _pd_stop_algo(struct chg_alg_device *alg)
 		pd_hal_set_cv(alg,
 			CHG1, pd->cv);
 		pd->state = PD_HW_READY;
-		if (alg->config == DUAL_CHARGERS_IN_SERIES) {
-			pd_hal_enable_charger(alg, CHG2, false);
-			pd_hal_charger_enable_chip(alg,
-				CHG2, false);
-			pd_hal_enable_termination(alg, CHG1, false);
-		}
 		break;
 	default:
 		pd_err("PD unknown state:%d\n", pd->state);

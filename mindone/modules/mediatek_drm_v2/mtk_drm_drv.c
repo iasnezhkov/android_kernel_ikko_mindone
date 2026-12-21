@@ -563,6 +563,18 @@ static void mtk_atomic_disp_rsz_roi(struct drm_device *dev,
 		struct mtk_crtc_state *state = to_mtk_crtc_state(crtc->state);
 		struct mtk_drm_crtc *mtk_crtc = to_mtk_crtc(crtc);
 
+		if (mtk_crtc_is_standard_kms(crtc) &&
+		    state->lye_state.scn[0] == ONE_SCALING &&
+		    !mtk_crtc->fake_layer.fake_layer_mask) {
+			DDPINFO("[RPO] std-kms crtc[%d] (%d,%d,%d,%d)->(%d,%d,%d,%d)\n",
+				drm_crtc_index(crtc), state->rsz_src_roi.x,
+				state->rsz_src_roi.y, state->rsz_src_roi.width,
+				state->rsz_src_roi.height, state->rsz_dst_roi.x,
+				state->rsz_dst_roi.y, state->rsz_dst_roi.width,
+				state->rsz_dst_roi.height);
+			continue;
+		}
+
 		if (!rsz_enable[i] || mtk_crtc->fake_layer.fake_layer_mask) {
 			struct mtk_drm_private *priv = mtk_crtc->base.dev->dev_private;
 
@@ -1650,6 +1662,9 @@ static bool mtk_atomic_nonblock_ready(struct drm_atomic_state *state)
 			return false;
 		if (to_mtk_crtc_state(old_crtc_state)->prop_val[CRTC_PROP_DISP_MODE_IDX] !=
 		    to_mtk_crtc_state(crtc_state)->prop_val[CRTC_PROP_DISP_MODE_IDX])
+			return false;
+		if (to_mtk_crtc_state(old_crtc_state)->lye_state.scn[0] !=
+		    to_mtk_crtc_state(crtc_state)->lye_state.scn[0])
 			return false;
 		count++;
 	}

@@ -34,8 +34,10 @@ SETTLE_ACK = ['ret = readx_poll_timeout(scpsys_domain_is_on, pd, tmp, tmp, MTK_P
               'if (ret < 0)', 'return ret;', 'if (pd->data->rtff_type == SCPSYS_RTFF_TYPE_PCIE_PHY)']
 SETTLE_COPY = SETTLE_ACK[:4] + ['udelay(100);'] + SETTLE_ACK[4:]
 SUPPLY_COPY = ['if (MTK_SCPD_CAPS(pd, MTK_SCPD_DOMAIN_SUPPLY)) {',
-               'dev_err(scpsys->dev, "%pOF: domain supplies are not supported\\n", node);',
-               'return ERR_PTR(-EOPNOTSUPP);', '}']
+               'pd->supply = devm_of_regulator_get_optional(scpsys->dev, node, "domain");',
+               'if (IS_ERR(pd->supply)) {', 'if (PTR_ERR(pd->supply) == -ENODEV)',
+               'pd->supply = NULL;', 'else', 'return dev_err_cast_probe(scpsys->dev, pd->supply,',
+               '"%pOF: failed to get power supply.\\n",', 'node);', '}', '}']
 AUDIO_BODY = ('\n\t\t\t\treg = <MT6789_POWER_DOMAIN_AUDIO>;\n'
               '\t\t\t\tclocks = <&topckgen_clk CLK_TOP_AUD_INTBUS_SEL &infracfg_ao_clk CLK_IFRAO_AUDIO_26M_BCLK '
               '&infracfg_ao_clk CLK_IFRAO_AUDIO>;\n'
@@ -139,9 +141,9 @@ MUTATIONS = [
      '\t\t\t\t\tMT8192_TOP_AXI_PROT_EN_1_STA1),\n\t\t},\n\t},\n\t[MT6789_POWER_DOMAIN_MFG0]'),
     (COPY + '/mt6789-pm-domains.h', 'MFG0 powered at probe',
      '.ctl_offs = 0x308,\n\t\t.pwr_sta_offs = 0x16c,\n\t\t.pwr_sta2nd_offs = 0x170,\n\t\t.sram_pdn_bits = BIT(8),\n'
-     '\t\t.sram_pdn_ack_bits = BIT(12),\n\t\t.caps = MTK_SCPD_KEEP_DEFAULT_OFF,\n',
+     '\t\t.sram_pdn_ack_bits = BIT(12),\n\t\t.caps = MTK_SCPD_KEEP_DEFAULT_OFF | MTK_SCPD_DOMAIN_SUPPLY,\n',
      '.ctl_offs = 0x308,\n\t\t.pwr_sta_offs = 0x16c,\n\t\t.pwr_sta2nd_offs = 0x170,\n\t\t.sram_pdn_bits = BIT(8),\n'
-     '\t\t.sram_pdn_ack_bits = BIT(12),\n'),
+     '\t\t.sram_pdn_ack_bits = BIT(12),\n\t\t.caps = MTK_SCPD_DOMAIN_SUPPLY,\n'),
     (COPY + '/mt6789-pm-domains.h', 'ISP left off at probe',
      '\t\t\t\t\tMT8192_TOP_AXI_PROT_EN_MM_2_STA1),\n\t\t},\n\t},\n\t[MT6789_POWER_DOMAIN_IPE]',
      '\t\t\t\t\tMT8192_TOP_AXI_PROT_EN_MM_2_STA1),\n\t\t},\n\t\t.caps = MTK_SCPD_KEEP_DEFAULT_OFF,\n\t},\n'
@@ -193,10 +195,9 @@ MUTATIONS = [
      '\t\tregmap_set_bits(scpsys->base, pd->data->ctl_offs, PWR_RTFF_CLK_DIS);\n\n'
      '\tregmap_clear_bits(scpsys->base, pd->data->ctl_offs, PWR_CLK_DIS_BIT);\n'
      '\tregmap_clear_bits(scpsys->base, pd->data->ctl_offs, PWR_ISO_BIT);\n\tudelay(100);\n'),
-    (COPY + '/mt6789-pm-domains.h', 'MFG0 asks for a domain supply',
-     '\t\t.sram_pdn_ack_bits = BIT(12),\n\t\t.caps = MTK_SCPD_KEEP_DEFAULT_OFF,\n\t},\n\t[MT6789_POWER_DOMAIN_MFG1]',
-     '\t\t.sram_pdn_ack_bits = BIT(12),\n\t\t.caps = MTK_SCPD_KEEP_DEFAULT_OFF | MTK_SCPD_DOMAIN_SUPPLY,\n\t},\n'
-     '\t[MT6789_POWER_DOMAIN_MFG1]'),
+    (COPY + '/mtk-pm-domains.c', 'domain-supply -ENODEV fallback dropped',
+     '\t\t\tif (PTR_ERR(pd->supply) == -ENODEV)\n\t\t\t\tpd->supply = NULL;\n\t\t\telse\n',
+     ''),
 ]
 
 

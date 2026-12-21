@@ -32,6 +32,14 @@
 	regulator-coupled-max-spread = <200000>;
 };
 
+&mfg0 {
+	domain-supply = <&mt6358_vsram_gpu_reg>;
+};
+
+&mfg1 {
+	domain-supply = <&mt6358_vgpu_reg>;
+};
+
 &mali {
 	/delete-property/ ged-supply;
 	/delete-property/ interconnects;
@@ -55,6 +63,7 @@
 	sram-supply = <&mt6358_vsram_gpu_reg>;
 	mediatek,mfg-top-config = <&mfg_top_config_clk>;
 	operating-points-v2 = <&gpu_panfrost_opp>;
+	dynamic-power-coefficient = <1229>;
 	#cooling-cells = <2>;
 	status = "okay";
 

@@ -83,6 +83,11 @@ def main():
         fail('musb_gadget_ep0.c musb_g_ep0_queue missing host/power guard')
     if 'spin_lock_irqsave(&mtk_musb->lock, flags);\n\t\tMUSB_HST_MODE(mtk_musb);' not in host:
         fail('usb20_host.c missing musb->lock around MUSB_HST_MODE')
+    dr = (tree / 'mindone/modules/musb_hdrc_recon/musb_dr.c').read_text()
+    if core.count('musb_clear_vbus_draw(musb);') < 3:
+        fail('musb_core.c missing unconditional musb_clear_vbus_draw(musb) on disconnect/pullup')
+    if dr.count('musb_clear_vbus_draw(musb);') < 2:
+        fail('musb_dr.c missing unconditional musb_clear_vbus_draw(musb) on VBUS_OFF/disconnect')
 
     with tempfile.TemporaryDirectory(prefix=CHECK + '-') as td:
         d = Path(td)

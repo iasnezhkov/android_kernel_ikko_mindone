@@ -11,6 +11,7 @@ import tempfile
 
 PANFROST_DIR = 'mindone/modules/panfrost_mt6789'
 COUPLER_DIR = 'mindone/modules/mtk_regulator_coupler_mt6789'
+PM_DOMAINS_DIR = 'mindone/modules/mtk_pm_domains_ack'
 COUPLER = COUPLER_DIR + '/mtk_regulator_coupler_mt6789.c'
 DTSO = 'mindone/dts/mindone-panfrost.dtso'
 BASE_DTS = 'mindone/dts/mindone.dts'
@@ -56,37 +57,63 @@ ORDERED_BODIES = (
       'panfrost_gpu_power_on(pfdev);',
       'panfrost_mmu_reset(pfdev);')),
     ('panfrost_device.c', 'panfrost_device_runtime_resume',
-     ('if (pfdev->bus_clock && !pfdev->bus_clk_enabled) {',
-      'ret = clk_enable(pfdev->bus_clock);',
+     ('if ((pfdev->comp->pm_features & BIT(GPU_PM_RT_OPP_OFF)) &&',
+      'ret = clk_prepare_enable(pfdev->clock);',
+      'pfdev->core_clk_enabled = true;',
+      'ret = panfrost_vendor_opp_restore(pfdev);',
+      'if (pfdev->bus_clock && !pfdev->bus_clk_enabled) {',
+      'clk_prepare_enable(pfdev->bus_clock)',
       'pfdev->bus_clk_enabled = true;',
-      'panfrost_device_reset(pfdev);')),
+      'panfrost_device_reset(pfdev);',
+      'panfrost_devfreq_resume(pfdev);',
+      'err_bus_clk:',
+      'clk_disable_unprepare(pfdev->clock);',
+      'pfdev->core_clk_enabled = false;',
+      'panfrost_vendor_opp_release(pfdev);',
+      'err_opp:',
+      'clk_disable_unprepare(pfdev->clock);',
+      'pfdev->core_clk_enabled = false;')),
     ('panfrost_device.c', 'panfrost_device_runtime_suspend',
-     ('panfrost_gpu_power_off(pfdev);',
+     ('panfrost_devfreq_suspend(pfdev);',
+      'panfrost_gpu_power_off(pfdev);',
       'if (pfdev->bus_clock && pfdev->bus_clk_enabled) {',
-      'clk_disable(pfdev->bus_clock);',
-      'pfdev->bus_clk_enabled = false;')),
+      'clk_disable_unprepare(pfdev->bus_clock);',
+      'pfdev->bus_clk_enabled = false;',
+      'if ((pfdev->comp->pm_features & BIT(GPU_PM_RT_OPP_OFF)) &&',
+      'clk_disable_unprepare(pfdev->clock);',
+      'pfdev->core_clk_enabled = false;',
+      'panfrost_vendor_opp_release(pfdev);')),
     ('panfrost_device.c', 'panfrost_clk_fini',
-     ('if (pfdev->bus_clk_enabled) {',
+     ('if (pfdev->comp->pm_features & BIT(GPU_PM_RT_OPP_OFF)) {',
+      'clk_disable_unprepare(pfdev->bus_clock);',
+      'clk_disable_unprepare(pfdev->clock);',
+      'if (pfdev->bus_clk_enabled) {',
       'clk_disable(pfdev->bus_clock);',
       'pfdev->bus_clk_enabled = false;',
       'clk_unprepare(pfdev->bus_clock);',
-      'clk_disable_unprepare(pfdev->clock);')),
+      'if (pfdev->core_clk_enabled) {',
+      'clk_disable(pfdev->clock);',
+      'pfdev->core_clk_enabled = false;',
+      'clk_unprepare(pfdev->clock);')),
     ('panfrost_device.c', 'panfrost_device_init',
-     ('err = panfrost_vendor_rails_init(pfdev);',
-      'err = panfrost_vendor_rails_enable(pfdev);',
+     ('mutex_init(&pfdev->pfdevfreq.opp_lock);',
+      'err = panfrost_vendor_rails_init(pfdev);',
       'err = panfrost_pm_domain_init(pfdev);',
       'err = panfrost_clk_init(pfdev);',
       'err = pfdev->comp->vendor_init(pfdev);',
       'err = panfrost_devfreq_init(pfdev);',
       'err = panfrost_gpu_init(pfdev);',
+      'panfrost_devfreq_suspend(pfdev);',
+      'panfrost_devfreq_fini(pfdev);',
+      'panfrost_clk_fini(pfdev);',
       'panfrost_vendor_opp_release(pfdev);',
-      'panfrost_pm_domain_fini(pfdev);',
-      'panfrost_vendor_rails_disable(pfdev);')),
+      'panfrost_pm_domain_fini(pfdev);')),
     ('panfrost_device.c', 'panfrost_device_fini',
-     ('panfrost_devfreq_fini(pfdev);',
+     ('panfrost_devfreq_suspend(pfdev);',
+      'panfrost_devfreq_fini(pfdev);',
+      'panfrost_clk_fini(pfdev);',
       'panfrost_vendor_opp_release(pfdev);',
-      'panfrost_pm_domain_fini(pfdev);',
-      'panfrost_vendor_rails_disable(pfdev);')),
+      'panfrost_pm_domain_fini(pfdev);')),
     ('panfrost_device.c', 'panfrost_pm_domain_fini',
      ('device_link_del(pfdev->pm_domain_links[i]);',
       'pm_runtime_suspend(pfdev->pm_domain_devs[i]);',
@@ -105,33 +132,41 @@ ORDERED_BODIES = (
       'err_opp:',
       'dev_pm_opp_set_opp(dev, NULL);')),
     ('panfrost_device.c', 'panfrost_vendor_opp_release',
-     ('if (!pfdev->comp->vendor_rails_disable ||',
-      '!pfdev->pfdevfreq.opp_of_table_added)',
-      'dev_pm_opp_set_opp(pfdev->dev, NULL);')),
+     ('if (!(pfdev->comp->pm_features & BIT(GPU_PM_RT_OPP_OFF)))',
+      'mutex_lock(&pfdev->pfdevfreq.opp_lock);',
+      'pfdev->pfdevfreq.opp_suspended = true;',
+      'if (pfdev->pfdevfreq.opp_of_table_added)',
+      'dev_pm_opp_set_opp(pfdev->dev, NULL);',
+      'mutex_unlock(&pfdev->pfdevfreq.opp_lock);')),
+    ('panfrost_device.c', 'panfrost_vendor_opp_restore',
+     ('if (!(pfdev->comp->pm_features & BIT(GPU_PM_RT_OPP_OFF)))',
+      'mutex_lock(&pfdev->pfdevfreq.opp_lock);',
+      'dev_pm_opp_find_freq_ceil(pfdev->dev, &freq);',
+      'dev_pm_opp_find_freq_floor(pfdev->dev, &freq);',
+      'ret = dev_pm_opp_set_opp(pfdev->dev, opp);',
+      'dev_pm_opp_put(opp);',
+      'pfdev->pfdevfreq.opp_suspended = false;',
+      'mutex_unlock(&pfdev->pfdevfreq.opp_lock);')),
+    ('panfrost_devfreq.c', 'panfrost_devfreq_target',
+     ('mutex_lock(&pfdev->pfdevfreq.opp_lock);',
+      'if (pfdev->pfdevfreq.opp_suspended) {',
+      'pfdev->pfdevfreq.current_frequency = *freq;',
+      'mutex_unlock(&pfdev->pfdevfreq.opp_lock);',
+      'err = dev_pm_opp_set_rate(dev, *freq);',
+      'mutex_unlock(&pfdev->pfdevfreq.opp_lock);')),
     ('panfrost_mt6789.c', 'panfrost_mt6789_rails_init',
      ('vsram = devm_regulator_get(pfdev->dev, "sram");',
       'if (ret != -EPROBE_DEFER)',
       'vgpu = devm_regulator_get(pfdev->dev, "mali");',
       'pfdev->vsram_reg = vsram;',
-      'pfdev->vgpu_reg = vgpu;')),
+      'pfdev->vgpu_reg = vgpu;',
+      'return panfrost_mt6789_rails_verify(pfdev);')),
     ('panfrost_mt6789.c', 'panfrost_mt6789_rails_verify',
      ('vsram_uV = regulator_get_voltage(pfdev->vsram_reg);',
       'vgpu_uV = regulator_get_voltage(pfdev->vgpu_reg);',
       'if (vsram_uV < MT6789_VSRAM_FLOOR_UV || vsram_uV < vgpu_uV ||',
       'vsram_uV - vgpu_uV > MT6789_MAX_SPREAD_UV) {',
       'return -EINVAL;')),
-    ('panfrost_mt6789.c', 'panfrost_mt6789_rails_enable',
-     ('if (!pfdev->vsram_reg || !pfdev->vgpu_reg || pfdev->rails_enabled)',
-      'ret = panfrost_mt6789_rails_verify(pfdev);',
-      'ret = regulator_enable(pfdev->vsram_reg);',
-      'ret = regulator_enable(pfdev->vgpu_reg);',
-      'regulator_disable(pfdev->vsram_reg);',
-      'pfdev->rails_enabled = true;')),
-    ('panfrost_mt6789.c', 'panfrost_mt6789_rails_disable',
-     ('if (!pfdev->rails_enabled)',
-      'pfdev->rails_enabled = false;',
-      'regulator_disable(pfdev->vgpu_reg);',
-      'regulator_disable(pfdev->vsram_reg);')),
 )
 
 BUS_CLOCK_FREE = (
@@ -141,25 +176,33 @@ BUS_CLOCK_FREE = (
 
 ABSENT_BODIES = (
     ('panfrost_device.c', 'panfrost_device_suspend', 'panfrost_vendor_rails_disable',
-     'drops vsram_gpu and vgpu while the MFG genpd suppliers still run genpd_suspend_noirq'),
+     'drops vsram_gpu and vgpu directly during system sleep'),
     ('panfrost_device.c', 'panfrost_device_resume', 'panfrost_vendor_rails_enable',
-     'raises vsram_gpu and vgpu after the MFG genpd suppliers already ran genpd_resume_noirq'),
-    ('panfrost_device.c', 'panfrost_device_resume', 'panfrost_vendor_rails_disable',
-     'drops vsram_gpu and vgpu under a resume error with the MFG genpd suppliers resumed'),
-    ('panfrost_device.c', 'panfrost_device_runtime_suspend', 'panfrost_vendor_rails_disable',
-     'drops vsram_gpu and vgpu from the runtime path'),
-    ('panfrost_device.c', 'panfrost_device_runtime_resume', 'panfrost_vendor_rails_enable',
-     'raises vsram_gpu and vgpu from the runtime path'),
-    ('panfrost_mt6789.c', 'panfrost_mt6789_rails_init', 'regulator_get_voltage',
-     'still verifies the MT6789 bounds at probe instead of in panfrost_mt6789_rails_enable'),
+     'raises vsram_gpu and vgpu directly during system wake'),
+    ('panfrost_device.c', 'panfrost_device_init', 'panfrost_vendor_rails_enable',
+     'pins vsram_gpu and vgpu permanently enabled instead of delegating to mfg0/mfg1 domain-supply'),
+    ('panfrost_mt6789.c', 'panfrost_mt6789_rails_init', 'regulator_enable',
+     'must not pin vsram_gpu or vgpu enabled in panfrost_mt6789'),
 )
 
 GUARDED_SOURCES = ('panfrost_mt6789.c', 'panfrost_mt6789.h', 'panfrost_gki_compat.c',
-                   'panfrost_gki_compat.h', 'scheduler/gpu_scheduler_trace.h')
+                   'panfrost_gki_compat.h', 'panfrost_uapi_ext.h',
+                   'scheduler/gpu_scheduler_trace.h')
 
 REQUIRED_EXPORTS = ('__pm_runtime_suspend', 'dev_pm_domain_detach', 'device_link_del',
-                    'dev_pm_opp_set_opp', 'dev_pm_opp_find_freq_ceil', 'dev_pm_opp_put',
-                    'regulator_get_voltage', 'regulator_enable', 'regulator_disable')
+                    'dev_pm_opp_set_opp', 'dev_pm_opp_find_freq_ceil', 'dev_pm_opp_find_freq_floor',
+                    'dev_pm_opp_put', 'regulator_get_voltage', 'regulator_enable',
+                    'regulator_disable', 'devm_of_regulator_get_optional',
+                    '__dma_sync_single_for_device', '__dma_sync_single_for_cpu',
+                    '__dma_sync_sg_for_device', '__dma_sync_sg_for_cpu',
+                    'cache_line_size', 'drm_gem_shmem_get_pages_sgt',
+                    '__xa_alloc', 'xa_erase', 'xa_load', 'xa_find', 'xa_find_after',
+                    'xa_destroy', 'drm_is_current_master', 'capable',
+                    'drm_gem_map_attach', 'drm_gem_map_detach',
+                    'drm_gem_map_dma_buf', 'drm_gem_unmap_dma_buf',
+                    'drm_gem_dmabuf_release', 'drm_gem_dmabuf_mmap',
+                    'drm_gem_dmabuf_vmap', 'drm_gem_dmabuf_vunmap',
+                    'drm_gem_dmabuf_export', 'drm_gem_prime_import')
 
 SYMVERS_BUILD = 'ci-17093686'
 
@@ -168,6 +211,9 @@ COUPLER_ABSENT = ('regulator_do_balance_voltage',)
 DTBO_PROPERTIES = (
     ('mali-supply = <&mt6358_vgpu_reg>;',),
     ('sram-supply = <&mt6358_vsram_gpu_reg>;',),
+    ('&mfg0 {', 'domain-supply = <&mt6358_vsram_gpu_reg>;'),
+    ('&mfg1 {', 'domain-supply = <&mt6358_vgpu_reg>;'),
+    ('dynamic-power-coefficient = <1229>;',),
     ('/delete-property/ ged-supply;',),
     ('/delete-property/ interconnects;',),
     ('/delete-property/ interconnect-names;',),
@@ -195,19 +241,47 @@ SOURCE_INVARIANTS = (
     ('panfrost_drv.c', (
         '#include "panfrost_gki_compat.h"',
         '#include "panfrost_mt6789.h"',
+        '#include "panfrost_uapi_ext.h"',
+        'DRM_PANFROST_PARAM_ALLOWED_JM_CTX_PRIORITIES_EXT',
+        'DRM_PANFROST_PARAM_SELECTED_COHERENCY_EXT',
+        'PANFROST_BO_WB_MMAP',
+        'PANFROST_IOCTL(SUBMIT_V15,\tsubmit,\t\tDRM_RENDER_ALLOW),',
+        'PANFROST_IOCTL(JM_CTX_CREATE,\tjm_ctx_create,\tDRM_RENDER_ALLOW),',
+        'PANFROST_IOCTL(JM_CTX_DESTROY,\tjm_ctx_destroy,\tDRM_RENDER_ALLOW),',
+        'PANFROST_IOCTL(SYNC_BO,\t\tsync_bo,\tDRM_RENDER_ALLOW),',
+        'PANFROST_IOCTL(QUERY_BO_INFO,\tquery_bo_info,\tDRM_RENDER_ALLOW),',
+        '.minor\t\t\t= 6,',
         'static const struct panfrost_compatible mediatek_mt6789_data = {',
         '.num_supplies = ARRAY_SIZE(default_supplies) - 1,',
         '.num_pm_domains = 2,',
         '.pm_domain_names = mediatek_pm_domains,',
-        '.pm_features = BIT(GPU_PM_CLK_DIS) | BIT(GPU_PM_VREG_OFF),',
+        '.pm_features = BIT(GPU_PM_RT_OPP_OFF),',
         '.gpu_quirks = BIT(GPU_QUIRK_FORCE_AARCH64_PGTABLE),',
         '.vendor_init = panfrost_mt6789_init,',
         '.pre_reset_quirk = panfrost_mt6789_quirk,',
         '.vendor_rails_init = panfrost_mt6789_rails_init,',
-        '.vendor_rails_enable = panfrost_mt6789_rails_enable,',
-        '.vendor_rails_disable = panfrost_mt6789_rails_disable,',
         '{ .compatible = "mediatek,mt6789-mali", .data = &mediatek_mt6789_data },',
         '.name	= "panfrost",')),
+    ('panfrost_job.c', (
+        '#define JOB_TIMEOUT_MS 2500',
+        '#define MAX_JM_CTX_PER_FILE 64',
+        'if (READ_ONCE(job->jm_ctx->killed))',
+        'pfdev->js->queue[slot].emit_seqno--;',
+        'drm_sched_entity_fini(&jm_ctx->sched_entity[i]);',
+        'panfrost_jm_ctx_kill(',
+        'panfrost_jm_ctx_create(',
+        'panfrost_jm_ctx_destroy(',
+        'panfrost_jm_ctx_from_handle(',
+        'panfrost_mmu_ctx_put(job->mmu);')),
+    ('../BUILD.bazel', (
+        '"panfrost_mt6789/panfrost_uapi_ext.h",',)),
+    ('panfrost_gem.c', (
+        'if (flags & PANFROST_BO_WB_MMAP)\n\t\tbo->base.map_wc = false;',
+        '.export = panfrost_gem_prime_export,',
+        'panfrost_gem_prime_begin_cpu_access',
+        'panfrost_gem_prime_end_cpu_access',
+        'dma_resv_wait_timeout(obj->resv,',
+        'panfrost_gem_prime_import(')),
     ('panfrost_gpu.c', (
         'GPU_MODEL(g57, 0x9093,\n\t\tGPU_REV(g57, 0, 0), GPU_REV(g57, 0, 1)),',)),
     ('panfrost_issues.h', (
@@ -217,15 +291,21 @@ SOURCE_INVARIANTS = (
         '#include "panfrost_gki_compat.h"',)),
     ('panfrost_device.h', (
         'struct regmap *mfg_top_config;',
+        'bool core_clk_enabled;',
         'bool bus_clk_enabled;',
+        'GPU_PM_RT_OPP_OFF',
         'int (*vendor_init)(struct panfrost_device *pfdev);',
         'void (*pre_reset_quirk)(struct panfrost_device *pfdev);',
         'int (*vendor_rails_init)(struct panfrost_device *pfdev);',
-        'int (*vendor_rails_enable)(struct panfrost_device *pfdev);',
-        'void (*vendor_rails_disable)(struct panfrost_device *pfdev);',
         'struct regulator *vgpu_reg;',
-        'struct regulator *vsram_reg;',
-        'bool rails_enabled;')),
+        'struct regulator *vsram_reg;')),
+    ('panfrost_devfreq.h', (
+        'bool opp_suspended;',
+        'struct mutex opp_lock;')),
+    ('panfrost_devfreq.c', (
+        '.polling_ms = 25,',
+        'pfdevfreq->gov_data.upthreshold = 65;',
+        'pfdevfreq->gov_data.downdifferential = 10;')),
     ('panfrost_gki_compat.h', (
         '#define drm_gem_objects_lookup\t\tpanfrost_compat_gem_objects_lookup',
         '#define drm_timeout_abs_to_jiffies\tpanfrost_compat_timeout_abs_to_jiffies',
@@ -244,8 +324,6 @@ SOURCE_INVARIANTS = (
     ('panfrost_mt6789.c', (
         'int panfrost_mt6789_init(struct panfrost_device *pfdev)',
         'int panfrost_mt6789_rails_init(struct panfrost_device *pfdev)',
-        'int panfrost_mt6789_rails_enable(struct panfrost_device *pfdev)',
-        'void panfrost_mt6789_rails_disable(struct panfrost_device *pfdev)',
         'syscon_regmap_lookup_by_phandle(pfdev->dev->of_node,',
         'MFG_TOP_CONFIG_PHANDLE);',
         'if (pfdev->mfg_top_config)',
@@ -435,10 +513,10 @@ def check_invariants(tree):
         body = function((base / name).read_text(), target)
         position = -1
         for snippet in sequence:
-            if snippet not in body:
-                raise ValueError(f'{name}:{target} lost ordered step: {snippet}')
-            found = body.index(snippet)
-            if found <= position:
+            found = body.find(snippet, position + 1)
+            if found < 0:
+                if snippet not in body:
+                    raise ValueError(f'{name}:{target} lost ordered step: {snippet}')
                 raise ValueError(f'{name}:{target} out of order at: {snippet}')
             position = found
     for name, target in BUS_CLOCK_FREE:
@@ -551,6 +629,15 @@ def check_invariants(tree):
                     'return min(lo, hi);'):
         if snippet not in target:
             raise ValueError('mt6789_vsram_target lost invariant: ' + snippet)
+    pm_hdr = (tree / PM_DOMAINS_DIR / 'mt6789-pm-domains.h').read_text()
+    if pm_hdr.count('MTK_SCPD_KEEP_DEFAULT_OFF | MTK_SCPD_DOMAIN_SUPPLY') < 2:
+        raise ValueError('mt6789-pm-domains.h missing MTK_SCPD_DOMAIN_SUPPLY on MFG0/MFG1')
+    pm_src = (tree / PM_DOMAINS_DIR / 'mtk-pm-domains.c').read_text()
+    for snippet in ('devm_of_regulator_get_optional(scpsys->dev, node, "domain")',
+                    'if (PTR_ERR(pd->supply) == -ENODEV)',
+                    'pd->supply = NULL;'):
+        if snippet not in pm_src:
+            raise ValueError('mtk-pm-domains.c lost domain-supply invariant: ' + snippet)
 
 
 LICENSE_COMMENT = re.compile(r'^\**\s*(?:SPDX-License-Identifier:|SPDX-FileCopyrightText:|Copyright\b)'
@@ -724,6 +811,8 @@ def dt_check(tree, work, compiler):
             errors.append(f'{opp} carries interconnect bandwidth panfrost does not drive')
     if get('/soc/mali@13000000', 'mediatek,mfg-top-config', 'x') is None:
         errors.append('mali node lost the mfg-top-config syscon phandle')
+    if get(mali, 'dynamic-power-coefficient', 'u') != '1229':
+        errors.append(f'{mali}:dynamic-power-coefficient = {get(mali, "dynamic-power-coefficient", "u")!r}, expected 1229')
     for prop, regulator in (
             ('mali-supply', '/soc/pwrap@10026000/mt6366/mt6358regulator/buck_vgpu'),
             ('sram-supply', '/soc/pwrap@10026000/mt6366/mt6358regulator/ldo_vsram_gpu')):
@@ -732,6 +821,15 @@ def dt_check(tree, work, compiler):
         if supply is None or phandle is None or supply != phandle:
             errors.append(f'{mali}:{prop} = {supply!r}, expected the '
                           f'{regulator.rsplit("/", 1)[1]} phandle {phandle!r}')
+    mfg0_node = '/syscon@10006000/power-controller/power-domain@2'
+    mfg1_node = mfg0_node + '/power-domain@3'
+    for pd_node, regulator in (
+            (mfg0_node, '/soc/pwrap@10026000/mt6366/mt6358regulator/ldo_vsram_gpu'),
+            (mfg1_node, '/soc/pwrap@10026000/mt6366/mt6358regulator/buck_vgpu')):
+        supply = get(pd_node, 'domain-supply', 'x')
+        phandle = get(regulator, 'phandle', 'x')
+        if supply is None or phandle is None or supply != phandle:
+            errors.append(f'{pd_node}:domain-supply = {supply!r}, expected {phandle!r}')
     run = subprocess.run([fdtget, '-l', str(merged), mali + '/opp-table-panfrost'],
                          capture_output=True, text=True, timeout=30)
     if run.returncode or len(run.stdout.split()) != 38:
@@ -831,9 +929,9 @@ def main():
              + sum(len(entry[2]) for entry in ORDERED_BODIES) + len(BUS_CLOCK_FREE)
              + len(ABSENT_BODIES) + len(COUPLER_ABSENT)
              + sum(len(entry) for entry in DTBO_PROPERTIES) + 2 * len(RAIL_BOUNDS)))
-    print('PASS genpd teardown: pm_runtime_suspend between device_link_del and '
-          'dev_pm_domain_detach, system sleep keeps vsram_gpu and vgpu across genpd_*_noirq, '
-          'MT6789 bounds verified in panfrost_mt6789_rails_enable, dev_pm_opp_set_opp checked')
+    print('PASS genpd power-gating: MFG0/MFG1 domain-supply wired, pm_runtime_suspend '
+          'releases OPP under opp_lock before genpd power-off, MT6789 boot bounds verified '
+          'in panfrost_mt6789_rails_init')
 
     print('PASS comment guard: %d license-only comments, 0 non-SPDX comments in the opt-in sources'
           % comment_guard(tree))
@@ -930,9 +1028,10 @@ def main():
     macros, inlines = kernel_names(kernel)
     total = 0
     for name, relative in (('panfrost_mt6789', PANFROST_DIR),
-                           ('mtk_regulator_coupler_mt6789', COUPLER_DIR)):
+                           ('mtk_regulator_coupler_mt6789', COUPLER_DIR),
+                           ('mtk_pm_domains_ack', PM_DOMAINS_DIR)):
         total += audit_symbols(name, tree / relative, exported, macros, inlines)
-    print('PASS %d external calls in panfrost_mt6789, gpu-sched and the coupler resolve '
+    print('PASS %d external calls in panfrost_mt6789, gpu-sched, coupler and mtk_pm_domains_ack resolve '
           'against %s with 0 unresolved symbols' % (total, symvers.parent.name))
     return 0
 

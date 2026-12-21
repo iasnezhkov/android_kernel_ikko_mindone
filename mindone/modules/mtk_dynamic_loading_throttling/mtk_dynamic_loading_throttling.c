@@ -300,7 +300,7 @@ static int dlpt_check_power_off(void)
 	if (isThreeLevel)
 		dlpt_power_off_lv = LOW_BATTERY_LEVEL_3;
 
-	if (dlpt.lbat_level == dlpt_power_off_lv && dlpt.tag->bootmode != 8) {
+	if (dlpt.lbat_level == dlpt_power_off_lv && (!dlpt.tag || dlpt.tag->bootmode != 8)) {
 		if (dlpt_power_off_cnt == 0)
 			ret = 0; /* 1st time get VBAT < 3.1V, record it */
 		else
@@ -392,6 +392,7 @@ static int dlpt_get_uisoc(void)
 
 	ret = power_supply_get_property(psy, POWER_SUPPLY_PROP_CAPACITY,
 					&prop);
+	power_supply_put(psy);
 	if (ret || prop.intval < 0)
 		return -EINVAL;
 	else
@@ -539,6 +540,9 @@ static void dlpt_timer_func(struct timer_list *t)
 static void dlpt_notify_init(void)
 {
 	unsigned long dlpt_notify_interval;
+#if IS_ENABLED(CONFIG_MTK_LOW_BATTERY_POWER_THROTTLING)
+	int ret;
+#endif
 
 	dlpt_notify_interval = HZ * 30;
 	timer_setup(&dlpt.notify_timer, dlpt_timer_func, TIMER_DEFERRABLE);
@@ -555,10 +559,14 @@ static void dlpt_notify_init(void)
 		pr_notice("Failed to create dlpt_notify_thread\n");
 
 #if IS_ENABLED(CONFIG_MTK_LOW_BATTERY_POWER_THROTTLING)
-	ret = register_low_battery_notify(&dlpt_low_battery_cb,
-				    LOW_BATTERY_PRIO_DLPT);
-	if (ret == 3)
-		isThreeLevel = 1;
+	if (try_module_get(THIS_MODULE)) {
+		ret = register_low_battery_notify(&dlpt_low_battery_cb,
+						  LOW_BATTERY_PRIO_DLPT);
+		if (ret < 0)
+			module_put(THIS_MODULE);
+		else if (ret == 3)
+			isThreeLevel = 1;
+	}
 #endif
 }
 

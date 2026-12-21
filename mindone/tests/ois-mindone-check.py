@@ -12,7 +12,7 @@ SOURCE = 'mindone/modules/ois_mindone/ois_mindone.c'
 OVERLAY_DTS = 'mindone/dts/mindone-overlay.dtso'
 LOAD = 'mindone/vendor_dlkm.modules.load'
 HARNESS = Path(__file__).resolve().parent / CHECK
-CASES = ('probe-remove', 'write-allowlist', 'boot-and-park', 'chip-id-and-cancel', 'reg26-params', 'slow-boot', 'runtime-pm')
+CASES = ('probe-remove', 'write-allowlist', 'boot-and-park', 'chip-id-and-cancel', 'reg26-params', 'slow-boot', 'runtime-pm', 'sleep-pm')
 MUTANTS = (
     ('allowlist-bypass',
      'if (reg != OIS_REG_ENABLE && reg != OIS_REG_MODE)\n\t\treturn -EACCES;',

@@ -76,6 +76,11 @@ module_param_cb(imx766_4cell, &imx766_4cell_ops, &imx766_4cell, 0644);
 MODULE_PARM_DESC(imx766_4cell,
 	"Sensor format reported to the camera HAL: 0 Bayer, 1 quad Bayer for software remosaic, 2 quad Bayer remosaiced on the sensor");
 
+static bool imx766_custom2_pdaf = true;
+module_param(imx766_custom2_pdaf, bool, 0644);
+MODULE_PARM_DESC(imx766_custom2_pdaf,
+	"Expose IMX766 PDAF info and capacity for 60fps CUSTOM2 mode");
+
 static DEFINE_SPINLOCK(imgsensor_drv_lock);
 
 static struct imgsensor_info_struct imgsensor_info = {
@@ -307,6 +312,7 @@ static const struct SET_PD_BLOCK_INFO_T imgsensor_pd_info = {
 	.iMirrorFlip = IMAGE_NORMAL,
 	.i4Crop = {
 		[MSDK_SCENARIO_ID_VIDEO_PREVIEW] = {0, 384},
+		[MSDK_SCENARIO_ID_CUSTOM2] = {0, 192},
 	},
 };
 
@@ -6105,6 +6111,10 @@ static kal_uint32 feature_control(MSDK_SENSOR_FEATURE_ENUM feature_id,
 		case MSDK_SCENARIO_ID_VIDEO_PREVIEW:
 			memcpy(PDAFinfo, &imgsensor_pd_info, sizeof(*PDAFinfo));
 			break;
+		case MSDK_SCENARIO_ID_CUSTOM2:
+			if (READ_ONCE(imx766_custom2_pdaf))
+				memcpy(PDAFinfo, &imgsensor_pd_info, sizeof(*PDAFinfo));
+			break;
 		default:
 			break;
 		}
@@ -6124,6 +6134,10 @@ static kal_uint32 feature_control(MSDK_SENSOR_FEATURE_ENUM feature_id,
 			break;
 		case MSDK_SCENARIO_ID_CAMERA_PREVIEW:
 			*(MUINT32 *)(uintptr_t)(*(feature_data+1)) = 1;
+			break;
+		case MSDK_SCENARIO_ID_CUSTOM2:
+			*(MUINT32 *)(uintptr_t)(*(feature_data+1)) =
+				READ_ONCE(imx766_custom2_pdaf) ? 1 : 0;
 			break;
 		default:
 			*(MUINT32 *)(uintptr_t)(*(feature_data+1)) = 0;

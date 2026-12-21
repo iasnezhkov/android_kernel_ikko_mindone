@@ -8,10 +8,13 @@
 
 #include <uapi/drm/panfrost_drm.h>
 #include <drm/gpu_scheduler.h>
+#include "panfrost_uapi_ext.h"
 
+struct drm_file;
 struct panfrost_device;
 struct panfrost_gem_object;
 struct panfrost_file_priv;
+struct panfrost_jm_ctx;
 
 struct panfrost_job {
 	struct drm_sched_job base;
@@ -20,6 +23,7 @@ struct panfrost_job {
 
 	struct panfrost_device *pfdev;
 	struct panfrost_mmu *mmu;
+	struct panfrost_jm_ctx *jm_ctx;
 
 	struct dma_fence *done_fence;
 
@@ -43,6 +47,12 @@ int panfrost_job_init(struct panfrost_device *pfdev);
 void panfrost_job_fini(struct panfrost_device *pfdev);
 int panfrost_job_open(struct panfrost_file_priv *panfrost_priv);
 void panfrost_job_close(struct panfrost_file_priv *panfrost_priv);
+int panfrost_jm_ctx_create(struct drm_file *file,
+			   struct drm_panfrost_jm_ctx_create *args);
+int panfrost_jm_ctx_destroy(struct drm_file *file, u32 handle);
+struct panfrost_jm_ctx *panfrost_jm_ctx_from_handle(struct drm_file *file,
+						    u32 handle);
+void panfrost_jm_ctx_put(struct panfrost_jm_ctx *jm_ctx);
 int panfrost_job_get_slot(struct panfrost_job *job);
 int panfrost_job_push(struct panfrost_job *job);
 void panfrost_job_put(struct panfrost_job *job);

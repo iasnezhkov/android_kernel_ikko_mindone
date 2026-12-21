@@ -20,15 +20,16 @@
 #include "mindone_cam_v4l2.h"
 
 #define SENINF_MUX_CAMA_DEFAULT		0
-#define SENINF_MUX_CAMSV2_DEFAULT	2
-#define SENINF_MUX_CAMSV3_DEFAULT	3
-#define SENINF_SRC_PORT_DEFAULT		0
+#define SENINF_MUX_CAMSV2_DEFAULT	5
+#define SENINF_MUX_CAMSV3_DEFAULT	6
+#define SENINF_CSI_PORT_DEFAULT		1
+#define SENINF_SRC_PORT_DEFAULT		2
 #define SENINF_MAX_CAM_MUX		13
 #define SENINF_MAX_SRC_PORT		6
 #define SENINF_ANA_MAX_PORT		3
 #define SENINF_OPP_RATE_CAMSV_HZ	392000000UL
 #define SENINF_OPP_RATE_CAMA_HZ		624000000UL
-#define SENINF_DPHY_SETTLE_DEF		0x27U
+#define SENINF_DPHY_SETTLE_DEF		0x20U
 #define SENINF_DPHY_4LANE_SEL		0x80403102U
 #define SENINF_DPHY_4LANE_EN		0x00000f01U
 #define SENINF_ANA_LANE_PWR_MASK	0x003f0000U
@@ -48,6 +49,7 @@ struct mtk_seninf_isp6s {
 	unsigned int stream_count;
 	bool opp_enabled;
 	bool phy_powered;
+	u32 csi_port;
 	u32 src_port;
 	u32 cama_mux_id;
 	u32 raw_mux_id;
@@ -75,11 +77,14 @@ static inline void __iomem *seninf_port_base(struct mtk_seninf_isp6s *seninf)
 
 static void seninf_phy_power_ctrl(struct mtk_seninf_isp6s *seninf, bool enable)
 {
-	u32 ana_port = min_t(u32, seninf->src_port, SENINF_ANA_MAX_PORT);
+	u32 ana_port = min_t(u32, seninf->csi_port, SENINF_ANA_MAX_PORT);
 	void __iomem *csi_a;
 	void __iomem *csi_b;
 	void __iomem *dphy;
+	void __iomem *phys[2];
 	u32 val;
+	u32 settle;
+	int i;
 
 	if (!seninf->ana_base)
 		return;
@@ -87,14 +92,18 @@ static void seninf_phy_power_ctrl(struct mtk_seninf_isp6s *seninf, bool enable)
 	csi_a = seninf->ana_base + ana_port * MIPI_RX_ANA_PORT_STRIDE + MIPI_RX_ANA_CSI_A_OFF;
 	csi_b = seninf->ana_base + ana_port * MIPI_RX_ANA_PORT_STRIDE + MIPI_RX_ANA_CSI_B_OFF;
 	dphy = seninf->ana_base + ana_port * MIPI_RX_ANA_PORT_STRIDE + MIPI_RX_ANA_DPHY_OFF;
+	phys[0] = csi_a;
+	phys[1] = csi_b;
 
-	val = readl(csi_a + MIPI_RX_ANA20_CSI);
-	val &= ~SENINF_ANA_LANE_PWR_MASK;
-	writel(val, csi_a + MIPI_RX_ANA20_CSI);
+	for (i = 0; i < 2; i++) {
+		val = readl(phys[i] + MIPI_RX_ANA20_CSI);
+		val &= ~SENINF_ANA_LANE_PWR_MASK;
+		writel(val, phys[i] + MIPI_RX_ANA20_CSI);
 
-	val = readl(csi_a + MIPI_RX_ANA00_CSI);
-	val &= ~(BIT(0) | BIT(1));
-	writel(val, csi_a + MIPI_RX_ANA00_CSI);
+		val = readl(phys[i] + MIPI_RX_ANA00_CSI);
+		val &= ~(BIT(0) | BIT(1));
+		writel(val, phys[i] + MIPI_RX_ANA00_CSI);
+	}
 	usleep_range(200, 250);
 
 	if (!enable) {
@@ -105,36 +114,46 @@ static void seninf_phy_power_ctrl(struct mtk_seninf_isp6s *seninf, bool enable)
 		return;
 	}
 
-	val = readl(csi_a + MIPI_RX_ANA00_CSI);
-	val |= BIT(0);
-	writel(val, csi_a + MIPI_RX_ANA00_CSI);
+	for (i = 0; i < 2; i++) {
+		val = readl(phys[i] + MIPI_RX_ANA00_CSI) | BIT(0);
+		writel(val, phys[i] + MIPI_RX_ANA00_CSI);
+	}
 	usleep_range(30, 50);
 
-	val |= BIT(1);
-	writel(val, csi_a + MIPI_RX_ANA00_CSI);
+	for (i = 0; i < 2; i++) {
+		val = readl(phys[i] + MIPI_RX_ANA00_CSI) | BIT(1);
+		writel(val, phys[i] + MIPI_RX_ANA00_CSI);
+	}
 	usleep_range(1, 5);
 
-	val = readl(csi_a + MIPI_RX_ANA20_CSI);
-	val |= SENINF_ANA_LANE_PWR_MASK;
-	writel(val, csi_a + MIPI_RX_ANA20_CSI);
+	for (i = 0; i < 2; i++) {
+		val = readl(phys[i] + MIPI_RX_ANA20_CSI) | SENINF_ANA_LANE_PWR_MASK;
+		writel(val, phys[i] + MIPI_RX_ANA20_CSI);
+	}
 	usleep_range(1, 5);
 
-	writel((readl(csi_a + MIPI_RX_ANA08_CSI) & ~0x1f1fU) | 0x1010U,
-	       csi_a + MIPI_RX_ANA08_CSI);
-	writel((readl(csi_a + MIPI_RX_ANA0C_CSI) & ~0x1f1fU) | 0x1010U,
-	       csi_a + MIPI_RX_ANA0C_CSI);
-	writel((readl(csi_a + MIPI_RX_ANA10_CSI) & ~0x1f1fU) | 0x1010U,
-	       csi_a + MIPI_RX_ANA10_CSI);
-	writel((readl(csi_a + MIPI_RX_ANA_F0_CSI) & ~0x30000U) | 0x20000U,
-	       csi_a + MIPI_RX_ANA_F0_CSI);
-	writel((readl(csi_b + MIPI_RX_ANA08_CSI) & ~0x1f1fU) | 0x1010U,
-	       csi_b + MIPI_RX_ANA08_CSI);
-	writel((readl(csi_b + MIPI_RX_ANA0C_CSI) & ~0x1f1fU) | 0x1010U,
-	       csi_b + MIPI_RX_ANA0C_CSI);
-	writel((readl(csi_b + MIPI_RX_ANA10_CSI) & ~0x1f1fU) | 0x1010U,
-	       csi_b + MIPI_RX_ANA10_CSI);
-	writel((readl(csi_b + MIPI_RX_ANA_F0_CSI) & ~0x30000U) | 0x20000U,
-	       csi_b + MIPI_RX_ANA_F0_CSI);
+	for (i = 0; i < 2; i++) {
+		writel((readl(phys[i] + MIPI_RX_ANA04_CSI) & ~0x00070f77U) | 0x00020844U,
+		       phys[i] + MIPI_RX_ANA04_CSI);
+		writel((readl(phys[i] + MIPI_RX_ANA08_CSI) & ~0x77031f1fU) | 0x44001010U,
+		       phys[i] + MIPI_RX_ANA08_CSI);
+		writel((readl(phys[i] + MIPI_RX_ANA0C_CSI) & ~0x1f1fU) | 0x1010U,
+		       phys[i] + MIPI_RX_ANA0C_CSI);
+		writel((readl(phys[i] + MIPI_RX_ANA10_CSI) & ~0x1f1fU) | 0x1010U,
+		       phys[i] + MIPI_RX_ANA10_CSI);
+		writel((readl(phys[i] + MIPI_RX_ANA14_CSI) & ~0xff7fU) | 0x0077U,
+		       phys[i] + MIPI_RX_ANA14_CSI);
+		writel((readl(phys[i] + MIPI_RX_ANA18_CSI) & ~0x3f00003fU) | 0x09U,
+		       phys[i] + MIPI_RX_ANA18_CSI);
+		writel(readl(phys[i] + MIPI_RX_ANA1C_CSI) & ~0x3f000000U,
+		       phys[i] + MIPI_RX_ANA1C_CSI);
+		writel((readl(phys[i] + MIPI_RX_ANA24_CSI) & 0x0000ffffU) | 0x30030000U,
+		       phys[i] + MIPI_RX_ANA24_CSI);
+		writel((readl(phys[i] + MIPI_RX_ANA_F0_CSI) & ~0x30000U) | 0x20000U,
+		       phys[i] + MIPI_RX_ANA_F0_CSI);
+		writel(readl(phys[i] + MIPI_RX_ANA00_CSI) & ~(BIT(21) | BIT(22)),
+		       phys[i] + MIPI_RX_ANA00_CSI);
+	}
 
 	val = readl(csi_a + MIPI_RX_ANA00_CSI);
 	val &= ~(BIT(20) | 0x7000U);
@@ -151,21 +170,30 @@ static void seninf_phy_power_ctrl(struct mtk_seninf_isp6s *seninf, bool enable)
 	writel((readl(csi_b + MIPI_RX_ANA14_CSI) & ~0xff7fU) | 0x0047U,
 	       csi_b + MIPI_RX_ANA14_CSI);
 
-	val = SENINF_DPHY_SETTLE_DEF << 16;
-	writel((readl(dphy + MIPI_RX_DPHY_SETTLE_0) & ~0x00ff0000U) | val,
+	writel(readl(dphy + MIPI_RX_DPHY_TRAIL_0) & ~0x00ff0000U,
+	       dphy + MIPI_RX_DPHY_TRAIL_0);
+	writel(readl(dphy + MIPI_RX_DPHY_TRAIL_1) & ~0x00ff0000U,
+	       dphy + MIPI_RX_DPHY_TRAIL_1);
+
+	settle = (SENINF_DPHY_SETTLE_DEF << 16) | 0x1702U;
+	writel((readl(dphy + MIPI_RX_DPHY_SETTLE_0) & ~0x00ffffffU) | settle,
 	       dphy + MIPI_RX_DPHY_SETTLE_0);
-	writel((readl(dphy + MIPI_RX_DPHY_SETTLE_1) & ~0x00ff0000U) | val,
+	writel((readl(dphy + MIPI_RX_DPHY_SETTLE_1) & ~0x00ffffffU) | settle,
 	       dphy + MIPI_RX_DPHY_SETTLE_1);
-	writel((readl(dphy + MIPI_RX_DPHY_SETTLE_2) & ~0x00ff0000U) | val,
+	writel((readl(dphy + MIPI_RX_DPHY_SETTLE_2) & ~0x00ffffffU) | settle,
 	       dphy + MIPI_RX_DPHY_SETTLE_2);
-	writel((readl(dphy + MIPI_RX_DPHY_SETTLE_3) & ~0x00ff0000U) | val,
+	writel((readl(dphy + MIPI_RX_DPHY_SETTLE_3) & ~0x00ffffffU) | settle,
 	       dphy + MIPI_RX_DPHY_SETTLE_3);
 
-	writel(SENINF_DPHY_4LANE_SEL, dphy + MIPI_RX_DPHY_LANE_SEL);
+	val = readl(dphy + MIPI_RX_DPHY_LANE_SEL);
+	val = (val & ~0x80777707U) | SENINF_DPHY_4LANE_SEL;
+	writel(val, dphy + MIPI_RX_DPHY_LANE_SEL);
 	val = readl(dphy + MIPI_RX_DPHY_LANE_EN);
 	val &= ~BIT(1);
 	val |= SENINF_DPHY_4LANE_EN;
 	writel(val, dphy + MIPI_RX_DPHY_LANE_EN);
+	writel(readl(dphy + MIPI_RX_DPHY_LANE_SEL) | BIT(31),
+	       dphy + MIPI_RX_DPHY_LANE_SEL);
 	seninf->phy_powered = true;
 }
 
@@ -292,13 +320,17 @@ static void seninf_apply_routes_locked(struct mtk_seninf_isp6s *seninf)
 	opp_rate = seninf->route_cama ? SENINF_OPP_RATE_CAMA_HZ : SENINF_OPP_RATE_CAMSV_HZ;
 	seninf_update_opp_voltage_locked(seninf, opp_rate);
 
+	val = readl(seninf->base + SENINF_TOP_PHY_CTL_CSI0 + seninf->csi_port * 4U);
+	val = (val & ~0x303U) | BIT(0);
+	writel(val, seninf->base + SENINF_TOP_PHY_CTL_CSI0 + seninf->csi_port * 4U);
+
 	if (!seninf->phy_powered)
 		seninf_phy_power_ctrl(seninf, true);
 
 	seninf_query_sensor_vc_dt(seninf, &raw_vc, &raw_dt, &pdaf_vc, &pdaf_dt, &has_pdaf);
 
 	writel(0xffffffffU, pbase + SENINF_CRC_ECC_ERR);
-	writel(0xffffffffU, pbase + SENINF_REG_MUX_IRQ_STATUS);
+	writel(0xffffffffU, seninf->base + SENINF_REG_MUX_IRQ_STATUS);
 	writel(0xffffffffU, seninf->base + SENINF_CAM_MUX_IRQ_STATUS);
 
 	writel(readl(pbase + SENINF_REG_CSI2_DGB_CTRL) | BIT(17),
@@ -312,6 +344,8 @@ static void seninf_apply_routes_locked(struct mtk_seninf_isp6s *seninf)
 
 	val = BIT(0) | BIT(4) | ((raw_vc & 0x03U) << 8) | ((raw_dt & 0x3fU) << 16);
 	writel(val, pbase + SENINF_REG_CSI2_S0_DI_CTRL);
+	writel(readl(pbase + SENINF_REG_CSI2_S0_CH_CTRL) | BIT(8),
+	       pbase + SENINF_REG_CSI2_S0_CH_CTRL);
 	if (seninf->route_pdaf && has_pdaf && !seninf->route_cama) {
 		val = BIT(0) | BIT(4) | ((pdaf_vc & 0x03U) << 8) | ((pdaf_dt & 0x3fU) << 16);
 		writel(val, pbase + SENINF_REG_CSI2_S1_DI_CTRL);
@@ -326,39 +360,55 @@ static void seninf_apply_routes_locked(struct mtk_seninf_isp6s *seninf)
 	writel(readl(pbase + SENINF_REG_CSI2_CTRL) | BIT(0), pbase + SENINF_REG_CSI2_CTRL);
 	writel(readl(pbase + SENINF_REG_CTRL) | BIT(0), pbase + SENINF_REG_CTRL);
 
-	seninf_set_top_mux(seninf, seninf->src_port, seninf->src_port);
-	val = (readl(pbase + SENINF_REG_MUX_CTRL_1) & ~0x30fU) | 0x8U;
-	writel(val, pbase + SENINF_REG_MUX_CTRL_1);
-	writel(readl(pbase + SENINF_REG_MUX_CTRL_2) & ~0x30000U, pbase + SENINF_REG_MUX_CTRL_2);
-	val = readl(pbase + SENINF_REG_MUX_CTRL_0);
-	writel(val | 0x6U, pbase + SENINF_REG_MUX_CTRL_0);
-	writel((val & ~0x6U) | BIT(0), pbase + SENINF_REG_MUX_CTRL_0);
+	seninf_set_top_mux(seninf, 0U, seninf->src_port);
+	val = (readl(seninf->base + SENINF_REG_MUX_CTRL_1) & ~0x30fU) | 0x108U;
+	writel(val, seninf->base + SENINF_REG_MUX_CTRL_1);
+	writel(readl(seninf->base + SENINF_REG_MUX_CTRL_2) & ~0x30000U,
+	       seninf->base + SENINF_REG_MUX_CTRL_2);
+	val = readl(seninf->base + SENINF_REG_MUX_CTRL_0);
+	writel(val | 0x6U, seninf->base + SENINF_REG_MUX_CTRL_0);
+	writel((val & ~0x6U) | BIT(0), seninf->base + SENINF_REG_MUX_CTRL_0);
+
+	if (seninf->route_pdaf && has_pdaf && !seninf->route_cama) {
+		writel(0xffffffffU, seninf->base + SENINF_REG_MUX1_IRQ_STATUS);
+		seninf_set_top_mux(seninf, 1U, seninf->src_port);
+		val = (readl(seninf->base + SENINF_REG_MUX1_CTRL_1) & ~0x30fU) | 0x109U;
+		writel(val, seninf->base + SENINF_REG_MUX1_CTRL_1);
+		writel(readl(seninf->base + SENINF_REG_MUX1_CTRL_2) & ~0x30000U,
+		       seninf->base + SENINF_REG_MUX1_CTRL_2);
+		val = readl(seninf->base + SENINF_REG_MUX1_CTRL_0);
+		writel(val | 0x6U, seninf->base + SENINF_REG_MUX1_CTRL_0);
+		writel((val & ~0x6U) | BIT(0), seninf->base + SENINF_REG_MUX1_CTRL_0);
+	} else {
+		writel(readl(seninf->base + SENINF_REG_MUX1_CTRL_0) & ~BIT(0),
+		       seninf->base + SENINF_REG_MUX1_CTRL_0);
+	}
 
 	if (seninf->route_cama) {
-		seninf_program_cam_mux(seninf, seninf->raw_mux_id, seninf->src_port,
+		seninf_program_cam_mux(seninf, seninf->raw_mux_id, 0U,
 				       0, 0, 0, 0, false);
-		seninf_program_cam_mux(seninf, seninf->pdaf_mux_id, seninf->src_port,
+		seninf_program_cam_mux(seninf, seninf->pdaf_mux_id, 0U,
 				       0, 0, 0, 0, false);
-		seninf_program_cam_mux(seninf, seninf->cama_mux_id, seninf->src_port,
+		seninf_program_cam_mux(seninf, seninf->cama_mux_id, 0U,
 				       raw_vc, raw_dt, seninf->cama_w, seninf->cama_h, true);
 		return;
 	}
 
-	seninf_program_cam_mux(seninf, seninf->cama_mux_id, seninf->src_port,
+	seninf_program_cam_mux(seninf, seninf->cama_mux_id, 0U,
 			       0, 0, 0, 0, false);
 	if (seninf->route_raw) {
-		seninf_program_cam_mux(seninf, seninf->raw_mux_id, seninf->src_port,
+		seninf_program_cam_mux(seninf, seninf->raw_mux_id, 0U,
 				       raw_vc, raw_dt, seninf->raw_w, seninf->raw_h, true);
 	} else {
-		seninf_program_cam_mux(seninf, seninf->raw_mux_id, seninf->src_port,
+		seninf_program_cam_mux(seninf, seninf->raw_mux_id, 0U,
 				       0, 0, 0, 0, false);
 	}
 
 	if (seninf->route_pdaf && has_pdaf) {
-		seninf_program_cam_mux(seninf, seninf->pdaf_mux_id, seninf->src_port,
+		seninf_program_cam_mux(seninf, seninf->pdaf_mux_id, 1U,
 				       pdaf_vc, pdaf_dt, seninf->pdaf_w, seninf->pdaf_h, true);
 	} else {
-		seninf_program_cam_mux(seninf, seninf->pdaf_mux_id, seninf->src_port,
+		seninf_program_cam_mux(seninf, seninf->pdaf_mux_id, 0U,
 				       0, 0, 0, 0, false);
 	}
 }
@@ -367,15 +417,20 @@ static void seninf_disable_hw_locked(struct mtk_seninf_isp6s *seninf)
 {
 	void __iomem *pbase = seninf_port_base(seninf);
 
-	seninf_program_cam_mux(seninf, seninf->cama_mux_id, seninf->src_port,
+	seninf_program_cam_mux(seninf, seninf->cama_mux_id, 0U,
 			       0, 0, 0, 0, false);
-	seninf_program_cam_mux(seninf, seninf->raw_mux_id, seninf->src_port,
+	seninf_program_cam_mux(seninf, seninf->raw_mux_id, 0U,
 			       0, 0, 0, 0, false);
-	seninf_program_cam_mux(seninf, seninf->pdaf_mux_id, seninf->src_port,
+	seninf_program_cam_mux(seninf, seninf->pdaf_mux_id, 0U,
 			       0, 0, 0, 0, false);
-	writel(readl(pbase + SENINF_REG_MUX_CTRL_0) & ~BIT(0), pbase + SENINF_REG_MUX_CTRL_0);
+	writel(readl(seninf->base + SENINF_REG_MUX_CTRL_0) & ~BIT(0),
+	       seninf->base + SENINF_REG_MUX_CTRL_0);
+	writel(readl(seninf->base + SENINF_REG_MUX1_CTRL_0) & ~BIT(0),
+	       seninf->base + SENINF_REG_MUX1_CTRL_0);
 	writel(0, pbase + SENINF_REG_CSI2_S0_DI_CTRL);
 	writel(0, pbase + SENINF_REG_CSI2_S1_DI_CTRL);
+	writel(readl(pbase + SENINF_REG_CSI2_S1_CH_CTRL) & ~BIT(9),
+	       pbase + SENINF_REG_CSI2_S1_CH_CTRL);
 	writel(0, pbase + SENINF_REG_CSI2_EN);
 	writel(readl(pbase + SENINF_REG_CSI2_CTRL) & ~BIT(0), pbase + SENINF_REG_CSI2_CTRL);
 	writel(readl(pbase + SENINF_REG_CTRL) & ~BIT(0), pbase + SENINF_REG_CTRL);
@@ -601,7 +656,7 @@ static ssize_t mux_status_show(struct device *dev, struct device_attribute *attr
 				seninf->raw_mux_id * 0x10U);
 		chk_pdaf = readl(seninf->base + SENINF_CAM_MUX0_CHK_RES +
 				 seninf->pdaf_mux_id * 0x10U);
-		mux_sz = readl(seninf_port_base(seninf) + SENINF_REG_MUX_SIZE);
+		mux_sz = readl(seninf->base + SENINF_REG_MUX_SIZE);
 		pm_runtime_put(dev);
 	}
 	mutex_unlock(&seninf->lock);
@@ -678,15 +733,18 @@ static int mtk_seninf_isp6s_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	seninf->dev = &pdev->dev;
+	seninf->csi_port = SENINF_CSI_PORT_DEFAULT;
 	seninf->src_port = SENINF_SRC_PORT_DEFAULT;
 	seninf->cama_mux_id = SENINF_MUX_CAMA_DEFAULT;
 	seninf->raw_mux_id = SENINF_MUX_CAMSV2_DEFAULT;
 	seninf->pdaf_mux_id = SENINF_MUX_CAMSV3_DEFAULT;
+	of_property_read_u32(pdev->dev.of_node, "mediatek,csi-port", &seninf->csi_port);
 	of_property_read_u32(pdev->dev.of_node, "mediatek,seninf-port", &seninf->src_port);
 	of_property_read_u32(pdev->dev.of_node, "mediatek,cama-mux-id", &seninf->cama_mux_id);
 	of_property_read_u32(pdev->dev.of_node, "mediatek,raw-mux-id", &seninf->raw_mux_id);
 	of_property_read_u32(pdev->dev.of_node, "mediatek,pdaf-mux-id", &seninf->pdaf_mux_id);
-	if (seninf->src_port >= SENINF_MAX_SRC_PORT ||
+	if (seninf->csi_port > SENINF_ANA_MAX_PORT ||
+	    seninf->src_port >= SENINF_MAX_SRC_PORT ||
 	    seninf->cama_mux_id >= SENINF_MAX_CAM_MUX ||
 	    seninf->raw_mux_id >= SENINF_MAX_CAM_MUX ||
 	    seninf->pdaf_mux_id >= SENINF_MAX_CAM_MUX)

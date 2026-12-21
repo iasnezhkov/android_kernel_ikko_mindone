@@ -516,8 +516,15 @@ generic_pm_domain *scpsys_add_one_domain(struct scpsys *scpsys, struct device_no
 	pd->scpsys = scpsys;
 
 	if (MTK_SCPD_CAPS(pd, MTK_SCPD_DOMAIN_SUPPLY)) {
-		dev_err(scpsys->dev, "%pOF: domain supplies are not supported\n", node);
-		return ERR_PTR(-EOPNOTSUPP);
+		pd->supply = devm_of_regulator_get_optional(scpsys->dev, node, "domain");
+		if (IS_ERR(pd->supply)) {
+			if (PTR_ERR(pd->supply) == -ENODEV)
+				pd->supply = NULL;
+			else
+				return dev_err_cast_probe(scpsys->dev, pd->supply,
+							  "%pOF: failed to get power supply.\n",
+							  node);
+		}
 	}
 
 	num_clks = of_clk_get_parent_count(node);

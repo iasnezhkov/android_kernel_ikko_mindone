@@ -33,6 +33,22 @@ def main():
         raise ValueError("Resume must throttle imix_r retry under the cache lock")
     if "kthread_run(dlpt_notify_handler," not in function(source, "dlpt_notify_init"):
         raise ValueError("Periodic handler is no longer launched as a kthread")
+    if "try_module_get(THIS_MODULE)" not in function(source, "dlpt_notify_init") or \
+       "module_put(THIS_MODULE);" not in function(source, "dlpt_notify_init"):
+        raise ValueError("dlpt_notify_init missing try_module_get/module_put around register_low_battery_notify")
+    if "(!dlpt.tag || dlpt.tag->bootmode != 8)" not in function(source, "dlpt_check_power_off"):
+        raise ValueError("dlpt_check_power_off missing NULL guard on dlpt.tag")
+    if "power_supply_put(psy);" not in function(source, "dlpt_get_uisoc"):
+        raise ValueError("dlpt_get_uisoc leaks power_supply reference")
+    build_bazel = (tree / "mindone/modules/BUILD.bazel").read_text()
+    dlpt_rule = build_bazel[build_bazel.index('name = "mtk_dynamic_loading_throttling"'):build_bazel.index('name = "mtk_emi"')]
+    if '"CONFIG_MTK_LOW_BATTERY_POWER_THROTTLING=1"' not in dlpt_rule:
+        raise ValueError("mtk_dynamic_loading_throttling missing CONFIG_MTK_LOW_BATTERY_POWER_THROTTLING=1 in BUILD.bazel")
+    md_pt = (tree / "mindone/modules/mtk_md_power_throttling/mtk_md_power_throttling.c").read_text()
+    if "try_module_get(THIS_MODULE)" not in md_pt or \
+       "module_put(THIS_MODULE);" not in md_pt or \
+       "register_battery_oc_notify(NULL, BATTERY_OC_PRIO_MD);" not in md_pt:
+        raise ValueError("mtk_md_power_throttling missing teardown/refcount protection")
     symbols = ("update_dlpt_imix_r", "retry_dlpt_imix_r", "dlpt_notify_handler", "dlpt_timer_func", "dlpt_resume")
     constants = "".join(define(source, n) for n in
                         ("DLPT_NOTIFY_FAST_UISOC", "DLPT_IMIX_R_RETRY_INTERVAL", "IMAX_MAX_VALUE"))

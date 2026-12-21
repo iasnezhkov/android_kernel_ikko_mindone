@@ -544,7 +544,7 @@ static void case_irq_and_fbc_lifecycle(void)
 	assert(isp6s_start_streaming(&isp->raw_node.queue, 2) == 0);
 	assert(isp->raw_node.hw_active && isp->raw_node.irq_enabled);
 	assert(psim.irqs[0].enabled == 1);
-	assert(readl(psim.camsv2_mem + CAMSV_REG_FBC_IMGO_CTL1) == 0);
+	assert(readl(psim.camsv2_mem + CAMSV_REG_FBC_IMGO_CTL1) == CAMSV_FBC_ENABLE);
 	assert(readl(psim.camsv2_mem + CAMSV_REG_INT_EN) == CAMSV_INT_CAPTURE_MASK);
 
 	isp6s_stop_streaming(&isp->raw_node.queue);

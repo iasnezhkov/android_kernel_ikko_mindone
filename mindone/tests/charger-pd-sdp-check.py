@@ -120,9 +120,17 @@ struct sw_jeita_data {
 	int cv;
 	bool charging;
 };
+enum {
+	SC_IGNORE = 0,
+	SC_KEEP = 1,
+	SC_DISABLE = 2,
+	SC_REDUCE = 3,
+};
 struct smart_charging_data {
 	int current_limit;
 	int sc_ibat;
+	int solution;
+	bool disable_in_this_plug;
 };
 struct charger_custom_data {
 	int usb_charger_current;
@@ -333,7 +341,57 @@ int main(void)
 	assert(info.chg_data[CHG1_SETTING].input_current_limit == 2000000);
 	assert(info.chg_data[CHG1_SETTING].charging_current_limit == 2000000);
 
-	puts("PASS charger-pd-sdp 8 cases");
+	init_info(&info);
+	info.pd_type = MTK_PD_CONNECT_PE_READY_SNK;
+	info.chg_data[CHG2_SETTING].thermal_charging_current_limit = 0;
+	is_basic = select_charging_current_limit(&info, &info.setting);
+	assert(!is_basic);
+	assert(g_last_pdc_setting.charging_current_limit2 == 0);
+
+	init_info(&info);
+	info.pd_type = MTK_PD_CONNECT_PE_READY_SNK;
+	g_bat_temp = 140;
+	is_basic = select_charging_current_limit(&info, &info.setting);
+	assert(!is_basic);
+	assert(info.chg_data[CHG2_SETTING].charging_current_limit == 0);
+	assert(g_last_pdc_setting.charging_current_limit2 == 0);
+
+	init_info(&info);
+	info.pd_type = MTK_PD_CONNECT_PE_READY_SNK;
+	g_bat_temp = 400;
+	is_basic = select_charging_current_limit(&info, &info.setting);
+	assert(!is_basic);
+	assert(info.chg_data[CHG2_SETTING].charging_current_limit == 0);
+	assert(g_last_pdc_setting.charging_current_limit2 == 0);
+
+	init_info(&info);
+	info.pd_type = MTK_PD_CONNECT_PE_READY_SNK;
+	info.bat_psy = NULL;
+	is_basic = select_charging_current_limit(&info, &info.setting);
+	assert(!is_basic);
+	assert(g_last_pdc_setting.charging_current_limit2 == 0);
+
+	init_info(&info);
+	info.pd_type = MTK_PD_CONNECT_PE_READY_SNK;
+	info.enable_sw_jeita = true;
+	info.sw_jeita.sm = TEMP_T1_TO_T2;
+	is_basic = select_charging_current_limit(&info, &info.setting);
+	assert(!is_basic);
+	assert(g_last_pdc_setting.charging_current_limit2 == 0);
+
+	init_info(&info);
+	info.chr_type = POWER_SUPPLY_TYPE_USB_DCP;
+	info.pd_type = MTK_PD_CONNECT_TYPEC_ONLY_SNK;
+	g_pdc_ready = ALG_NOT_READY;
+	g_rp_level = 3000;
+	info.sc.solution = SC_REDUCE;
+	info.sc.sc_ibat = 1100000;
+	is_basic = select_charging_current_limit(&info, &info.setting);
+	assert(is_basic);
+	assert(info.chg_data[CHG1_SETTING].input_current_limit == 3000000);
+	assert(info.chg_data[CHG1_SETTING].charging_current_limit == 1100000);
+
+	puts("PASS charger-pd-sdp 14 cases");
 	return 0;
 }
 '''
@@ -393,6 +451,8 @@ def main():
             ('drop-pd-branch', 'if (is_pd_ready(info)) {', 'if (0 && is_pd_ready(info)) {'),
             ('force-pd-on-water', 'if (info->water_detected) {', 'if (0 && info->water_detected) {'),
             ('skip-pd30', 'case MTK_PD_CONNECT_PE_READY_SNK_PD30:', 'case -999:'),
+            ('skip-cold-hot-chg2-clamp', 'if (info->config == DUAL_CHARGERS_IN_SERIES &&\n\t\t\t    (battery_ntc < 150 || battery_ntc >= 400)) {', 'if (0 && (battery_ntc < 150 || battery_ntc >= 400)) {'),
+            ('skip-pdata2-propagation', 'if (pdata2->charging_current_limit >= 0) {', 'if (0 && pdata2->charging_current_limit >= 0) {'),
         )
         for name, old, new in mutants:
             assert basic.count(old) == 1, name

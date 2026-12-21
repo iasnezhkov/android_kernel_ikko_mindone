@@ -226,20 +226,22 @@ static void case_mux_routing(void)
 	assert(seninf->stream_count == 1 && ssim.sensor_streaming == 1 && ssim.clk_enabled == 1);
 	assert(ssim.last_opp_freq == SENINF_OPP_RATE_CAMSV_HZ && ssim.vcore.uv == 650000);
 
+	void __iomem *pbase = seninf_port_base(seninf);
 	u32 en = readl(seninf->base + SENINF_CAM_MUX_EN);
 	u32 ctrl0 = readl(seninf->base + SENINF_CAM_MUX_CTRL_0);
-	u32 opt2 = readl(seninf->base + SENINF_CAM_MUX0_OPT + 2 * 4);
-	u32 opt3 = readl(seninf->base + SENINF_CAM_MUX0_OPT + 3 * 4);
-	u32 s0 = readl(seninf->base + SENINF_REG_CSI2_S0_DI_CTRL);
-	u32 s1 = readl(seninf->base + SENINF_REG_CSI2_S1_DI_CTRL);
+	u32 ctrl1 = readl(seninf->base + SENINF_CAM_MUX_CTRL_1);
+	u32 opt5 = readl(seninf->base + SENINF_CAM_MUX0_OPT + 5 * 4);
+	u32 opt6 = readl(seninf->base + SENINF_CAM_MUX0_OPT + 6 * 4);
+	u32 s0 = readl(pbase + SENINF_REG_CSI2_S0_DI_CTRL);
+	u32 s1 = readl(pbase + SENINF_REG_CSI2_S1_DI_CTRL);
 	assert((en & BIT(0)) == 0);
-	assert((en & BIT(2)) != 0);
-	assert((en & BIT(3)) != 0);
+	assert((en & BIT(5)) != 0);
+	assert((en & BIT(6)) != 0);
 	assert((ctrl0 & 0x0fU) == 0x0fU);
-	assert(((ctrl0 >> 16) & 0x0fU) == 0U);
-	assert(((ctrl0 >> 24) & 0x0fU) == 0U);
-	assert(((opt2 >> 16) & 0x3fU) == MINDONE_CSI2_DT_RAW10);
-	assert(((opt3 >> 16) & 0x3fU) == MINDONE_CSI2_DT_PDAF);
+	assert(((ctrl1 >> 8) & 0x0fU) == 0U);
+	assert(((ctrl1 >> 16) & 0x0fU) == 1U);
+	assert(((opt5 >> 16) & 0x3fU) == MINDONE_CSI2_DT_RAW10);
+	assert(((opt6 >> 16) & 0x3fU) == MINDONE_CSI2_DT_PDAF);
 	assert(((s0 >> 16) & 0x3fU) == MINDONE_CSI2_DT_RAW10);
 	assert(((s1 >> 16) & 0x3fU) == MINDONE_CSI2_DT_PDAF);
 
@@ -249,7 +251,7 @@ static void case_mux_routing(void)
 	assert(seninf_command(&seninf->sd, MINDONE_V4L2_CMD_SENINF_ROUTE, &r_cama) == 0);
 	en = readl(seninf->base + SENINF_CAM_MUX_EN);
 	assert(en == BIT(0));
-	assert(readl(seninf->base + SENINF_REG_CSI2_S1_DI_CTRL) == 0);
+	assert(readl(pbase + SENINF_REG_CSI2_S1_DI_CTRL) == 0);
 	assert(ssim.last_opp_freq == SENINF_OPP_RATE_CAMA_HZ && ssim.vcore.uv == 725000);
 
 	assert(seninf_s_stream(&seninf->sd, 0) == 0);
@@ -271,8 +273,10 @@ static void case_dphy_symmetry_and_lifetime(void)
 	struct platform_device pdev;
 	struct v4l2_subdev src_sd;
 	struct mtk_seninf_isp6s *seninf = setup_seninf(&pdev, &src_sd);
-	void __iomem *csi_a = seninf->ana_base + MIPI_RX_ANA_CSI_A_OFF;
-	void __iomem *dphy = seninf->ana_base + MIPI_RX_ANA_DPHY_OFF;
+	void __iomem *ana_port = seninf->ana_base + seninf->csi_port * MIPI_RX_ANA_PORT_STRIDE;
+	void __iomem *csi_a = ana_port + MIPI_RX_ANA_CSI_A_OFF;
+	void __iomem *dphy = ana_port + MIPI_RX_ANA_DPHY_OFF;
+	void __iomem *pbase = seninf_port_base(seninf);
 
 	assert(ssim.link_count == 1);
 	assert((ssim.last_link_flags & (MEDIA_LNK_FL_ENABLED | MEDIA_LNK_FL_IMMUTABLE)) ==
@@ -293,7 +297,7 @@ static void case_dphy_symmetry_and_lifetime(void)
 	assert((readl(csi_a + MIPI_RX_ANA20_CSI) & SENINF_ANA_LANE_PWR_MASK) == 0);
 	assert((readl(dphy + MIPI_RX_DPHY_LANE_EN) & SENINF_DPHY_4LANE_EN) == 0);
 	assert(readl(seninf->base + SENINF_CAM_MUX_EN) == 0);
-	assert(readl(seninf->base + SENINF_REG_CSI2_EN) == 0);
+	assert(readl(pbase + SENINF_REG_CSI2_EN) == 0);
 
 	seninf->ana_base = NULL;
 	seninf_phy_power_ctrl(seninf, true);

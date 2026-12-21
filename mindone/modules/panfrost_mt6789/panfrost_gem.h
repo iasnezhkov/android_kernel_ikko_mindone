@@ -57,6 +57,8 @@ struct panfrost_gem_object {
 		struct mutex lock;
 	} label;
 
+	u32 create_flags;
+
 	bool noexec		:1;
 	bool is_heap		:1;
 
@@ -87,6 +89,9 @@ drm_mm_node_to_panfrost_mapping(struct drm_mm_node *node)
 }
 
 struct drm_gem_object *panfrost_gem_create_object(struct drm_device *dev, size_t size);
+
+struct drm_gem_object *
+panfrost_gem_prime_import(struct drm_device *dev, struct dma_buf *dma_buf);
 
 struct drm_gem_object *
 panfrost_gem_prime_import_sg_table(struct drm_device *dev,

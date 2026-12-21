@@ -70,12 +70,23 @@ struct imgsensor_power_event {
 	const char *pin;
 };
 
-struct device { void *drvdata; };
+struct dev_pm_info { atomic_t usage_count; };
+struct device { void *drvdata; struct dev_pm_info power; };
 struct dev_pm_ops {
+	int (*suspend)(struct device *dev);
+	int (*resume)(struct device *dev);
+	int (*suspend_late)(struct device *dev);
+	int (*resume_early)(struct device *dev);
 	int (*runtime_suspend)(struct device *dev);
 	int (*runtime_resume)(struct device *dev);
 	int (*runtime_idle)(struct device *dev);
 };
+#define SET_SYSTEM_SLEEP_PM_OPS(suspend_fn, resume_fn) \
+	.suspend = suspend_fn, \
+	.resume = resume_fn,
+#define SET_LATE_SYSTEM_SLEEP_PM_OPS(suspend_fn, resume_fn) \
+	.suspend_late = suspend_fn, \
+	.resume_early = resume_fn,
 #define SET_RUNTIME_PM_OPS(suspend_fn, resume_fn, idle_fn) \
 	.runtime_suspend = suspend_fn, \
 	.runtime_resume = resume_fn, \
@@ -326,6 +337,26 @@ static void pm_runtime_set_suspended(struct device *dev)
 {
 	(void)dev;
 	sim.pm_suspended = 1;
+}
+
+static bool pm_runtime_status_suspended(struct device *dev)
+{
+	(void)dev;
+	return sim.pm_suspended != 0;
+}
+
+static int pm_runtime_force_suspend(struct device *dev)
+{
+	(void)dev;
+	sim.pm_suspended = 1;
+	return 0;
+}
+
+static int pm_runtime_force_resume(struct device *dev)
+{
+	(void)dev;
+	sim.pm_suspended = 0;
+	return 0;
 }
 
 static void pm_runtime_enable(struct device *dev)

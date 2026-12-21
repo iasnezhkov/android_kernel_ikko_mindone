@@ -4896,14 +4896,18 @@ unsigned int mtk_dsi_mode_change_index(struct mtk_dsi *dsi,
 	/*Msync 2.0*/
 	struct mtk_drm_private *priv = (mtk_crtc->base).dev->dev_private;
 
-	old_mode = &(mtk_crtc->avail_modes[src_mode_idx]);
-	adjust_mode = &(mtk_crtc->avail_modes[dst_mode_idx]);
-
-	if (adjust_mode == NULL) {
-		DDPINFO("%s %d adjust mode is NULL\n", __func__, __LINE__);
+	if (!mtk_crtc->avail_modes ||
+	    src_mode_idx >= mtk_crtc->avail_modes_num ||
+	    dst_mode_idx >= mtk_crtc->avail_modes_num) {
+		DDPINFO("%s %d invalid mode idx src=%u dst=%u avail=%u\n",
+			__func__, __LINE__, src_mode_idx, dst_mode_idx,
+			mtk_crtc->avail_modes_num);
 		mtk_crtc->mode_change_index = mode_chg_index;
 		return -EINVAL;
 	}
+
+	old_mode = &(mtk_crtc->avail_modes[src_mode_idx]);
+	adjust_mode = &(mtk_crtc->avail_modes[dst_mode_idx]);
 
 	if (panel_ext)
 		cur_panel_params = panel_ext->params;
@@ -8121,7 +8125,8 @@ static void mtk_dsi_dy_fps_cmdq_cb(struct cmdq_cb_data data)
 			__func__, cb_mmclk_req_idx, cb_pixclk,
 			last_mmclk_req_idx);
 
-		if (comp && (comp->id == DDP_COMPONENT_DSI0 ||
+		if (mtk_crtc->enabled && comp &&
+			(comp->id == DDP_COMPONENT_DSI0 ||
 			comp->id == DDP_COMPONENT_DSI1)
 			&& cb_mmclk_req_idx == last_mmclk_req_idx) {
 			mtk_drm_set_mmclk_by_pixclk(&mtk_crtc->base, cb_pixclk, __func__);
@@ -8188,6 +8193,11 @@ static void mtk_dsi_vdo_timing_change(struct mtk_dsi *dsi,
 		return;
 	}
 	mtk_crtc_pkt_create(&handle, &(mtk_crtc->base), client);
+	if (IS_ERR_OR_NULL(handle)) {
+		DDPPR_ERR("%s:%d, pkt create failed\n", __func__, __LINE__);
+		kfree(cb_data);
+		return;
+	}
 
 	if (fps_chg_index & MODE_DSI_CLK) {
 		DDPINFO("%s, change MIPI Clock\n", __func__);
@@ -8262,6 +8272,7 @@ static void mtk_dsi_vdo_timing_change(struct mtk_dsi *dsi,
 
 		if (!comp) {
 			DDPPR_ERR("ddp comp is NULL\n");
+			cmdq_pkt_destroy(handle);
 			kfree(cb_data);
 			return;
 		}
@@ -8300,6 +8311,9 @@ static void mtk_dsi_vdo_timing_change(struct mtk_dsi *dsi,
 			t_vfp = vfp;
 
 		dsi->vm.vfront_porch = vfp;
+		dsi->vfp = t_vfp;
+		if (dsi->slave_dsi)
+			dsi->slave_dsi->vfp = t_vfp;
 		if (is_bdg_supported()) {
 			if (dsi->bdg_mipi_hopping_sta)
 				dsi->vm.vfront_porch = vfp;
@@ -8382,8 +8396,12 @@ static void mtk_dsi_vdo_timing_change(struct mtk_dsi *dsi,
 	index = drm_crtc_index(&mtk_crtc->base);
 	CRTC_MMP_MARK(index, mode_switch, pixclk, cb_data->mmclk_req_idx);
 	if (cmdq_pkt_flush_threaded(handle,
-		mtk_dsi_dy_fps_cmdq_cb, cb_data) < 0)
+		mtk_dsi_dy_fps_cmdq_cb, cb_data) < 0) {
 		DDPPR_ERR("failed to flush dsi_dy_fps\n");
+		cmdq_pkt_destroy(handle);
+		kfree(cb_data);
+		return;
+	}
 	if (is_bdg_supported()) {
 		CRTC_MMP_MARK(index, mode_switch, 3, 0);
 	}
@@ -8720,7 +8738,19 @@ static int mtk_dsi_io_cmd(struct mtk_ddp_comp *comp, struct cmdq_pkt *handle,
 		break;
 	case DSI_VFP_IDLE_MODE:
 	{
+		struct mtk_drm_crtc *crtc = comp->mtk_crtc;
+		bool *applied = (bool *)params;
+		unsigned int cur_vfp = dsi->vm.vfront_porch;
+
+		if (applied)
+			*applied = false;
 		panel_ext = mtk_dsi_get_panel_ext(comp);
+
+		if (!cur_vfp && crtc && crtc->base.state &&
+		    crtc->base.state->adjusted_mode.vsync_start >
+		    crtc->base.state->adjusted_mode.vdisplay)
+			cur_vfp = crtc->base.state->adjusted_mode.vsync_start -
+				  crtc->base.state->adjusted_mode.vdisplay;
 
 		if (panel_ext && panel_ext->params
 			&& panel_ext->params->vfp_low_power)
@@ -8731,8 +8761,14 @@ static int mtk_dsi_io_cmd(struct mtk_ddp_comp *comp, struct cmdq_pkt *handle,
 		else
 			vfp_lp_dyn = vfp_low_power;
 
-		if (vfp_low_power && vfp_lp_dyn) {
-			DDPINFO("vfp_low_power=%d,vfp_lp_dyn=%d\n", vfp_low_power, vfp_lp_dyn);
+		if ((dsi->mipi_hopping_sta || (is_bdg_supported() && dsi->bdg_mipi_hopping_sta))
+			&& panel_ext && panel_ext->params && panel_ext->params->dyn.vfp)
+			cur_vfp = panel_ext->params->dyn.vfp;
+
+		if (vfp_low_power && vfp_lp_dyn && cur_vfp &&
+		    vfp_lp_dyn > cur_vfp) {
+			DDPINFO("vfp_low_power=%d,vfp_lp_dyn=%d,cur_vfp=%u\n",
+				vfp_low_power, vfp_lp_dyn, cur_vfp);
 			if (is_bdg_supported())
 				mtk_dsi_stop_vdo_mode(dsi, handle);
 			mtk_dsi_porch_setting(comp, handle, DSI_VFP,
@@ -8746,6 +8782,8 @@ static int mtk_dsi_io_cmd(struct mtk_ddp_comp *comp, struct cmdq_pkt *handle,
 				mtk_disp_mutex_trigger(comp->mtk_crtc->mutex[0], handle);
 				mtk_dsi_trigger(comp, handle);
 			}
+			if (applied)
+				*applied = true;
 		}
 	}
 		break;
@@ -8754,14 +8792,24 @@ static int mtk_dsi_io_cmd(struct mtk_ddp_comp *comp, struct cmdq_pkt *handle,
 		unsigned int vfront_porch = 0;
 		unsigned int mod_vfront_porch = 0;
 		struct mtk_drm_crtc *crtc = comp->mtk_crtc;
-		/*Msync 2.0*/
-		struct mtk_drm_private *priv = (crtc->base).dev->dev_private;
-		struct mtk_crtc_state *state =
-			to_mtk_crtc_state(crtc->base.state);
+		struct mtk_drm_private *priv;
+		struct mtk_crtc_state *state;
+
+		if (!crtc)
+			break;
+
+		priv = (crtc->base).dev->dev_private;
+		state = crtc->base.state ? to_mtk_crtc_state(crtc->base.state) : NULL;
 
 		panel_ext = mtk_dsi_get_panel_ext(comp);
 
 		vfront_porch = dsi->vm.vfront_porch;
+		if (!vfront_porch && crtc->base.state &&
+		    crtc->base.state->adjusted_mode.vsync_start >
+		    crtc->base.state->adjusted_mode.vdisplay)
+			vfront_porch =
+				crtc->base.state->adjusted_mode.vsync_start -
+				crtc->base.state->adjusted_mode.vdisplay;
 		if ((dsi->mipi_hopping_sta || (is_bdg_supported() && dsi->bdg_mipi_hopping_sta))
 			&& panel_ext && panel_ext->params
 			&& panel_ext->params->dyn.vfp)
@@ -8769,9 +8817,7 @@ static int mtk_dsi_io_cmd(struct mtk_ddp_comp *comp, struct cmdq_pkt *handle,
 		else
 			mod_vfront_porch = vfront_porch;
 
-		/*Msync 2.0*/
-		/*leave idle need keep msync status*/
-		 if (mtk_drm_helper_get_opt(priv->helper_opt,
+		if (state && mtk_drm_helper_get_opt(priv->helper_opt,
 					MTK_DRM_OPT_MSYNC2_0) &&
 				panel_ext && panel_ext->params &&
 				panel_ext->params->msync2_enable) {
@@ -8785,9 +8831,12 @@ static int mtk_dsi_io_cmd(struct mtk_ddp_comp *comp, struct cmdq_pkt *handle,
 				else
 					vfront_porch = dsi->vm.vfront_porch;
 			}
-		 }
+		}
 
 		DDPINFO("vfront_porch=%d,mod_vfront_porch=%d\n", vfront_porch, mod_vfront_porch);
+
+		if (!mod_vfront_porch)
+			break;
 
 		if (panel_ext && panel_ext->params &&
 			panel_ext->params->wait_sof_before_dec_vfp) {

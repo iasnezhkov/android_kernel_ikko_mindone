@@ -53,6 +53,7 @@ static int panfrost_clk_init(struct panfrost_device *pfdev)
 	err = clk_prepare_enable(pfdev->clock);
 	if (err)
 		return err;
+	pfdev->core_clk_enabled = true;
 
 	pfdev->bus_clock = devm_clk_get_optional(pfdev->dev, "bus");
 	if (IS_ERR(pfdev->bus_clock)) {
@@ -75,13 +76,29 @@ static int panfrost_clk_init(struct panfrost_device *pfdev)
 	return 0;
 
 disable_clock:
-	clk_disable_unprepare(pfdev->clock);
+	if (pfdev->core_clk_enabled) {
+		clk_disable(pfdev->clock);
+		pfdev->core_clk_enabled = false;
+	}
+	clk_unprepare(pfdev->clock);
 
 	return err;
 }
 
 static void panfrost_clk_fini(struct panfrost_device *pfdev)
 {
+	if (pfdev->comp->pm_features & BIT(GPU_PM_RT_OPP_OFF)) {
+		if (pfdev->bus_clock && pfdev->bus_clk_enabled) {
+			clk_disable_unprepare(pfdev->bus_clock);
+			pfdev->bus_clk_enabled = false;
+		}
+		if (pfdev->core_clk_enabled) {
+			clk_disable_unprepare(pfdev->clock);
+			pfdev->core_clk_enabled = false;
+		}
+		return;
+	}
+
 	if (pfdev->bus_clock) {
 		if (pfdev->bus_clk_enabled) {
 			clk_disable(pfdev->bus_clock);
@@ -90,7 +107,11 @@ static void panfrost_clk_fini(struct panfrost_device *pfdev)
 		clk_unprepare(pfdev->bus_clock);
 	}
 
-	clk_disable_unprepare(pfdev->clock);
+	if (pfdev->core_clk_enabled) {
+		clk_disable(pfdev->clock);
+		pfdev->core_clk_enabled = false;
+	}
+	clk_unprepare(pfdev->clock);
 }
 
 static int panfrost_regulator_init(struct panfrost_device *pfdev)
@@ -213,29 +234,48 @@ static int panfrost_vendor_rails_init(struct panfrost_device *pfdev)
 	return pfdev->comp->vendor_rails_init(pfdev);
 }
 
-static int panfrost_vendor_rails_enable(struct panfrost_device *pfdev)
-{
-	if (!pfdev->comp->vendor_rails_enable)
-		return 0;
-
-	return pfdev->comp->vendor_rails_enable(pfdev);
-}
-
-static void panfrost_vendor_rails_disable(struct panfrost_device *pfdev)
-{
-	if (!pfdev->comp->vendor_rails_disable)
-		return;
-
-	pfdev->comp->vendor_rails_disable(pfdev);
-}
-
 static void panfrost_vendor_opp_release(struct panfrost_device *pfdev)
 {
-	if (!pfdev->comp->vendor_rails_disable ||
-	    !pfdev->pfdevfreq.opp_of_table_added)
+	if (!(pfdev->comp->pm_features & BIT(GPU_PM_RT_OPP_OFF)))
 		return;
 
-	dev_pm_opp_set_opp(pfdev->dev, NULL);
+	mutex_lock(&pfdev->pfdevfreq.opp_lock);
+	pfdev->pfdevfreq.opp_suspended = true;
+	if (pfdev->pfdevfreq.opp_of_table_added)
+		dev_pm_opp_set_opp(pfdev->dev, NULL);
+	mutex_unlock(&pfdev->pfdevfreq.opp_lock);
+}
+
+static int panfrost_vendor_opp_restore(struct panfrost_device *pfdev)
+{
+	unsigned long freq;
+	struct dev_pm_opp *opp;
+	int ret = 0;
+
+	if (!(pfdev->comp->pm_features & BIT(GPU_PM_RT_OPP_OFF)))
+		return 0;
+
+	mutex_lock(&pfdev->pfdevfreq.opp_lock);
+	if (pfdev->pfdevfreq.opp_of_table_added) {
+		freq = pfdev->pfdevfreq.current_frequency ?
+		       pfdev->pfdevfreq.current_frequency :
+		       pfdev->pfdevfreq.fast_rate;
+		opp = dev_pm_opp_find_freq_ceil(pfdev->dev, &freq);
+		if (IS_ERR(opp))
+			opp = dev_pm_opp_find_freq_floor(pfdev->dev, &freq);
+		if (IS_ERR(opp)) {
+			ret = PTR_ERR(opp);
+			goto out_unlock;
+		}
+		ret = dev_pm_opp_set_opp(pfdev->dev, opp);
+		dev_pm_opp_put(opp);
+		if (ret)
+			goto out_unlock;
+	}
+	pfdev->pfdevfreq.opp_suspended = false;
+out_unlock:
+	mutex_unlock(&pfdev->pfdevfreq.opp_lock);
+	return ret;
 }
 
 int panfrost_device_init(struct panfrost_device *pfdev)
@@ -243,6 +283,7 @@ int panfrost_device_init(struct panfrost_device *pfdev)
 	int err;
 
 	mutex_init(&pfdev->sched_lock);
+	mutex_init(&pfdev->pfdevfreq.opp_lock);
 	INIT_LIST_HEAD(&pfdev->scheduled_jobs);
 	INIT_LIST_HEAD(&pfdev->as_lru_list);
 
@@ -262,13 +303,9 @@ int panfrost_device_init(struct panfrost_device *pfdev)
 		return err;
 	}
 
-	err = panfrost_vendor_rails_enable(pfdev);
-	if (err)
-		return err;
-
 	err = panfrost_pm_domain_init(pfdev);
 	if (err)
-		goto out_rails;
+		return err;
 
 	err = panfrost_reset_init(pfdev);
 	if (err) {
@@ -335,21 +372,21 @@ out_gpu:
 out_regulator:
 	panfrost_regulator_fini(pfdev);
 out_devfreq:
+	panfrost_devfreq_suspend(pfdev);
 	panfrost_devfreq_fini(pfdev);
-	panfrost_vendor_opp_release(pfdev);
 out_clk:
 	panfrost_clk_fini(pfdev);
+	panfrost_vendor_opp_release(pfdev);
 out_reset:
 	panfrost_reset_fini(pfdev);
 out_pm_domain:
 	panfrost_pm_domain_fini(pfdev);
-out_rails:
-	panfrost_vendor_rails_disable(pfdev);
 	return err;
 }
 
 void panfrost_device_fini(struct panfrost_device *pfdev)
 {
+	panfrost_devfreq_suspend(pfdev);
 	panfrost_perfcnt_fini(pfdev);
 	panfrost_job_fini(pfdev);
 	panfrost_mmu_fini(pfdev);
@@ -357,10 +394,9 @@ void panfrost_device_fini(struct panfrost_device *pfdev)
 	panfrost_devfreq_fini(pfdev);
 	panfrost_regulator_fini(pfdev);
 	panfrost_clk_fini(pfdev);
-	panfrost_reset_fini(pfdev);
 	panfrost_vendor_opp_release(pfdev);
+	panfrost_reset_fini(pfdev);
 	panfrost_pm_domain_fini(pfdev);
-	panfrost_vendor_rails_disable(pfdev);
 }
 
 #define PANFROST_EXCEPTION(id) \
@@ -487,8 +523,22 @@ static int panfrost_device_runtime_resume(struct device *dev)
 			goto err_clk;
 	}
 
+	if ((pfdev->comp->pm_features & BIT(GPU_PM_RT_OPP_OFF)) &&
+	    !pfdev->core_clk_enabled) {
+		ret = clk_prepare_enable(pfdev->clock);
+		if (ret)
+			goto err_clk;
+		pfdev->core_clk_enabled = true;
+	}
+
+	ret = panfrost_vendor_opp_restore(pfdev);
+	if (ret)
+		goto err_opp;
+
 	if (pfdev->bus_clock && !pfdev->bus_clk_enabled) {
-		ret = clk_enable(pfdev->bus_clock);
+		ret = (pfdev->comp->pm_features & BIT(GPU_PM_RT_OPP_OFF)) ?
+		      clk_prepare_enable(pfdev->bus_clock) :
+		      clk_enable(pfdev->bus_clock);
 		if (ret)
 			goto err_bus_clk;
 		pfdev->bus_clk_enabled = true;
@@ -500,6 +550,18 @@ static int panfrost_device_runtime_resume(struct device *dev)
 	return 0;
 
 err_bus_clk:
+	if ((pfdev->comp->pm_features & BIT(GPU_PM_RT_OPP_OFF)) &&
+	    pfdev->core_clk_enabled) {
+		clk_disable_unprepare(pfdev->clock);
+		pfdev->core_clk_enabled = false;
+	}
+	panfrost_vendor_opp_release(pfdev);
+err_opp:
+	if ((pfdev->comp->pm_features & BIT(GPU_PM_RT_OPP_OFF)) &&
+	    pfdev->core_clk_enabled) {
+		clk_disable_unprepare(pfdev->clock);
+		pfdev->core_clk_enabled = false;
+	}
 	if (pfdev->comp->pm_features & BIT(GPU_PM_RT))
 		clk_disable(pfdev->clock);
 err_clk:
@@ -522,9 +584,20 @@ static int panfrost_device_runtime_suspend(struct device *dev)
 	panfrost_gpu_power_off(pfdev);
 
 	if (pfdev->bus_clock && pfdev->bus_clk_enabled) {
-		clk_disable(pfdev->bus_clock);
+		if (pfdev->comp->pm_features & BIT(GPU_PM_RT_OPP_OFF))
+			clk_disable_unprepare(pfdev->bus_clock);
+		else
+			clk_disable(pfdev->bus_clock);
 		pfdev->bus_clk_enabled = false;
 	}
+
+	if ((pfdev->comp->pm_features & BIT(GPU_PM_RT_OPP_OFF)) &&
+	    pfdev->core_clk_enabled) {
+		clk_disable_unprepare(pfdev->clock);
+		pfdev->core_clk_enabled = false;
+	}
+
+	panfrost_vendor_opp_release(pfdev);
 
 	if (pfdev->comp->pm_features & BIT(GPU_PM_RT)) {
 		clk_disable(pfdev->clock);

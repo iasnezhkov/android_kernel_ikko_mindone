@@ -278,6 +278,16 @@ struct eta6965_platform {
 
 static DEFINE_MUTEX(eta6965_binding_lock);
 static struct eta6965_platform *eta6965_otg_binding;
+static struct eta6965_device *g_eta6965_sec;
+static bool eta6965_primary_otg_active;
+static bool eta6965_primary_otg_hw_active;
+
+static int mindone_eta_io_pin(void *ctx, int enable)
+{
+	(void)ctx;
+	(void)enable;
+	return 0;
+}
 
 static int mindone_eta_io_read(void *ctx, u8 reg, u8 *val)
 {
@@ -290,6 +300,7 @@ static int mindone_eta_io_read(void *ctx, u8 reg, u8 *val)
 enum {
 	ETA_OP_ENABLE_OTG = 1,
 	ETA_OP_IS_OTG_ENABLED = 2,
+	ETA_OP_ENABLE = 3,
 };
 
 static int eta6965_logic(struct eta6965_device *eta, u32 op, u32 arg, u32 *out)
@@ -307,6 +318,8 @@ static int eta6965_logic(struct eta6965_device *eta, u32 op, u32 arg, u32 *out)
 			sim.eta_otg_hw = arg != 0;
 	} else if (op == ETA_OP_IS_OTG_ENABLED) {
 		*out = sim.eta_otg_hw ? 1 : 0;
+	} else if (op == ETA_OP_ENABLE) {
+		ret = 0;
 	} else {
 		ret = -EINVAL;
 	}

@@ -8,6 +8,7 @@
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_blend.h>
+#include <drm/drm_color_mgmt.h>
 #include <drm/drm_plane_helper.h>
 #include <drm/drm_fourcc.h>
 #include <linux/mailbox_controller.h>
@@ -17,6 +18,7 @@
 #include "mtk_drm_drv.h"
 #include <drivers/gpu/drm/mediatek/mediatek_v2/mtk_drm_fb.h>
 #include <drivers/gpu/drm/mediatek/mediatek_v2/mtk_drm_gem.h>
+#include <drivers/gpu/drm/mediatek/mediatek_v2/mtk_drm_graphics_base.h>
 #include "mtk_drm_plane.h"
 
 #include "slbc_ops.h"
@@ -24,11 +26,104 @@
 
 #define MTK_DRM_PLANE_SCALING_MIN 16
 #define MTK_DRM_PLANE_SCALING_MAX (1 << 16)
+#define MTK_DRM_STD_KMS_RSZ_MIN_SCALE ((1 << 16) / 4)
 #define MTK_DRM_STD_KMS_BLEND_MODES (BIT(DRM_MODE_BLEND_PIXEL_NONE) | \
 				     BIT(DRM_MODE_BLEND_PREMULTI) | \
 				     BIT(DRM_MODE_BLEND_COVERAGE))
+#define MTK_DRM_STD_KMS_ROTATIONS (DRM_MODE_ROTATE_0 | \
+				   DRM_MODE_ROTATE_180 | \
+				   DRM_MODE_REFLECT_X | \
+				   DRM_MODE_REFLECT_Y)
+#define MTK_AFBC_32X8_MOD \
+	DRM_FORMAT_MOD_ARM_AFBC(AFBC_FORMAT_MOD_BLOCK_SIZE_32x8 | \
+				AFBC_FORMAT_MOD_YTR | \
+				AFBC_FORMAT_MOD_SPLIT | \
+				AFBC_FORMAT_MOD_SPARSE)
+
+static const uint64_t mtk_plane_modifiers_afbc[] = {
+	MTK_AFBC_32X8_MOD,
+	DRM_FORMAT_MOD_LINEAR,
+	DRM_FORMAT_MOD_INVALID,
+};
 
 static uint32_t mtk_plane_opaque_format(uint32_t format);
+
+static bool mtk_plane_is_yuv(uint32_t format)
+{
+	switch (format) {
+	case DRM_FORMAT_YUYV:
+	case DRM_FORMAT_UYVY:
+	case DRM_FORMAT_YVYU:
+	case DRM_FORMAT_VYUY:
+		return true;
+	default:
+		return false;
+	}
+}
+
+static bool mtk_plane_afbc_format_supported(uint32_t format)
+{
+	switch (format) {
+	case DRM_FORMAT_ABGR8888:
+	case DRM_FORMAT_XBGR8888:
+	case DRM_FORMAT_BGR888:
+	case DRM_FORMAT_ABGR2101010:
+		return true;
+	default:
+		return false;
+	}
+}
+
+static bool mtk_plane_supports_afbc(struct drm_plane *plane)
+{
+	struct mtk_drm_private *private;
+
+	if (!plane || !plane->dev || !plane->dev->dev_private)
+		return false;
+	private = plane->dev->dev_private;
+	return private->data->mmsys_id == MMSYS_MT6789 &&
+	       plane->possible_crtcs == BIT(0) &&
+	       to_crtc_plane_index(plane->index) < PRIMARY_OVL_PHY_LAYER_NR;
+}
+
+static bool mtk_plane_afbc_min_size(unsigned int width, unsigned int height,
+				    unsigned int pitch, unsigned int bpp,
+				    u64 *out_size)
+{
+	u64 tiles_x, tiles_y, tiles, hdr_bytes, body_bytes;
+
+	if (!bpp || !width || !height || !pitch || pitch > 0xffffU)
+		return false;
+	if ((pitch % (32U * bpp)) != 0U)
+		return false;
+	if (pitch < ALIGN(width, 32U) * bpp)
+		return false;
+
+	tiles_x = (u64)(pitch / bpp) / 32ULL;
+	tiles_y = (u64)ALIGN(height, 16U) / 8ULL;
+	tiles = tiles_x * tiles_y;
+	if (!tiles)
+		return false;
+
+	hdr_bytes = ALIGN(tiles * 16ULL, 1024ULL);
+	body_bytes = tiles * 32ULL * 8ULL * (u64)bpp;
+	*out_size = hdr_bytes + body_bytes;
+	return true;
+}
+
+static unsigned int mtk_plane_std_dataspace(enum drm_color_encoding encoding,
+					    enum drm_color_range range)
+{
+	unsigned int ds = (encoding == DRM_COLOR_YCBCR_BT709)
+				  ? MTK_DRM_DATASPACE_STANDARD_BT709
+				  : MTK_DRM_DATASPACE_STANDARD_BT601_625;
+
+	if (range == DRM_COLOR_YCBCR_FULL_RANGE)
+		ds |= MTK_DRM_DATASPACE_RANGE_FULL;
+	else
+		ds |= MTK_DRM_DATASPACE_RANGE_LIMITED;
+	return ds;
+}
 
 static bool mtk_plane_format_padded_alpha(uint32_t format)
 {
@@ -302,12 +397,20 @@ static bool mtk_plane_format_mod_supported(struct drm_plane *plane,
 {
 	uint64_t known = (uint64_t)(MTK_FMT_PREMULTIPLIED | MTK_FMT_SECURE);
 
+	if (format == DRM_FORMAT_YVYU || format == DRM_FORMAT_VYUY)
+		return false;
+
 	if (modifier == DRM_FORMAT_MOD_LINEAR)
 		return true;
 
-	/* vendor half is opaque to us; only the private flag bits must be known */
-	if ((modifier & ~known & 0x00ffffffffffffffULL) == 0)
+	if (((modifier >> 56) == DRM_FORMAT_MOD_VENDOR_NONE ||
+	     (modifier >> 56) == 0x0aULL) &&
+	    (modifier & ~known & 0x00ffffffffffffffULL) == 0)
 		return true;
+
+	if (modifier == MTK_AFBC_32X8_MOD)
+		return mtk_plane_supports_afbc(plane) &&
+		       mtk_plane_afbc_format_supported(format);
 
 	return false;
 }
@@ -361,6 +464,10 @@ static int mtk_plane_atomic_check(struct drm_plane *plane,
 
 	mtk_crtc = to_mtk_crtc(new_state->crtc);
 	if (mtk_crtc_state_is_standard_kms(new_state->crtc, crtc_state)) {
+		unsigned int plane_idx = to_crtc_plane_index(plane->index);
+		bool std_rsz_ok;
+		int ret;
+
 		if (to_crtc_plane_index(plane->index) >=
 		    PRIMARY_OVL_PHY_LAYER_NR) {
 			DDPDBG("plane %u: index %u exceeds %ld hardware OVL layers in standard KMS mode\n",
@@ -373,8 +480,9 @@ static int mtk_plane_atomic_check(struct drm_plane *plane,
 		if (new_state->pixel_blend_mode == DRM_MODE_BLEND_PIXEL_NONE &&
 		    fb->format->has_alpha &&
 		    (new_state->alpha != DRM_BLEND_ALPHA_OPAQUE ||
-		     mtk_plane_opaque_format(fb->format->format) ==
-		     fb->format->format)) {
+		     (fb->format->format != DRM_FORMAT_ABGR2101010 &&
+		      mtk_plane_opaque_format(fb->format->format) ==
+		      fb->format->format))) {
 			DDPDBG("plane %u: pixel blend none unsupported for %p4cc alpha 0x%x\n",
 			       plane->base.id, &fb->format->format,
 			       new_state->alpha);
@@ -388,6 +496,66 @@ static int mtk_plane_atomic_check(struct drm_plane *plane,
 			       &fb->format->format);
 			return -EINVAL;
 		}
+
+		if (fb->modifier == MTK_AFBC_32X8_MOD) {
+			unsigned int bpp = mtk_drm_format_plane_cpp(fb->format->format, 0);
+			u64 afbc_size = 0;
+
+			if (!mtk_plane_supports_afbc(plane) ||
+			    !mtk_plane_afbc_format_supported(fb->format->format) ||
+			    fb->offsets[0] != 0 ||
+			    !mtk_plane_afbc_min_size(fb->width, fb->height,
+						     fb->pitches[0], bpp,
+						     &afbc_size) ||
+			    (u64)mtk_fb_get_size(fb) < afbc_size)
+				return -EINVAL;
+			if ((new_state->src_x | new_state->src_y |
+			     new_state->src_w | new_state->src_h) & 0xffff)
+				return -EINVAL;
+			if (new_state->rotation &&
+			    new_state->rotation != DRM_MODE_ROTATE_0)
+				return -EINVAL;
+		}
+
+		if (new_state->rotation &&
+		    new_state->rotation != DRM_MODE_ROTATE_0) {
+			struct mtk_panel_params *params =
+				mtk_drm_get_lcm_ext_params(new_state->crtc);
+
+			if (mtk_plane_is_yuv(fb->format->format) ||
+			    (params && params->rotate == MTK_PANEL_ROTATE_180))
+				return -EINVAL;
+		}
+
+		std_rsz_ok = plane_idx == 0 &&
+			     mtk_drm_helper_get_opt(private->helper_opt,
+						    MTK_DRM_OPT_RPO) &&
+			     !private->need_vds_path_switch;
+		if (std_rsz_ok) {
+			ret = drm_atomic_helper_check_plane_state(
+				new_state, crtc_state,
+				MTK_DRM_STD_KMS_RSZ_MIN_SCALE,
+				MTK_DRM_PLANE_SCALING_MAX, true, true);
+			if (ret)
+				return ret;
+			if (new_state->visible &&
+			    ((drm_rect_width(&new_state->src) >> 16) !=
+			     drm_rect_width(&new_state->dst) ||
+			     (drm_rect_height(&new_state->src) >> 16) !=
+			     drm_rect_height(&new_state->dst))) {
+				if ((new_state->src.x1 | new_state->src.y1 |
+				     new_state->src.x2 | new_state->src.y2) & 0xffff)
+					return -EINVAL;
+				if (new_state->rotation &&
+				    new_state->rotation != DRM_MODE_ROTATE_0)
+					return -EINVAL;
+			}
+			return 0;
+		}
+
+		return drm_atomic_helper_check_plane_state(
+			new_state, crtc_state, DRM_PLANE_NO_SCALING,
+			DRM_PLANE_NO_SCALING, true, true);
 	}
 
 	if (mtk_crtc->res_switch && (drm_crtc_index(new_state->crtc) == 0)) {
@@ -495,6 +663,7 @@ static uint32_t mtk_plane_opaque_format(uint32_t format)
 static void mtk_plane_apply_standard_blending(struct drm_plane_state *base,
 					      struct mtk_plane_state *state)
 {
+	state->pending.modifier = MTK_FMT_NONE;
 	state->pending.prop_val[PLANE_PROP_PLANE_ALPHA] = base->alpha >> 8;
 	state->pending.prop_val[PLANE_PROP_ALPHA_CON] = 0x1;
 
@@ -503,9 +672,12 @@ static void mtk_plane_apply_standard_blending(struct drm_plane_state *base,
 	else
 		state->pending.modifier &= ~(uint64_t)MTK_FMT_PREMULTIPLIED;
 
-	if (base->pixel_blend_mode == DRM_MODE_BLEND_PIXEL_NONE)
+	if (base->pixel_blend_mode == DRM_MODE_BLEND_PIXEL_NONE) {
 		state->pending.format =
 			mtk_plane_opaque_format(state->pending.format);
+		if (base->alpha == DRM_BLEND_ALPHA_OPAQUE)
+			state->pending.prop_val[PLANE_PROP_ALPHA_CON] = 0x0;
+	}
 }
 
 static void mtk_plane_atomic_update(struct drm_plane *plane,
@@ -519,6 +691,7 @@ static void mtk_plane_atomic_update(struct drm_plane *plane,
 	struct mtk_drm_crtc *mtk_crtc;
 	unsigned int plane_index = to_crtc_plane_index(plane->index);
 	bool skip_update = 0;
+	bool standard_kms;
 	int crtc_index = 0;
 
 	if (!crtc) {
@@ -528,6 +701,7 @@ static void mtk_plane_atomic_update(struct drm_plane *plane,
 	crtc_state = to_mtk_crtc_state(crtc->state);
 	mtk_crtc = to_mtk_crtc(crtc);
 	crtc_index = drm_crtc_index(crtc);
+	standard_kms = mtk_crtc_is_standard_kms(crtc);
 
 	if ((!fb) || (mtk_crtc->ddp_mode == DDP_NO_USE)) {
 		return;
@@ -540,7 +714,15 @@ static void mtk_plane_atomic_update(struct drm_plane *plane,
 	dst_w = drm_rect_width(&plane->state->dst);
 	dst_h = drm_rect_height(&plane->state->dst);
 
-	if (src_w < dst_w || src_h < dst_h) {
+	if (standard_kms) {
+		if (crtc_state->lye_state.scn[0] == ONE_SCALING &&
+		    plane_index == 0 && (src_w < dst_w || src_h < dst_h)) {
+			dst_x = 0;
+			dst_y = 0;
+			dst_w = src_w;
+			dst_h = src_h;
+		}
+	} else if (src_w < dst_w || src_h < dst_h) {
 		dst_x = ((dst_x * src_w * 10) / dst_w + 5) / 10
 			- crtc_state->rsz_src_roi.x;
 		dst_y = ((dst_y * src_h * 10) / dst_h + 5) / 10
@@ -600,8 +782,25 @@ static void mtk_plane_atomic_update(struct drm_plane *plane,
 	for (i = 0; i < PLANE_PROP_MAX; i++)
 		state->pending.prop_val[i] = state->prop_val[i];
 
-	if (mtk_crtc_is_standard_kms(crtc))
+	if (standard_kms) {
+		if (fb->modifier != MTK_AFBC_32X8_MOD && state->pending.addr)
+			state->pending.addr += fb->offsets[0];
 		mtk_plane_apply_standard_blending(plane->state, state);
+		if (fb->modifier == MTK_AFBC_32X8_MOD) {
+			state->pending.prop_val[PLANE_PROP_COMPRESS] = 1;
+			state->pending.prop_val[PLANE_PROP_VPITCH] =
+				ALIGN(fb->height, 16);
+		} else {
+			state->pending.prop_val[PLANE_PROP_COMPRESS] = 0;
+			state->pending.prop_val[PLANE_PROP_VPITCH] = 0;
+		}
+		if (mtk_plane_is_yuv(fb->format->format))
+			state->pending.prop_val[PLANE_PROP_DATASPACE] =
+				mtk_plane_std_dataspace(plane->state->color_encoding,
+							plane->state->color_range);
+		else
+			state->pending.prop_val[PLANE_PROP_DATASPACE] = 0;
+	}
 
 	wmb(); /* Make sure the above parameters are set before update */
 	state->pending.dirty = true;
@@ -732,11 +931,19 @@ int mtk_plane_init(struct drm_device *dev, struct mtk_drm_plane *plane,
 		   unsigned int zpos, unsigned long possible_crtcs,
 		   enum drm_plane_type type)
 {
+	struct mtk_drm_private *private = dev->dev_private;
+	const uint64_t *modifiers = NULL;
+	bool primary_ovl_mt6789 = private->data->mmsys_id == MMSYS_MT6789 &&
+				  possible_crtcs == BIT(0) &&
+				  zpos < PRIMARY_OVL_PHY_LAYER_NR;
 	int err;
+
+	if (primary_ovl_mt6789)
+		modifiers = mtk_plane_modifiers_afbc;
 
 	err = drm_universal_plane_init(dev, &plane->base, possible_crtcs,
 				       &mtk_plane_funcs, formats,
-				       ARRAY_SIZE(formats), NULL,
+				       ARRAY_SIZE(formats), modifiers,
 				       type, NULL);
 	if (err) {
 		DRM_ERROR("%s:%d failed to initialize plane\n", __func__,
@@ -763,6 +970,25 @@ int mtk_plane_init(struct drm_device *dev, struct mtk_drm_plane *plane,
 	if (err)
 		DDPPR_ERR("%s:%d failed to create blend mode property\n",
 			  __func__, __LINE__);
+
+	err = drm_plane_create_color_properties(
+		&plane->base,
+		BIT(DRM_COLOR_YCBCR_BT601) | BIT(DRM_COLOR_YCBCR_BT709),
+		BIT(DRM_COLOR_YCBCR_LIMITED_RANGE) |
+			BIT(DRM_COLOR_YCBCR_FULL_RANGE),
+		DRM_COLOR_YCBCR_BT601, DRM_COLOR_YCBCR_LIMITED_RANGE);
+	if (err)
+		DDPPR_ERR("%s:%d failed to create color properties\n",
+			  __func__, __LINE__);
+
+	if (primary_ovl_mt6789) {
+		err = drm_plane_create_rotation_property(
+			&plane->base, DRM_MODE_ROTATE_0,
+			MTK_DRM_STD_KMS_ROTATIONS);
+		if (err)
+			DDPPR_ERR("%s:%d failed to create rotation property\n",
+				  __func__, __LINE__);
+	}
 
 	return 0;
 }

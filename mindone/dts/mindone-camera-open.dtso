@@ -165,10 +165,11 @@
 		power-domains = <&spm MT6789_POWER_DOMAIN_CAM>;
 		operating-points-v2 = <&opp_table_cam>;
 		dvfsrc-vcore-supply = <&dvfsrc_vcore>;
-		mediatek,seninf-port = <0>;
+		mediatek,csi-port = <1>;
+		mediatek,seninf-port = <2>;
 		mediatek,cama-mux-id = <0>;
-		mediatek,raw-mux-id = <2>;
-		mediatek,pdaf-mux-id = <3>;
+		mediatek,raw-mux-id = <5>;
+		mediatek,pdaf-mux-id = <6>;
 		clocks = <&camsys_main_clk CLK_CAM_M_SENINF>,
 			 <&topckgen_clk CLK_TOP_SENINF_SEL>,
 			 <&topckgen_clk CLK_TOP_SENINF1_SEL>,

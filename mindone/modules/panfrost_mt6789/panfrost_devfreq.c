@@ -40,9 +40,17 @@ static int panfrost_devfreq_target(struct device *dev, unsigned long *freq,
 		return PTR_ERR(opp);
 	dev_pm_opp_put(opp);
 
+	mutex_lock(&pfdev->pfdevfreq.opp_lock);
+	if (pfdev->pfdevfreq.opp_suspended) {
+		pfdev->pfdevfreq.current_frequency = *freq;
+		mutex_unlock(&pfdev->pfdevfreq.opp_lock);
+		return 0;
+	}
+
 	err = dev_pm_opp_set_rate(dev, *freq);
 	if (!err)
 		pfdev->pfdevfreq.current_frequency = *freq;
+	mutex_unlock(&pfdev->pfdevfreq.opp_lock);
 
 	return err;
 }
@@ -86,7 +94,7 @@ static int panfrost_devfreq_get_dev_status(struct device *dev,
 
 static struct devfreq_dev_profile panfrost_devfreq_profile = {
 	.timer = DEVFREQ_TIMER_DELAYED,
-	.polling_ms = 50,
+	.polling_ms = 25,
 	.target = panfrost_devfreq_target,
 	.get_dev_status = panfrost_devfreq_get_dev_status,
 };
@@ -179,8 +187,8 @@ int panfrost_devfreq_init(struct panfrost_device *pfdev)
 
 	dev_pm_opp_put(opp);
 
-	pfdevfreq->gov_data.upthreshold = 45;
-	pfdevfreq->gov_data.downdifferential = 5;
+	pfdevfreq->gov_data.upthreshold = 65;
+	pfdevfreq->gov_data.downdifferential = 10;
 
 	devfreq = devm_devfreq_add_device(dev, &panfrost_devfreq_profile,
 					  DEVFREQ_GOV_SIMPLE_ONDEMAND,

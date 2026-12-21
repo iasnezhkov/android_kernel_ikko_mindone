@@ -525,7 +525,26 @@ static int ois_mindone_runtime_suspend(struct device *dev)
 	return 0;
 }
 
+static int ois_mindone_suspend(struct device *dev)
+{
+	return ois_mindone_runtime_suspend(dev);
+}
+
+static int ois_mindone_resume(struct device *dev)
+{
+	struct ois_mindone *ois = dev_get_drvdata(dev);
+
+	if (!pm_runtime_status_suspended(dev) &&
+	    atomic_read(&dev->power.usage_count) > 1 &&
+	    !atomic_read(&ois->powered))
+		return ois_mindone_runtime_resume(dev);
+	return 0;
+}
+
 static const struct dev_pm_ops ois_mindone_pm_ops = {
+	SET_SYSTEM_SLEEP_PM_OPS(ois_mindone_suspend, ois_mindone_resume)
+	SET_LATE_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend,
+				     pm_runtime_force_resume)
 	SET_RUNTIME_PM_OPS(ois_mindone_runtime_suspend,
 			   ois_mindone_runtime_resume, NULL)
 };

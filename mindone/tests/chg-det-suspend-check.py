@@ -107,8 +107,8 @@ def main():
              'if (suspended) {\n\t\t\teta->otg_pending = true;\n\t\t\teta->otg_desired = en;\n\t\t\tif (en)\n\t\t\t\teta6965_otg_off_disarm_locked(eta);\n\t\t}',
              'if (0) {\n\t\t\teta->otg_pending = true;\n\t\t\teta->otg_desired = en;\n\t\t\tif (en)\n\t\t\t\teta6965_otg_off_disarm_locked(eta);\n\t\t}'),
             ('eta-drop-otg-resume-replay', 'eta',
-             'if (replay_otg) {\n\t\t\trc = eta6965_logic(eta, ETA_OP_ENABLE_OTG, otg_desired,\n\t\t\t\t\t   NULL);',
-             'if (0) {\n\t\t\trc = eta6965_logic(eta, ETA_OP_ENABLE_OTG, otg_desired,\n\t\t\t\t\t   NULL);'),
+             'if (replay_otg) {\n\t\t\tif (otg_desired)\n\t\t\t\teta6965_force_secondary_off_locked();\n\t\t\trc = eta6965_logic(eta, ETA_OP_ENABLE_OTG, otg_desired,\n\t\t\t\t\t   NULL);',
+             'if (0) {\n\t\t\tif (otg_desired)\n\t\t\t\teta6965_force_secondary_off_locked();\n\t\t\trc = eta6965_logic(eta, ETA_OP_ENABLE_OTG, otg_desired,\n\t\t\t\t\t   NULL);'),
             ('eta-drop-otg-resume-notify', 'eta',
              'notify = eta->notify_on_resume || replay_otg;',
              'notify = eta->notify_on_resume;'),
@@ -131,8 +131,8 @@ def main():
              'eta->notify_on_resume = eta->otg_off_checks > 0;',
              'eta->notify_on_resume = false;'),
             ('eta-drop-otg-off-resume-arm', 'eta',
-             '} else if (!otg_desired) {\n\t\t\t\tmutex_lock(&eta->lock);\n\t\t\t\teta6965_otg_off_arm_locked(eta, false);\n\t\t\t\tmutex_unlock(&eta->lock);\n\t\t\t}',
-             '} else if (0) {\n\t\t\t\tmutex_lock(&eta->lock);\n\t\t\t\teta6965_otg_off_arm_locked(eta, false);\n\t\t\t\tmutex_unlock(&eta->lock);\n\t\t\t}'),
+             'if (!otg_desired) {\n\t\t\t\t\tmutex_lock(&eta->lock);\n\t\t\t\t\teta6965_otg_off_arm_locked(eta, false);\n\t\t\t\t\tmutex_unlock(&eta->lock);\n\t\t\t\t}',
+             'if (0) {\n\t\t\t\t\tmutex_lock(&eta->lock);\n\t\t\t\t\teta6965_otg_off_arm_locked(eta, false);\n\t\t\t\t\tmutex_unlock(&eta->lock);\n\t\t\t\t}'),
         )
         for name, target, before, after in mutants:
             m_ctrl, m_eta = ctrl, eta

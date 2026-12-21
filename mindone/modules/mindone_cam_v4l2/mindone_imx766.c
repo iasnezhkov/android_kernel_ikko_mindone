@@ -57,7 +57,12 @@
 #define IMX766_MAX_CIT_LSHIFT		7
 #define IMX766_QSC_SIZE			3072
 #define IMX766_BURST_CHUNK		128
-#define IMX766_AUTOSUSPEND_MS		1000
+#define IMX766_AUTOSUSPEND_MS		1500
+#define IMX766_AUTOSUSPEND_MAX_MS	3000
+
+static unsigned int autosuspend_ms = IMX766_AUTOSUSPEND_MS;
+module_param(autosuspend_ms, uint, 0644);
+MODULE_PARM_DESC(autosuspend_ms, "runtime PM warm standby delay in ms (0..3000)");
 #define IMX766_EEPROM_I2C_ADDR		0x50
 #define IMX766_EEPROM_OTP_VALID_OFF	0x0000
 #define IMX766_EEPROM_QSC_OFF		0x109b
@@ -224,6 +229,9 @@ struct mindone_imx766 {
 	struct regulator *vcamio_reg;
 	struct regulator *vcamaf_reg;
 	struct i2c_client *ois_client;
+	bool ois_linked;
+	struct i2c_client *lens_client;
+	bool lens_linked;
 	struct mutex lock;
 	const struct imx766_mode *cur_mode;
 	u8 *qsc_data;
@@ -236,6 +244,12 @@ struct mindone_imx766 {
 	bool fast_mode_on;
 	bool ois_powered;
 	bool streaming;
+	bool hw_initialized;
+	const struct imx766_mode *hw_mode;
+	int hw_orientation;
+	int hw_qsc_en;
+	u64 warm_reopen_count;
+	u64 cold_boot_count;
 };
 
 static inline struct mindone_imx766 *to_imx766(struct v4l2_subdev *sd)
@@ -543,20 +557,73 @@ static int imx766_upload_qsc(struct mindone_imx766 *sensor)
 	return imx766_write_reg8(sensor, IMX766_REG_QSC_EN, 0x01);
 }
 
+static void imx766_reset_hw_cache(struct mindone_imx766 *sensor)
+{
+	sensor->qsc_uploaded = false;
+	sensor->lshift_reg = -1;
+	sensor->auto_extend_reg = -1;
+	sensor->fast_mode_on = false;
+	WRITE_ONCE(sensor->hw_initialized, false);
+	sensor->hw_mode = NULL;
+	sensor->hw_orientation = -1;
+	sensor->hw_qsc_en = -1;
+}
+
+static void imx766_resolve_consumers(struct mindone_imx766 *sensor)
+{
+	struct device_node *np;
+
+	if (!sensor->client->dev.of_node)
+		return;
+	if (!sensor->ois_client) {
+		np = of_parse_phandle(sensor->client->dev.of_node, "mindone,ois", 0);
+		if (np) {
+			if (of_device_is_available(np))
+				sensor->ois_client = of_find_i2c_device_by_node(np);
+			of_node_put(np);
+		}
+		if (sensor->ois_client &&
+		    device_link_add(&sensor->ois_client->dev, &sensor->client->dev,
+				    DL_FLAG_STATELESS))
+			sensor->ois_linked = true;
+	}
+	if (!sensor->lens_client) {
+		np = of_parse_phandle(sensor->client->dev.of_node, "lens-focus", 0);
+		if (np) {
+			if (of_device_is_available(np))
+				sensor->lens_client = of_find_i2c_device_by_node(np);
+			of_node_put(np);
+		}
+		if (sensor->lens_client &&
+		    device_link_add(&sensor->lens_client->dev, &sensor->client->dev,
+				    DL_FLAG_STATELESS))
+			sensor->lens_linked = true;
+	}
+}
+
+static void imx766_release_consumers(struct mindone_imx766 *sensor)
+{
+	if (sensor->lens_client) {
+		if (sensor->lens_linked) {
+			device_link_remove(&sensor->lens_client->dev, &sensor->client->dev);
+			sensor->lens_linked = false;
+		}
+		put_device(&sensor->lens_client->dev);
+		sensor->lens_client = NULL;
+	}
+	if (sensor->ois_client) {
+		if (sensor->ois_linked) {
+			device_link_remove(&sensor->ois_client->dev, &sensor->client->dev);
+			sensor->ois_linked = false;
+		}
+		put_device(&sensor->ois_client->dev);
+		sensor->ois_client = NULL;
+	}
+}
+
 static void imx766_ois_power(struct mindone_imx766 *sensor, bool on)
 {
 	if (on) {
-		if (!sensor->ois_client && sensor->client->dev.of_node) {
-			struct device_node *ois_np;
-
-			ois_np = of_parse_phandle(sensor->client->dev.of_node,
-						  "mindone,ois", 0);
-			if (ois_np) {
-				if (of_device_is_available(ois_np))
-					sensor->ois_client = of_find_i2c_device_by_node(ois_np);
-				of_node_put(ois_np);
-			}
-		}
 		if (sensor->ois_client && !sensor->ois_powered) {
 			if (pm_runtime_resume_and_get(&sensor->ois_client->dev) >= 0)
 				sensor->ois_powered = true;
@@ -626,10 +693,7 @@ static int imx766_power_on(struct device *dev)
 
 	gpiod_set_value_cansleep(sensor->reset_gpio, 1);
 	usleep_range(5000, 5500);
-	sensor->qsc_uploaded = false;
-	sensor->lshift_reg = -1;
-	sensor->auto_extend_reg = -1;
-	sensor->fast_mode_on = false;
+	imx766_reset_hw_cache(sensor);
 	imx766_ois_power(sensor, true);
 	return 0;
 
@@ -678,9 +742,7 @@ static int imx766_power_off(struct device *dev)
 	if (sensor->vcama1_reg)
 		regulator_disable(sensor->vcama1_reg);
 	gpiod_set_value_cansleep(sensor->vcama_gpio, 0);
-	sensor->qsc_uploaded = false;
-	sensor->lshift_reg = -1;
-	sensor->auto_extend_reg = -1;
+	imx766_reset_hw_cache(sensor);
 	return 0;
 }
 
@@ -755,9 +817,12 @@ static int imx766_apply_exposure_gain(struct mindone_imx766 *sensor)
 
 static int imx766_apply_orientation(struct mindone_imx766 *sensor, bool hflip, bool vflip)
 {
+	int target = (hflip ? 1 : 0) | (vflip ? 2 : 0);
 	u8 val = 0;
 	int ret;
 
+	if (sensor->hw_initialized && sensor->hw_orientation == target)
+		return 0;
 	ret = imx766_read_reg(sensor, IMX766_REG_ORIENTATION, &val, 1);
 	if (ret)
 		val = 0;
@@ -766,7 +831,10 @@ static int imx766_apply_orientation(struct mindone_imx766 *sensor, bool hflip, b
 		val |= BIT(0);
 	if (vflip)
 		val |= BIT(1);
-	return imx766_write_reg8(sensor, IMX766_REG_ORIENTATION, val);
+	ret = imx766_write_reg8(sensor, IMX766_REG_ORIENTATION, val);
+	if (!ret)
+		sensor->hw_orientation = target;
+	return ret;
 }
 
 static int imx766_set_ctrl(struct v4l2_ctrl *ctrl)
@@ -849,28 +917,51 @@ static int imx766_s_stream(struct v4l2_subdev *sd, int enable)
 	}
 
 	if (enable) {
+		u8 temp_en = 0;
+
 		ret = pm_runtime_resume_and_get(&sensor->client->dev);
 		if (ret < 0)
 			goto out_unlock;
-		ret = imx766_write_table(sensor, mindone_imx766_init_regs,
-					 ARRAY_SIZE(mindone_imx766_init_regs));
-		if (ret)
-			goto err_pm;
-		ret = imx766_write_reg8(sensor, IMX766_REG_TEMP_EN, 0x01);
-		if (ret)
-			goto err_pm;
-		ret = imx766_write_table(sensor, sensor->cur_mode->regs,
-					 sensor->cur_mode->num_regs);
-		if (ret)
-			goto err_pm;
+		if (READ_ONCE(sensor->hw_initialized)) {
+			ret = imx766_read_reg(sensor, IMX766_REG_TEMP_EN, &temp_en, 1);
+			if (ret || temp_en != 0x01)
+				imx766_reset_hw_cache(sensor);
+		}
+		if (!READ_ONCE(sensor->hw_initialized)) {
+			ret = imx766_write_table(sensor, mindone_imx766_init_regs,
+						 ARRAY_SIZE(mindone_imx766_init_regs));
+			if (ret)
+				goto err_pm;
+			ret = imx766_write_reg8(sensor, IMX766_REG_TEMP_EN, 0x01);
+			if (ret)
+				goto err_pm;
+			WRITE_ONCE(sensor->hw_initialized, true);
+			sensor->hw_mode = NULL;
+			sensor->hw_orientation = -1;
+			sensor->hw_qsc_en = -1;
+			sensor->cold_boot_count++;
+		} else {
+			sensor->warm_reopen_count++;
+		}
+		if (sensor->hw_mode != sensor->cur_mode) {
+			ret = imx766_write_table(sensor, sensor->cur_mode->regs,
+						 sensor->cur_mode->num_regs);
+			if (ret)
+				goto err_pm;
+			sensor->hw_mode = sensor->cur_mode;
+			sensor->hw_orientation = -1;
+			sensor->hw_qsc_en = -1;
+		}
 		if (sensor->cur_mode->is_quad_bayer) {
 			ret = imx766_upload_qsc(sensor);
 			if (ret)
 				goto err_pm;
-		} else {
+			sensor->hw_qsc_en = sensor->qsc_valid ? 1 : 0;
+		} else if (sensor->hw_qsc_en != 0) {
 			ret = imx766_write_reg8(sensor, IMX766_REG_QSC_EN, 0x00);
 			if (ret)
 				goto err_pm;
+			sensor->hw_qsc_en = 0;
 		}
 		ret = imx766_apply_orientation(sensor,
 					       sensor->hflip && sensor->hflip->cur.val,
@@ -885,8 +976,16 @@ static int imx766_s_stream(struct v4l2_subdev *sd, int enable)
 			goto err_pm;
 		sensor->streaming = true;
 	} else {
+		unsigned int delay_ms = min_t(unsigned int, READ_ONCE(autosuspend_ms),
+					      IMX766_AUTOSUSPEND_MAX_MS);
+
 		ret = imx766_write_reg8(sensor, IMX766_REG_MODE_SELECT, 0x00);
+		if (ret) {
+			imx766_reset_hw_cache(sensor);
+			delay_ms = 0;
+		}
 		sensor->streaming = false;
+		pm_runtime_set_autosuspend_delay(&sensor->client->dev, delay_ms);
 		pm_runtime_mark_last_busy(&sensor->client->dev);
 		pm_runtime_put_autosuspend(&sensor->client->dev);
 	}
@@ -897,6 +996,7 @@ static int imx766_s_stream(struct v4l2_subdev *sd, int enable)
 	return ret;
 
 err_pm:
+	imx766_reset_hw_cache(sensor);
 	pm_runtime_mark_last_busy(&sensor->client->dev);
 	pm_runtime_put_autosuspend(&sensor->client->dev);
 out_unlock:
@@ -1191,9 +1291,30 @@ static ssize_t qsc_status_show(struct device *dev, struct device_attribute *attr
 }
 static DEVICE_ATTR_RO(qsc_status);
 
+static ssize_t warm_stats_show(struct device *dev,
+			       struct device_attribute *attr, char *buf)
+{
+	struct v4l2_subdev *sd = dev_get_drvdata(dev);
+	struct mindone_imx766 *sensor = to_imx766(sd);
+	u64 cold;
+	u64 warm;
+	bool hw_init;
+
+	mutex_lock(&sensor->lock);
+	cold = sensor->cold_boot_count;
+	warm = sensor->warm_reopen_count;
+	hw_init = READ_ONCE(sensor->hw_initialized);
+	mutex_unlock(&sensor->lock);
+
+	return sysfs_emit(buf, "cold=%llu warm=%llu hw_init=%u\n",
+			  cold, warm, hw_init ? 1U : 0U);
+}
+static DEVICE_ATTR_RO(warm_stats);
+
 static struct attribute *imx766_attrs[] = {
 	&dev_attr_temp_c.attr,
 	&dev_attr_qsc_status.attr,
+	&dev_attr_warm_stats.attr,
 	NULL,
 };
 
@@ -1399,6 +1520,8 @@ static int imx766_probe(struct i2c_client *client)
 	if (ret)
 		goto err_entity;
 
+	imx766_resolve_consumers(sensor);
+
 	ret = imx766_power_on(&client->dev);
 	if (ret)
 		goto err_subdev;
@@ -1418,7 +1541,9 @@ static int imx766_probe(struct i2c_client *client)
 
 	pm_runtime_set_active(&client->dev);
 	pm_runtime_get_noresume(&client->dev);
-	pm_runtime_set_autosuspend_delay(&client->dev, IMX766_AUTOSUSPEND_MS);
+	pm_runtime_set_autosuspend_delay(&client->dev,
+					 min_t(unsigned int, READ_ONCE(autosuspend_ms),
+					       IMX766_AUTOSUSPEND_MAX_MS));
 	pm_runtime_use_autosuspend(&client->dev);
 	pm_runtime_enable(&client->dev);
 
@@ -1439,10 +1564,7 @@ err_pm:
 		imx766_power_off(&client->dev);
 	pm_runtime_set_suspended(&client->dev);
 err_subdev:
-	if (sensor->ois_client) {
-		put_device(&sensor->ois_client->dev);
-		sensor->ois_client = NULL;
-	}
+	imx766_release_consumers(sensor);
 	v4l2_subdev_cleanup(&sensor->sd);
 err_entity:
 	media_entity_cleanup(&sensor->sd.entity);
@@ -1463,16 +1585,33 @@ static void imx766_remove(struct i2c_client *client)
 	if (!pm_runtime_status_suspended(&client->dev))
 		imx766_power_off(&client->dev);
 	pm_runtime_set_suspended(&client->dev);
-	if (sensor->ois_client) {
-		put_device(&sensor->ois_client->dev);
-		sensor->ois_client = NULL;
-	}
+	imx766_release_consumers(sensor);
 	v4l2_subdev_cleanup(&sensor->sd);
 	media_entity_cleanup(&sensor->sd.entity);
 	v4l2_ctrl_handler_free(&sensor->ctrl_handler);
 }
 
+static int imx766_suspend(struct device *dev)
+{
+	struct v4l2_subdev *sd = dev_get_drvdata(dev);
+	struct mindone_imx766 *sensor = to_imx766(sd);
+
+	mutex_lock(&sensor->lock);
+	if (sensor->streaming) {
+		mutex_unlock(&sensor->lock);
+		return -EBUSY;
+	}
+	mutex_unlock(&sensor->lock);
+	return pm_runtime_force_suspend(dev);
+}
+
+static int imx766_resume(struct device *dev)
+{
+	return pm_runtime_force_resume(dev);
+}
+
 static const struct dev_pm_ops imx766_pm_ops = {
+	SET_SYSTEM_SLEEP_PM_OPS(imx766_suspend, imx766_resume)
 	SET_RUNTIME_PM_OPS(imx766_power_off, imx766_power_on, NULL)
 };
 

@@ -252,6 +252,8 @@ static void isp6s_write_dma_addr(struct isp6s_video_node *node, dma_addr_t dma_a
 	} else {
 		writel(lower_32_bits(dma_addr), node->regs + CAMSV_REG_IMGO_BASE_ADDR);
 		writel(0, node->regs + CAMSV_REG_IMGO_OFST_ADDR);
+		writel(readl(node->regs + CAMSV_REG_FBC_RCNT_INC) | BIT(0),
+		       node->regs + CAMSV_REG_FBC_RCNT_INC);
 	}
 }
 
@@ -450,6 +452,9 @@ static void isp6s_configure_hw_start(struct isp6s_video_node *node)
 		writel(0, node->regs + CAMA_REG_CTL_RAW_INT_EN);
 		writel(0, node->regs + CAMA_REG_CTL_RAW_INT2_EN);
 		writel(0, node->regs + CAMA_REG_CTL_RAW_INT5_EN);
+		writel(readl(node->regs + CAMA_REG_CTL_MISC) &
+		       ~(CAMA_CTL_MISC_DB_EN | CAMA_CTL_MISC_DB_HOLD),
+		       node->regs + CAMA_REG_CTL_MISC);
 		writel(0, node->regs + CAMA_REG_CTL_TWIN_STATUS);
 		writel(CAMA_CTL_SEL_IMG_TG, node->regs + CAMA_REG_CTL_SEL);
 		writel(0, node->regs + CAMA_REG_CTL_SEL2);
@@ -463,8 +468,9 @@ static void isp6s_configure_hw_start(struct isp6s_video_node *node)
 		writel(0, node->regs + CAMA_REG_CTL_EN3);
 		writel(CAMA_CTL_DMA_IMGO_R1, node->regs + CAMA_REG_CTL_DMA_EN);
 		writel(0, node->regs + CAMA_REG_CTL_DMA2_EN);
-		writel(readl(node->regs + CAMA_REG_CTL_MISC) | CAMA_CTL_MISC_DB_EN,
-		       node->regs + CAMA_REG_CTL_MISC);
+		writel(0, node->regs + CAMA_REG_DMA_FH_EN1);
+		writel((readl(node->regs + CAMA_REG_PAK_R1_CONT) & ~(0x1fU << 16)) | (9U << 16),
+		       node->regs + CAMA_REG_PAK_R1_CONT);
 		writel(CAMA_SEP_R1_SRAM_DEF, node->regs + CAMA_REG_SEP_R1_CTL);
 		writel((node->width - 1U) << 16, node->regs + CAMA_REG_SEP_R1_CROP);
 		writel(node->height, node->regs + CAMA_REG_SEP_R1_VSIZE);
@@ -472,7 +478,7 @@ static void isp6s_configure_hw_start(struct isp6s_video_node *node)
 		writel((node->height - 1U) << 16, node->regs + CAMA_REG_CRP_R3_Y_POS);
 		writel(node->width << 16, node->regs + CAMA_REG_TG_SEN_GRAB_PXL);
 		writel(node->height << 16, node->regs + CAMA_REG_TG_SEN_GRAB_LIN);
-		writel(ISP6S_TG_SEN_MODE_SOT_MODE, node->regs + CAMA_REG_TG_SEN_MODE);
+		writel(ISP6S_TG_SEN_MODE_TIME_STP, node->regs + CAMA_REG_TG_SEN_MODE);
 		writel(0, node->regs + CAMA_REG_IMGO_OFST_ADDR);
 		writel(node->bytesperline - 1U, node->regs + CAMA_REG_IMGO_XSIZE);
 		writel(node->height - 1U, node->regs + CAMA_REG_IMGO_YSIZE);
@@ -481,12 +487,17 @@ static void isp6s_configure_hw_start(struct isp6s_video_node *node)
 		writel(ISP6S_V3_IMGO_CON, node->regs + CAMA_REG_IMGO_CON);
 		writel(ISP6S_V3_IMGO_CON2, node->regs + CAMA_REG_IMGO_CON2);
 		writel(ISP6S_V3_IMGO_CON3, node->regs + CAMA_REG_IMGO_CON3);
+		writel(0, node->regs + CAMA_REG_IMGO_CROP);
 		writel(ISP6S_FBC_RESET, node->regs + CAMA_REG_FBC_IMGO_CTL1);
 		writel(0, node->regs + CAMA_REG_FBC_IMGO_CTL1);
 
 		spin_lock_irqsave(&node->buf_lock, flags);
 		isp6s_arm_initial_locked(node);
 		spin_unlock_irqrestore(&node->buf_lock, flags);
+
+		writel((readl(node->regs + CAMA_REG_CTL_MISC) & ~CAMA_CTL_MISC_DB_HOLD) |
+		       CAMA_CTL_MISC_DB_EN,
+		       node->regs + CAMA_REG_CTL_MISC);
 
 		(void)readl(node->regs + CAMA_REG_CTL_RAW_INT_STATUS);
 		(void)readl(node->regs + CAMA_REG_CTL_RAW_INT2_STATUS);
@@ -501,39 +512,51 @@ static void isp6s_configure_hw_start(struct isp6s_video_node *node)
 			enable_irq(node->irq);
 			node->irq_enabled = true;
 		}
-		writel(ISP6S_TG_SEN_MODE_CMOS_EN | ISP6S_TG_SEN_MODE_SOT_MODE,
+		writel(ISP6S_TG_SEN_MODE_CMOS_EN | ISP6S_TG_SEN_MODE_TIME_STP,
 		       node->regs + CAMA_REG_TG_SEN_MODE);
-		writel(readl(node->regs + CAMA_REG_TG_VF_CON) | BIT(0),
-		       node->regs + CAMA_REG_TG_VF_CON);
+		writel(BIT(0), node->regs + CAMA_REG_TG_VF_CON);
 		return;
 	}
 
 	camsv_hw_reset(node->regs);
 	writel(0, node->regs + CAMSV_REG_INT_EN);
+	writel(readl(node->regs + CAMSV_REG_SPARE0) & ~0x80U,
+	       node->regs + CAMSV_REG_SPARE0);
+	writel(readl(node->regs + CAMSV_REG_CLK_EN) | 0x8005U,
+	       node->regs + CAMSV_REG_CLK_EN);
 	writel(CAMSV_MOD_TG_EN | CAMSV_MOD_PAK_EN | CAMSV_MOD_IMGO_EN |
-	       CAMSV_MOD_DB_LOAD_SRC | CAMSV_MOD_DB_EN,
+	       CAMSV_MOD_DB_LOAD_SRC,
 	       node->regs + CAMSV_REG_MODULE_EN);
 	writel(is_meta ? CAMSV_FMT_RAW8 : CAMSV_FMT_RAW10,
 	       node->regs + CAMSV_REG_FMT_SEL);
 	writel(is_meta ? CAMSV_PAK_RAW8 : CAMSV_PAK_RAW10,
 	       node->regs + CAMSV_REG_PAK);
+	writel((readl(node->regs + CAMSV_REG_TG_PATH_CFG) & ~0x001f0000U) | 0x000e0000U,
+	       node->regs + CAMSV_REG_TG_PATH_CFG);
+	writel(0, node->regs + CAMSV_REG_DMA_FH_EN);
 	writel(grab_pxl << 16, node->regs + CAMSV_REG_TG_SEN_GRAB_PXL);
 	writel(node->height << 16, node->regs + CAMSV_REG_TG_SEN_GRAB_LIN);
-	writel(ISP6S_TG_SEN_MODE_SOT_MODE, node->regs + CAMSV_REG_TG_SEN_MODE);
+	writel(ISP6S_TG_SEN_MODE_TIME_STP | ISP6S_TG_SEN_MODE_DBL_DATA_BUS,
+	       node->regs + CAMSV_REG_TG_SEN_MODE);
 	writel(0, node->regs + CAMSV_REG_IMGO_OFST_ADDR);
 	writel(node->bytesperline - 1U, node->regs + CAMSV_REG_IMGO_XSIZE);
 	writel(node->height - 1U, node->regs + CAMSV_REG_IMGO_YSIZE);
-	writel(node->bytesperline, node->regs + CAMSV_REG_IMGO_STRIDE);
-	writel(ISP6S_V3_IMGO_DRS, node->regs + CAMSV_REG_IMGO_DRS);
-	writel(ISP6S_V3_IMGO_CON, node->regs + CAMSV_REG_IMGO_CON);
-	writel(ISP6S_V3_IMGO_CON2, node->regs + CAMSV_REG_IMGO_CON2);
-	writel(ISP6S_V3_IMGO_CON3, node->regs + CAMSV_REG_IMGO_CON3);
+	writel((node->bytesperline & 0xffffU) | BIT(27) | (0x03U << 16),
+	       node->regs + CAMSV_REG_IMGO_STRIDE);
+	writel(CAMSV_IMGO_CON_VAL, node->regs + CAMSV_REG_IMGO_CON);
+	writel(CAMSV_IMGO_CON2_VAL, node->regs + CAMSV_REG_IMGO_CON2);
+	writel(CAMSV_IMGO_CON3_VAL, node->regs + CAMSV_REG_IMGO_CON3);
+	writel(0, node->regs + CAMSV_REG_IMGO_CROP);
 	writel(ISP6S_FBC_RESET, node->regs + CAMSV_REG_FBC_IMGO_CTL1);
-	writel(0, node->regs + CAMSV_REG_FBC_IMGO_CTL1);
+	writel(CAMSV_FBC_ENABLE, node->regs + CAMSV_REG_FBC_IMGO_CTL1);
 
 	spin_lock_irqsave(&node->buf_lock, flags);
 	isp6s_arm_initial_locked(node);
 	spin_unlock_irqrestore(&node->buf_lock, flags);
+
+	writel(CAMSV_MOD_TG_EN | CAMSV_MOD_PAK_EN | CAMSV_MOD_IMGO_EN |
+	       CAMSV_MOD_DB_LOAD_SRC | CAMSV_MOD_DB_EN,
+	       node->regs + CAMSV_REG_MODULE_EN);
 
 	(void)readl(node->regs + CAMSV_REG_INT_STATUS);
 
@@ -544,10 +567,10 @@ static void isp6s_configure_hw_start(struct isp6s_video_node *node)
 		enable_irq(node->irq);
 		node->irq_enabled = true;
 	}
-	writel(ISP6S_TG_SEN_MODE_CMOS_EN | ISP6S_TG_SEN_MODE_SOT_MODE,
+	writel(ISP6S_TG_SEN_MODE_CMOS_EN | ISP6S_TG_SEN_MODE_TIME_STP |
+	       ISP6S_TG_SEN_MODE_DBL_DATA_BUS,
 	       node->regs + CAMSV_REG_TG_SEN_MODE);
-	writel(readl(node->regs + CAMSV_REG_TG_VF_CON) | BIT(0),
-	       node->regs + CAMSV_REG_TG_VF_CON);
+	writel(BIT(0), node->regs + CAMSV_REG_TG_VF_CON);
 }
 
 static void isp6s_configure_hw_stop(struct isp6s_video_node *node)

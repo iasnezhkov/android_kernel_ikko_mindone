@@ -12,6 +12,7 @@
 #include <asm/barrier.h>
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
+#include <drm/drm_color_mgmt.h>
 #include <drm/drm_crtc_helper.h>
 #include <drm/drm_fourcc.h>
 #include <drm/drm_plane_helper.h>
@@ -895,6 +896,119 @@ static void mtk_drm_crtc_lfr_update(struct drm_crtc *crtc,
 	mtk_ddp_comp_io_cmd(output_comp, cmdq_handle, DSI_LFR_UPDATE, NULL);
 }
 
+static int mtk_crtc_std_kms_check_rsz(struct drm_crtc *crtc,
+				      struct drm_atomic_state *state,
+				      struct drm_crtc_state *crtc_state)
+{
+	struct mtk_drm_crtc *mtk_crtc = to_mtk_crtc(crtc);
+	struct mtk_crtc_state *new_state = to_mtk_crtc_state(crtc_state);
+	struct drm_crtc_state *old_base =
+		drm_atomic_get_old_crtc_state(state, crtc);
+	struct mtk_crtc_state *old_state =
+		to_mtk_crtc_state(old_base ? old_base : crtc->state);
+	struct mtk_drm_private *private = crtc->dev->dev_private;
+	enum addon_scenario prev_scn =
+		old_state ? old_state->lye_state.scn[0] : NONE;
+	enum addon_scenario next_scn = NONE;
+	struct drm_plane *plane0;
+	struct drm_plane_state *pstate;
+	int i, src_w, src_h, dst_x, dst_y, dst_w, dst_h;
+	bool has_plane5 = false;
+
+	if (!crtc_state->active)
+		return 0;
+
+	if (mtk_crtc->layer_nr < PRIMARY_OVL_PHY_LAYER_NR)
+		return 0;
+
+	plane0 = &mtk_crtc->planes[0].base;
+	pstate = drm_atomic_get_new_plane_state(state, plane0);
+	if (!pstate)
+		pstate = plane0->state;
+
+	if (pstate && pstate->crtc == crtc && pstate->fb && pstate->visible) {
+		src_w = drm_rect_width(&pstate->src) >> 16;
+		src_h = drm_rect_height(&pstate->src) >> 16;
+		dst_x = pstate->dst.x1;
+		dst_y = pstate->dst.y1;
+		dst_w = drm_rect_width(&pstate->dst);
+		dst_h = drm_rect_height(&pstate->dst);
+
+		if (src_w != dst_w || src_h != dst_h) {
+			if (!mtk_drm_helper_get_opt(private->helper_opt,
+						    MTK_DRM_OPT_RPO) ||
+			    private->need_vds_path_switch)
+				return -EINVAL;
+			if ((pstate->src.x1 | pstate->src.y1 |
+			     pstate->src.x2 | pstate->src.y2) & 0xffff)
+				return -EINVAL;
+			if (src_w < 5 || src_h < 5 ||
+			    src_w > (int)private->rsz_in_max[0] ||
+			    src_h > (int)private->rsz_in_max[1])
+				return -EINVAL;
+			if (src_w > dst_w || src_h > dst_h ||
+			    dst_w <= 1 || dst_h <= 1)
+				return -EINVAL;
+			if (dst_x < 0 || dst_y < 0 ||
+			    dst_x + dst_w > crtc_state->mode.hdisplay ||
+			    dst_y + dst_h > crtc_state->mode.vdisplay)
+				return -EINVAL;
+			if (pstate->rotation &&
+			    pstate->rotation != DRM_MODE_ROTATE_0)
+				return -EINVAL;
+
+			for (i = 1; i < PRIMARY_OVL_PHY_LAYER_NR; i++) {
+				struct drm_plane *pl = &mtk_crtc->planes[i].base;
+				struct drm_plane_state *ps =
+					drm_atomic_get_new_plane_state(state, pl);
+
+				if (!ps)
+					ps = pl->state;
+				if (!ps || ps->crtc != crtc || !ps->fb || !ps->visible)
+					continue;
+				if (i >= PRIMARY_OVL_PHY_LAYER_NR - 1)
+					has_plane5 = true;
+				if ((drm_rect_width(&ps->src) >> 16) !=
+				    drm_rect_width(&ps->dst) ||
+				    (drm_rect_height(&ps->src) >> 16) !=
+				    drm_rect_height(&ps->dst))
+					return -EINVAL;
+			}
+			if (has_plane5)
+				return -EINVAL;
+
+			next_scn = ONE_SCALING;
+			new_state->rsz_src_roi.x = 0;
+			new_state->rsz_src_roi.y = 0;
+			new_state->rsz_src_roi.width = src_w;
+			new_state->rsz_src_roi.height = src_h;
+			new_state->rsz_dst_roi.x = dst_x;
+			new_state->rsz_dst_roi.y = dst_y;
+			new_state->rsz_dst_roi.width = dst_w;
+			new_state->rsz_dst_roi.height = dst_h;
+		}
+	}
+
+	new_state->lye_state.scn[0] = next_scn;
+	new_state->lye_state.lc_tgt_layer = 0;
+	if (next_scn == NONE) {
+		new_state->rsz_src_roi.x = 0;
+		new_state->rsz_src_roi.y = 0;
+		new_state->rsz_src_roi.width = crtc_state->mode.hdisplay;
+		new_state->rsz_src_roi.height = crtc_state->mode.vdisplay;
+		new_state->rsz_dst_roi = new_state->rsz_src_roi;
+	}
+
+	if (prev_scn != next_scn) {
+		int ret = drm_atomic_add_affected_planes(state, crtc);
+
+		if (ret)
+			return ret;
+	}
+
+	return 0;
+}
+
 static int mtk_drm_crtc_atomic_check(struct drm_crtc *crtc,
 				     struct drm_atomic_state *state)
 {
@@ -906,6 +1020,15 @@ static int mtk_drm_crtc_atomic_check(struct drm_crtc *crtc,
 	struct drm_property_blob *blob;
 	unsigned int blob_id = new_state->prop_val[CRTC_PROP_COLOR_TRANSFORM];
 	int unity, i, ret = 0;
+
+	if (mtk_crtc_state_is_standard_kms(crtc, crtc_state)) {
+		if (crtc_state->ctm &&
+		    crtc_state->ctm->length != sizeof(struct drm_color_ctm))
+			return -EINVAL;
+		ret = mtk_crtc_std_kms_check_rsz(crtc, state, crtc_state);
+		if (ret)
+			return ret;
+	}
 
 	if (private->data->mmsys_id != MMSYS_MT6789 ||
 	    new_state->prop_val[CRTC_PROP_AOSP_CCORR_LINEAR] || !blob_id)
@@ -1966,6 +2089,8 @@ static struct mtk_ddp_comp *mtk_crtc_std_kms_ovl(struct drm_crtc *crtc,
 						 unsigned int *ovl_idx)
 {
 	struct mtk_ddp_comp *comp;
+	struct mtk_crtc_state *crtc_state =
+		crtc->state ? to_mtk_crtc_state(crtc->state) : NULL;
 	int layer_num;
 
 	BUILD_BUG_ON(PRIMARY_OVL_PHY_LAYER_NR > OVL_LAYER_NR);
@@ -1977,6 +2102,8 @@ static struct mtk_ddp_comp *mtk_crtc_std_kms_ovl(struct drm_crtc *crtc,
 	layer_num = mtk_ovl_layer_num(comp);
 	if (layer_num <= 0)
 		return NULL;
+	if (crtc_state && crtc_state->lye_state.scn[0] == ONE_SCALING)
+		layer_num = 1;
 
 	if (plane_index >= (unsigned int)layer_num) {
 		plane_index -= (unsigned int)layer_num;
@@ -3671,6 +3798,63 @@ unsigned int mtk_crtc_get_idle_interval(struct drm_crtc *crtc, unsigned int fps)
 	return idle_interval;
 }
 
+static bool mtk_mode_timing_equal(const struct drm_display_mode *a,
+	const struct drm_display_mode *b)
+{
+	return a->clock == b->clock &&
+		a->hdisplay == b->hdisplay &&
+		a->hsync_start == b->hsync_start &&
+		a->hsync_end == b->hsync_end &&
+		a->htotal == b->htotal &&
+		a->vdisplay == b->vdisplay &&
+		a->vsync_start == b->vsync_start &&
+		a->vsync_end == b->vsync_end &&
+		a->vtotal == b->vtotal &&
+		a->flags == b->flags &&
+		a->hskew == b->hskew;
+}
+
+static bool mtk_crtc_can_seamless_vfp(struct drm_crtc *crtc,
+	const struct drm_display_mode *old_mode,
+	const struct drm_display_mode *new_mode)
+{
+	struct mtk_panel_params *panel_params;
+	int old_vfp, new_vfp;
+
+	if (!old_mode || !new_mode)
+		return false;
+
+	if (mtk_crtc_is_frame_trigger_mode(crtc))
+		return false;
+
+	panel_params = mtk_drm_get_lcm_ext_params(crtc);
+	if (!panel_params || !panel_params->dyn_fps.switch_en ||
+	    panel_params->change_fps_by_vfp_send_cmd)
+		return false;
+
+	if (old_mode->clock != new_mode->clock ||
+	    old_mode->hdisplay != new_mode->hdisplay ||
+	    old_mode->hsync_start != new_mode->hsync_start ||
+	    old_mode->hsync_end != new_mode->hsync_end ||
+	    old_mode->htotal != new_mode->htotal ||
+	    old_mode->vdisplay != new_mode->vdisplay ||
+	    old_mode->flags != new_mode->flags ||
+	    old_mode->hskew != new_mode->hskew)
+		return false;
+
+	if ((old_mode->vsync_end - old_mode->vsync_start) !=
+	    (new_mode->vsync_end - new_mode->vsync_start) ||
+	    (old_mode->vtotal - old_mode->vsync_end) !=
+	    (new_mode->vtotal - new_mode->vsync_end))
+		return false;
+
+	old_vfp = old_mode->vsync_start - old_mode->vdisplay;
+	new_vfp = new_mode->vsync_start - new_mode->vdisplay;
+
+	return old_vfp > 0 && new_vfp > 0 && old_vfp != new_vfp &&
+		drm_mode_vrefresh(old_mode) != drm_mode_vrefresh(new_mode);
+}
+
 static unsigned int mtk_crtc_find_disp_mode_idx(struct drm_crtc *crtc,
 	const struct drm_display_mode *mode)
 {
@@ -3683,9 +3867,7 @@ static unsigned int mtk_crtc_find_disp_mode_idx(struct drm_crtc *crtc,
 	for (i = 0; i < mtk_crtc->avail_modes_num; i++) {
 		struct drm_display_mode *avail = &mtk_crtc->avail_modes[i];
 
-		if (avail->hdisplay == mode->hdisplay &&
-		    avail->vdisplay == mode->vdisplay &&
-		    drm_mode_vrefresh(avail) == drm_mode_vrefresh(mode))
+		if (mtk_mode_timing_equal(avail, mode))
 			return i;
 	}
 
@@ -3742,7 +3924,6 @@ void mtk_drm_crtc_mode_check(struct drm_crtc *crtc,
 		new_mtk_state->prop_val[CRTC_PROP_DISP_MODE_IDX])
 		return;
 
-	/*connector is changed , update mode_idx to new one*/
 	if (of_property_read_bool(priv->mmsys_dev->of_node, "enable_output_int_switch")
 		&& old_state->connectors_changed) {
 		DDPMSG("%s++ from %u to %u when connectors changed\n", __func__,
@@ -3752,12 +3933,13 @@ void mtk_drm_crtc_mode_check(struct drm_crtc *crtc,
 		old_mtk_state->prop_val[CRTC_PROP_DISP_MODE_IDX] =
 			new_mtk_state->prop_val[CRTC_PROP_DISP_MODE_IDX];
 	}
-	if (mtk_crtc->res_switch || mtk_crtc->skip_unnecessary_switch) {
-		//workaround for hwc
-		if (mtk_crtc->mode_idx
-			== old_mtk_state->prop_val[CRTC_PROP_DISP_MODE_IDX]) {
-			new_mtk_state->prop_val[CRTC_PROP_DISP_MODE_IDX]
-				= mtk_crtc->mode_idx;
+	if (!standard_kms) {
+		if (mtk_crtc->res_switch || mtk_crtc->skip_unnecessary_switch) {
+			if (mtk_crtc->mode_idx
+				== old_mtk_state->prop_val[CRTC_PROP_DISP_MODE_IDX]) {
+				new_mtk_state->prop_val[CRTC_PROP_DISP_MODE_IDX]
+					= mtk_crtc->mode_idx;
+			}
 		}
 	}
 
@@ -3765,9 +3947,10 @@ void mtk_drm_crtc_mode_check(struct drm_crtc *crtc,
 		old_mtk_state->prop_val[CRTC_PROP_DISP_MODE_IDX],
 		new_mtk_state->prop_val[CRTC_PROP_DISP_MODE_IDX]);
 
-	/* Update mode & adjusted_mode in CRTC */
 	mode = mtk_drm_crtc_avail_disp_mode(crtc,
 		new_mtk_state->prop_val[CRTC_PROP_DISP_MODE_IDX]);
+	if (!mode)
+		return;
 
 	copy_drm_disp_mode(mode, &new_state->mode);
 	new_state->mode.hskew = mode->hskew;
@@ -3777,7 +3960,8 @@ void mtk_drm_crtc_mode_check(struct drm_crtc *crtc,
 	new_state->adjusted_mode.hskew = mode->hskew;
 	drm_mode_set_crtcinfo(&new_state->adjusted_mode, 0);
 
-	if (seamless_vrefresh) {
+	if (seamless_vrefresh &&
+	    mtk_crtc_can_seamless_vfp(crtc, &old_state->mode, mode)) {
 		DDPMSG("%s seamless %d -> %d Hz, keep panel powered\n",
 			__func__, drm_mode_vrefresh(&old_state->mode),
 			drm_mode_vrefresh(&new_state->adjusted_mode));
@@ -4304,6 +4488,60 @@ static void mtk_crtc_update_ddp_state(struct drm_crtc *crtc,
 				cmdq_handle);
 			mtk_crtc_update_hrt_state(crtc, pan_disp_frame_weight, NULL,
 				cmdq_handle);
+			if (standard_kms) {
+				struct mtk_drm_crtc *mtk_crtc =
+					to_mtk_crtc(crtc);
+				bool resumed = old_crtc_state &&
+					       !old_crtc_state->active &&
+					       crtc->state->active;
+				enum addon_scenario old_scn =
+					resumed ? NONE
+						: old_mtk_state->lye_state.scn[0];
+				enum addon_scenario new_scn =
+					crtc_state->lye_state.scn[0];
+				bool roi_changed = !resumed && (
+					old_mtk_state->rsz_src_roi.x != crtc_state->rsz_src_roi.x ||
+					old_mtk_state->rsz_src_roi.y != crtc_state->rsz_src_roi.y ||
+					old_mtk_state->rsz_src_roi.width != crtc_state->rsz_src_roi.width ||
+					old_mtk_state->rsz_src_roi.height != crtc_state->rsz_src_roi.height ||
+					old_mtk_state->rsz_dst_roi.x != crtc_state->rsz_dst_roi.x ||
+					old_mtk_state->rsz_dst_roi.y != crtc_state->rsz_dst_roi.y ||
+					old_mtk_state->rsz_dst_roi.width != crtc_state->rsz_dst_roi.width ||
+					old_mtk_state->rsz_dst_roi.height != crtc_state->rsz_dst_roi.height);
+
+				if (old_scn == ONE_SCALING &&
+				    (new_scn != ONE_SCALING || roi_changed))
+					_mtk_crtc_lye_addon_module_disconnect(
+						crtc, mtk_crtc->ddp_mode,
+						&old_mtk_state->lye_state,
+						cmdq_handle);
+				if (new_scn == ONE_SCALING &&
+				    (old_scn != ONE_SCALING || roi_changed))
+					_mtk_crtc_lye_addon_module_connect(
+						crtc, mtk_crtc->ddp_mode,
+						&crtc_state->lye_state,
+						cmdq_handle);
+				if (old_scn != new_scn) {
+					struct mtk_ddp_comp *comp0 =
+						mtk_crtc_get_comp(crtc, 0, 0);
+					struct mtk_ddp_comp *comp1 =
+						mtk_crtc_get_comp(crtc, 0, 1);
+					int k;
+
+					if (comp0 &&
+					    mtk_ddp_comp_get_type(comp0->id) == MTK_DISP_OVL &&
+					    mtk_ovl_layer_num(comp0) > 1)
+						mtk_ddp_comp_layer_off(comp0, 1, 0, cmdq_handle);
+					if (comp1 &&
+					    mtk_ddp_comp_get_type(comp1->id) == MTK_DISP_OVL) {
+						int n1 = mtk_ovl_layer_num(comp1);
+
+						for (k = 0; k < n1; k++)
+							mtk_ddp_comp_layer_off(comp1, k, 0,
+									       cmdq_handle);
+					}
+				}
+			}
 			DRM_MMP_MARK(layering_blob, 0,
 				pan_disp_frame_weight | 0xffff0000);
 		}
@@ -6555,28 +6793,37 @@ void mtk_crtc_restore_plane_setting(struct mtk_drm_crtc *mtk_crtc)
 		struct mtk_drm_private *priv = crtc->dev->dev_private;
 		struct drm_plane *plane = &mtk_crtc->planes[i].base;
 		struct mtk_plane_state *plane_state;
+		unsigned int ovl_idx = i;
 
 		plane_state = to_mtk_plane_state(plane->state);
-		if (i >= OVL_PHY_LAYER_NR && !plane_state->comp_state.comp_id)
+		if (mtk_crtc_is_standard_kms(crtc)) {
+			if (i >= PRIMARY_OVL_PHY_LAYER_NR)
+				continue;
+			comp = mtk_crtc_std_kms_ovl(crtc, i, &ovl_idx);
+			if (comp)
+				mtk_ddp_comp_layer_off(comp, ovl_idx, 0,
+						       cmdq_handle);
 			continue;
-		if (plane_state->comp_state.comp_id)
-			comp = priv->ddp_comp[plane_state->comp_state.comp_id];
-		else {
-			struct mtk_crtc_ddp_ctx *ddp_ctx;
+		} else {
+			if (i >= OVL_PHY_LAYER_NR && !plane_state->comp_state.comp_id)
+				continue;
+			if (plane_state->comp_state.comp_id)
+				comp = priv->ddp_comp[plane_state->comp_state.comp_id];
+			else {
+				struct mtk_crtc_ddp_ctx *ddp_ctx;
 
-			/* TODO: all plane should contain proper mtk_plane_state
-			 */
-			ddp_ctx = &mtk_crtc->ddp_ctx[mtk_crtc->ddp_mode];
-			comp = ddp_ctx->ddp_comp[DDP_FIRST_PATH][0];
+				ddp_ctx = &mtk_crtc->ddp_ctx[mtk_crtc->ddp_mode];
+				comp = ddp_ctx->ddp_comp[DDP_FIRST_PATH][0];
+			}
 		}
 
 		if (comp == NULL)
 			continue;
 
 		if (mtk_crtc->is_dual_pipe) {
-			mtk_crtc_dual_layer_config(mtk_crtc, comp, i, plane_state, cmdq_handle);
+			mtk_crtc_dual_layer_config(mtk_crtc, comp, ovl_idx, plane_state, cmdq_handle);
 		} else {
-			mtk_ddp_comp_layer_config(comp, i, plane_state, cmdq_handle);
+			mtk_ddp_comp_layer_config(comp, ovl_idx, plane_state, cmdq_handle);
 		}
 		if (comp->id == DDP_COMPONENT_OVL2_2L
 			&& mtk_crtc->is_dual_pipe) {
@@ -6628,8 +6875,11 @@ static void mtk_crtc_disable_plane_setting(struct mtk_drm_crtc *mtk_crtc)
 		struct mtk_plane_state *plane_state
 			= to_mtk_plane_state(plane->state);
 
-		if (i < OVL_PHY_LAYER_NR || plane_state->comp_state.comp_id) {
+		if (i < OVL_PHY_LAYER_NR || plane_state->comp_state.comp_id ||
+		    (mtk_crtc_is_standard_kms(&mtk_crtc->base) &&
+		     i < PRIMARY_OVL_PHY_LAYER_NR)) {
 			plane_state->pending.enable = 0;
+			plane_state->pending.prop_val[PLANE_PROP_COMPRESS] = 0;
 		}
 	}
 }
@@ -7293,7 +7543,8 @@ void mtk_drm_crtc_enable(struct drm_crtc *crtc, bool skip_esd)
 	CRTC_MMP_MARK(crtc_id, enable, 1, 3);
 
 	/* 7. disconnect addon module and config */
-	mtk_crtc_connect_addon_module(crtc);
+	if (!mtk_crtc_is_standard_kms(crtc))
+		mtk_crtc_connect_addon_module(crtc);
 
 	/* 8. restore OVL setting */
 	mtk_crtc_restore_plane_setting(mtk_crtc);
@@ -7688,6 +7939,9 @@ struct drm_display_mode *mtk_drm_crtc_avail_disp_mode(struct drm_crtc *crtc,
 
 		mtk_crtc = to_mtk_crtc(crtc0);
 	}
+
+	if (!mtk_crtc->avail_modes || !mtk_crtc->avail_modes_num)
+		return NULL;
 
 	if (idx >= mtk_crtc->avail_modes_num) {
 		DDPPR_ERR("%s idx:%u exceed avail_num:%u", __func__,
@@ -9458,7 +9712,9 @@ void mtk_drm_crtc_plane_disable(struct drm_crtc *crtc, struct drm_plane *plane,
 			if (ovl)
 				mtk_ddp_comp_layer_off(ovl, ovl_idx, 0,
 						cmdq_handle);
-			else
+			else if (plane_index != PRIMARY_OVL_PHY_LAYER_NR - 1 ||
+				 to_mtk_crtc_state(crtc->state)->lye_state.scn[0] !=
+				 ONE_SCALING)
 				DDPPR_ERR("%s: no OVL window for plane %u\n",
 					__func__, plane_index);
 		} else {
@@ -9569,7 +9825,8 @@ void mtk_drm_crtc_plane_update(struct drm_crtc *crtc, struct drm_plane *plane,
 		comp = mtk_crtc_std_kms_ovl(crtc, plane_index, &ovl_idx);
 		if (comp)
 			mtk_ddp_comp_layer_off(comp, ovl_idx, 0, cmdq_handle);
-		else
+		else if (plane_index != PRIMARY_OVL_PHY_LAYER_NR - 1 ||
+			 state->lye_state.scn[0] != ONE_SCALING)
 			DDPPR_ERR("%s: no OVL window for plane %u\n",
 				__func__, plane_index);
 	} else if (state->prop_val[CRTC_PROP_USER_SCEN] &
@@ -9952,11 +10209,63 @@ int mtk_crtc_gce_flush(struct drm_crtc *crtc, void *gce_cb,
 	if (cb_data == cmdq_handle)
 		is_from_dal = 1;
 
-	/* apply color matrix if crtc0 is DL */
-	ccorr_config = mtk_crtc_get_color_matrix_data(crtc);
-	if (drm_crtc_index(crtc) == 0 && (!mtk_crtc_is_dc_mode(crtc)))
-		mtk_crtc_dl_config_color_matrix(crtc, ccorr_config,
-						cmdq_handle);
+	if (drm_crtc_index(crtc) == 0 && (!mtk_crtc_is_dc_mode(crtc))) {
+		if (mtk_crtc_is_standard_kms(crtc)) {
+			if (!is_from_dal && crtc->state &&
+			    (crtc->state->color_mgmt_changed ||
+			     crtc->state->active_changed)) {
+				struct disp_ccorr_config std_ctm;
+				struct drm_mtk_ccorr_caps caps;
+				int unity, r, c;
+				bool is_identity = true;
+
+				memset(&std_ctm, 0, sizeof(std_ctm));
+				mtk_get_ccorr_caps(&caps);
+				unity = caps.ccorr_bit == 12 ? 1024 : 2048;
+				std_ctm.color_matrix[15] = unity;
+				if (crtc->state->ctm &&
+				    crtc->state->ctm->length ==
+					    sizeof(struct drm_color_ctm)) {
+					const struct drm_color_ctm *ctm =
+						crtc->state->ctm->data;
+					int shift = caps.ccorr_bit == 12 ? 22 : 21;
+					u64 half = 1ULL << (shift - 1);
+					s64 lo = -(s64)(unity << 1);
+					s64 hi = (s64)(unity << 1) - 1;
+
+					for (r = 0; r < 3; r++) {
+						for (c = 0; c < 3; c++) {
+							u64 raw = ctm->matrix[r * 3 + c];
+							bool neg = (raw & BIT_ULL(63)) != 0;
+							u64 mag = min_t(u64, raw & ~BIT_ULL(63),
+									4ULL << 32);
+							s64 v = (s64)((mag + half) >> shift);
+
+							if (neg)
+								v = -v;
+							v = clamp_t(s64, v, lo, hi);
+							std_ctm.color_matrix[c * 4 + r] = (int32_t)v;
+							if ((r == c && v != unity) ||
+							    (r != c && v != 0))
+								is_identity = false;
+						}
+					}
+				} else {
+					std_ctm.color_matrix[0] = unity;
+					std_ctm.color_matrix[5] = unity;
+					std_ctm.color_matrix[10] = unity;
+				}
+				std_ctm.mode = is_identity ? 0 : 1;
+				std_ctm.featureFlag = false;
+				mtk_crtc_dl_config_color_matrix(crtc, &std_ctm,
+								cmdq_handle);
+			}
+		} else {
+			ccorr_config = mtk_crtc_get_color_matrix_data(crtc);
+			mtk_crtc_dl_config_color_matrix(crtc, ccorr_config,
+							cmdq_handle);
+		}
+	}
 
 	if (mtk_crtc_is_dc_mode(crtc) ||
 		(state->prop_val[CRTC_PROP_OUTPUT_ENABLE] && crtc_index != 0)) {
@@ -10502,7 +10811,7 @@ static void mtk_drm_crtc_atomic_flush(struct drm_crtc *crtc,
 	}
 
 	for_each_comp_in_cur_crtc_path(comp, mtk_crtc, i, j) {
-		if (crtc->state->color_mgmt_changed)
+		if (crtc->state->color_mgmt_changed && crtc->state->gamma_lut)
 			mtk_ddp_gamma_set(comp, crtc->state, cmdq_handle);
 		mtk_ddp_comp_io_cmd(comp, cmdq_handle,
 				PMQOS_UPDATE_BW, NULL);
@@ -10511,7 +10820,8 @@ static void mtk_drm_crtc_atomic_flush(struct drm_crtc *crtc,
 	}
 	if (mtk_crtc->is_dual_pipe) {
 		for_each_comp_in_dual_pipe(comp, mtk_crtc, i, j) {
-			if (crtc->state->color_mgmt_changed)
+			if (crtc->state->color_mgmt_changed &&
+			    crtc->state->gamma_lut)
 				mtk_ddp_gamma_set(comp, crtc->state, cmdq_handle);
 			mtk_ddp_comp_io_cmd(comp, cmdq_handle,
 					PMQOS_UPDATE_BW, NULL);
@@ -11949,8 +12259,8 @@ int mtk_drm_crtc_create(struct drm_device *drm_dev,
 				    &mtk_crtc->panel_ext);
 
 	drm_mode_crtc_set_gamma_size(&mtk_crtc->base, MTK_LUT_SIZE);
-	/* TODO: Skip color mgmt first */
-	// drm_crtc_enable_color_mgmt(&mtk_crtc->base, 0, false, MTK_LUT_SIZE);
+	if (pipe == 0 && priv->data->mmsys_id == MMSYS_MT6789)
+		drm_crtc_enable_color_mgmt(&mtk_crtc->base, 0, true, 0);
 	priv->crtc[pipe] = &mtk_crtc->base;
 	priv->num_pipes++;
 

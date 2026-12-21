@@ -37,6 +37,8 @@ MUTANTS = (
      'CUSTOM1: VC_INFO2[3] declares VC 0 DT 0x30, which the sensor does not send'),
     ('video-pd-off', (('imx766_normal_video_setting', '\t0x30B4, 0x01,', '\t0x30B4, 0x00,'),),
      'VIDEO_PREVIEW: PDAF capacity 1 without PD output'),
+    ('custom2-pd-off', (('imx766_custom2_setting', '\t0x30B4, 0x01,', '\t0x30B4, 0x00,'),),
+     'CUSTOM2: PDAF capacity 1 without PD output'),
     ('slim-writes-hs', ((None, '\treturn preview_setting();\n', '\treturn hs_video_setting();\n'),),
      'SLIM_VIDEO: VC 0 DT 0x2b carries 2048x1152 per frame, VC_INFO2[0] declares 4096x3072'),
     ('dol-on', (('imx766_custom3_setting', '\t0x33D0, 0x00,', '\t0x33D0, 0x01,'),),
@@ -132,15 +134,26 @@ def vc_info(text):
     return result
 
 
+def bool_params(text):
+    return {name: val == 'true'
+            for name, val in re.findall(r'^static\s+bool\s+(\w+)\s*=\s*(true|false)\s*;', text, re.M)}
+
+
 def switch_map(body, value_pattern):
     labels, result = [], {}
-    for match in re.finditer(r'case MSDK_SCENARIO_ID_(\w+):|(default):|' + value_pattern, body):
+    for match in re.finditer(r'case MSDK_SCENARIO_ID_(\w+):|(default):|\b(break)\s*;|' + value_pattern, body):
         if match.group(1) or match.group(2):
             labels.append(match.group(1) or 'default')
+            continue
+        if match.group(3):
+            if labels:
+                raise SystemExit(f'{CHECK}: switch case {labels} broke without a matched value')
             continue
         for label in labels:
             result[label] = number(match.group(match.lastindex))
         labels = []
+    if labels:
+        raise SystemExit(f'{CHECK}: switch case {labels} ended without a matched value')
     return result
 
 
@@ -152,7 +165,33 @@ def vc_index(text):
 def capacity(text):
     start = one(r'case SENSOR_FEATURE_GET_SENSOR_PDAF_CAPACITY:', text, 'PDAF capacity case').end()
     body = block(text, text.index('switch (*feature_data)', start))
-    return switch_map(body, r'\*\(MUINT32 \*\)\(uintptr_t\)\(\*\(feature_data\+1\)\) = (\d+);')
+    params = bool_params(text)
+    assign_re = (
+        r'\*\(MUINT32 \*\)\(uintptr_t\)\(\*\(feature_data\+1\)\)\s*=\s*'
+        r'(?:(\d+)|(?:READ_ONCE\(\s*(\w+)\s*\)|(\w+))\s*\?\s*(\d+)\s*:\s*(\d+))\s*;'
+    )
+    labels, result = [], {}
+    for match in re.finditer(r'case MSDK_SCENARIO_ID_(\w+):|(default):|\b(break)\s*;|' + assign_re, body):
+        if match.group(1) or match.group(2):
+            labels.append(match.group(1) or 'default')
+            continue
+        if match.group(3):
+            if labels:
+                raise SystemExit(f'{CHECK}: PDAF capacity case {labels} broke without a matched value')
+            continue
+        if match.group(4) is not None:
+            value = number(match.group(4))
+        else:
+            param_name = match.group(5) or match.group(6)
+            if param_name not in params:
+                raise SystemExit(f'{CHECK}: unknown boolean param {param_name} in PDAF capacity')
+            value = number(match.group(7) if params[param_name] else match.group(8))
+        for label in labels:
+            result[label] = value
+        labels = []
+    if labels:
+        raise SystemExit(f'{CHECK}: PDAF capacity case {labels} ended without a matched value')
+    return result
 
 
 def info(text):

@@ -28,6 +28,8 @@ typedef s64 ktime_t;
 #define __iomem
 #define __user
 #define THIS_MODULE NULL
+#define module_param(name, type, perm)
+#define MODULE_PARM_DESC(name, desc)
 #define GFP_KERNEL 0
 #define BIT(nr) (1UL << (nr))
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
@@ -211,6 +213,7 @@ struct device {
 	int pm_active;
 	int pm_autosuspend_ms;
 	int pm_fail_rc;
+	int (*pm_runtime_suspend_cb)(struct device *dev);
 	int refcount;
 };
 struct attribute { const char *name; };
@@ -221,11 +224,28 @@ struct attribute_group { struct attribute **attrs; };
 #define DEVICE_ATTR_RW(n) struct device_attribute dev_attr_##n = { .attr = { .name = #n } }
 
 struct dev_pm_ops {
+	int (*suspend)(struct device *dev);
+	int (*resume)(struct device *dev);
 	int (*runtime_suspend)(struct device *dev);
 	int (*runtime_resume)(struct device *dev);
 	int (*runtime_idle)(struct device *dev);
 };
+#define SET_SYSTEM_SLEEP_PM_OPS(s, r) .suspend = s, .resume = r,
 #define SET_RUNTIME_PM_OPS(s, r, i) .runtime_suspend = s, .runtime_resume = r, .runtime_idle = i,
+struct device_link { struct device *consumer; struct device *supplier; };
+#define DL_FLAG_STATELESS BIT(0)
+static inline struct device_link *device_link_add(struct device *consumer,
+						  struct device *supplier,
+						  u32 flags)
+{
+	(void)consumer; (void)supplier; (void)flags;
+	return (struct device_link *)0x1;
+}
+static inline void device_link_remove(struct device *consumer,
+				      struct device *supplier)
+{
+	(void)consumer; (void)supplier;
+}
 
 static inline const char *dev_name(const struct device *dev)
 {
@@ -475,6 +495,20 @@ static inline void pm_runtime_disable(struct device *dev) { dev->pm_enabled = 0;
 static inline void pm_runtime_set_autosuspend_delay(struct device *dev, int ms) { dev->pm_autosuspend_ms = ms; }
 static inline void pm_runtime_use_autosuspend(struct device *dev) { (void)dev; }
 static inline void pm_runtime_dont_use_autosuspend(struct device *dev) { (void)dev; }
+static inline int pm_runtime_force_suspend(struct device *dev)
+{
+	int ret = 0;
+
+	if (dev->pm_active && dev->pm_runtime_suspend_cb)
+		ret = dev->pm_runtime_suspend_cb(dev);
+	if (!ret)
+		dev->pm_active = 0;
+	return ret;
+}
+static inline int pm_runtime_force_resume(struct device *dev)
+{
+	return 0;
+}
 
 #define MEDIA_ENT_F_CAM_SENSOR 1
 #define MEDIA_ENT_F_LENS 2

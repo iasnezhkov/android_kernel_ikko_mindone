@@ -89,8 +89,9 @@ static void mt_usb_gadget_disconnect(struct musb *musb)
 
 	if (musb->gadget_driver && musb->gadget_driver->disconnect) {
 		musb->gadget_driver->disconnect(&musb->g);
-		musb->g.speed = USB_SPEED_UNKNOWN;
 	}
+	musb->g.speed = USB_SPEED_UNKNOWN;
+	musb_clear_vbus_draw(musb);
 
 	usb_gadget_set_state(&musb->g, USB_STATE_NOTATTACHED);
 }
@@ -134,6 +135,8 @@ static void mt_usb_set_mailbox(struct otg_switch_mtk *otg_sx,
 		musb->is_host = false;
 		mt_usb_disconnect(); /* sync to UI */
 		mt_usb_gadget_disconnect(musb); /* sync to UI */
+		musb->g.speed = USB_SPEED_UNKNOWN;
+		musb_clear_vbus_draw(musb);
 		otg_sx->sw_state &= ~MUSB_VBUS_VALID;
 		break;
 	case MUSB_VBUS_VALID:

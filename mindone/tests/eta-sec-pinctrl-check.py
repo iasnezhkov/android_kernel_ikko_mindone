@@ -105,7 +105,12 @@ struct charger_ops {
 	int (*event)(struct charger_device *, u32, u32);
 };
 
-enum { ETA_OP_ENABLE = 1, ETA_OP_IS_ENABLED = 2 };
+enum {
+	ETA_OP_ENABLE = 1,
+	ETA_OP_IS_ENABLED = 2,
+	ETA_OP_ENABLE_OTG = 3,
+	ETA_OP_SET_BOOST_LIMIT = 4,
+};
 
 static struct power_supply_desc eta6965_psy_desc;
 static struct regulator_desc eta6965_otg_vbus_desc;
@@ -130,10 +135,10 @@ static int eta_op_kick_wdt(struct charger_device *d) { (void)d; return 0; }
 static int eta_op_enable_term(struct charger_device *d, bool b) { (void)d; (void)b; return 0; }
 static int eta_op_enable_safety_timer(struct charger_device *d, bool b) { (void)d; (void)b; return 0; }
 static int eta_op_is_safety_timer_enabled(struct charger_device *d, bool *b) { (void)d; *b = false; return 0; }
-static int eta_op_enable_otg(struct charger_device *d, bool b) { (void)d; (void)b; return 0; }
-static int eta_op_set_boost_ilim(struct charger_device *d, u32 v) { (void)d; (void)v; return 0; }
 static int eta_op_dump_registers(struct charger_device *d) { (void)d; return 0; }
 static int eta_op_event(struct charger_device *d, u32 e, u32 a) { (void)d; (void)e; (void)a; return 0; }
+static void eta6965_otg_off_disarm_locked(void *e) { (void)e; }
+static void eta6965_otg_off_arm_locked(void *e, bool h) { (void)e; (void)h; }
 
 static struct pinctrl mock_pinctrl = { 1 };
 static struct pinctrl_state mock_low = { "psc_chg_en_low" };
@@ -149,6 +154,7 @@ static int mock_pin_select_count;
 static int mock_psy_reg_count;
 static int mock_reg_reg_count;
 static bool mock_reg01_en[2];
+static bool mock_otg_en[2];
 static int mock_select_err;
 static int mock_logic_err;
 
@@ -238,6 +244,16 @@ static int eta6965_logic(struct eta6965_device *eta, u32 op, u32 arg, u32 *out)
 		*out = mock_reg01_en[idx] ? 1 : 0;
 		return 0;
 	}
+	if (op == ETA_OP_ENABLE_OTG) {
+		if (mock_logic_err)
+			return mock_logic_err;
+		mutex_lock(&eta->lock);
+		mock_otg_en[idx] = arg != 0;
+		mutex_unlock(&eta->lock);
+		return 0;
+	}
+	if (op == ETA_OP_SET_BOOST_LIMIT)
+		return 0;
 	return -EINVAL;
 }
 '''
@@ -265,10 +281,13 @@ static void reset_mocks(void)
 	mock_reg_reg_count = 0;
 	mock_reg01_en[0] = false;
 	mock_reg01_en[1] = false;
+	mock_otg_en[0] = false;
+	mock_otg_en[1] = false;
 	mock_select_err = 0;
 	mock_logic_err = 0;
 	g_eta6965 = NULL;
 	g_eta6965_sec = NULL;
+	eta6965_primary_otg_active = false;
 	eta6965_otg_binding = NULL;
 	eta6965_sec_binding = NULL;
 }
@@ -279,6 +298,7 @@ int main(void)
 	struct device sec_dev = { .bound = true, .links = { .status = DL_DEV_DRIVER_BOUND } };
 	struct eta6965_device pri = { .dev = &pri_dev, .is_secondary = false };
 	struct eta6965_device sec = { .dev = &sec_dev, .is_secondary = true };
+	struct charger_device pri_chg = { .drvdata = &pri };
 	struct charger_device sec_chg = { .drvdata = &sec };
 	struct platform_device sec_pdev = { 0 };
 	struct i2c_client pri_client = { .data = &pri };
@@ -306,6 +326,9 @@ int main(void)
 
 	assert(eta6965_chg_ops.is_chip_enabled(&sec_chg, &en) == 0 && !en);
 	assert(eta6965_chg_ops.enable_chip(&sec_chg, true) == -ENODEV);
+	assert(eta6965_chg_ops.enable(&sec_chg, true) == -ENODEV);
+	assert(eta6965_chg_ops.enable_otg(&sec_chg, true) == -EOPNOTSUPP);
+	assert(eta6965_chg_ops.set_boost_current_limit(&sec_chg, 1200000) == -EOPNOTSUPP);
 
 	mock_pinctrl_err = -EPROBE_DEFER;
 	assert(eta6965_plat_probe(&sec_pdev) == -EPROBE_DEFER);
@@ -340,6 +363,14 @@ int main(void)
 	assert(eta6965_chg_ops.is_chip_enabled(&sec_chg, &en) == 0 && !en);
 
 	assert(eta6965_chg_ops.enable_chip(&sec_chg, true) == 0);
+	assert(mock_reg01_en[1] && !strcmp(mock_last_pin, "psc_chg_en_low"));
+	assert(eta6965_chg_ops.enable_otg(&pri_chg, true) == 0);
+	assert(mock_otg_en[0] && !mock_reg01_en[1] && !strcmp(mock_last_pin, "psc_chg_en_high"));
+	assert(eta6965_chg_ops.enable(&sec_chg, true) == -EBUSY);
+	assert(eta6965_chg_ops.enable_chip(&sec_chg, true) == -EBUSY);
+	assert(eta6965_chg_ops.enable_otg(&pri_chg, false) == 0);
+	assert(!mock_otg_en[0]);
+	assert(eta6965_chg_ops.enable_chip(&sec_chg, true) == 0);
 	assert(!strcmp(mock_last_pin, "psc_chg_en_low"));
 
 	pin_selects = mock_pin_select_count;
@@ -352,6 +383,14 @@ int main(void)
 	assert(!mock_reg01_en[1] && !strcmp(mock_last_pin, "psc_chg_en_high"));
 	assert(sec.pinctrl == &mock_pinctrl);
 
+	assert(eta6965_chg_ops.enable_chip(&sec_chg, true) == 0);
+	assert(mock_reg01_en[1] && !strcmp(mock_last_pin, "psc_chg_en_low"));
+	assert(eta6965_chg_ops.enable_otg(&pri_chg, true) == 0);
+	assert(mock_otg_en[0] && !mock_reg01_en[1] && !strcmp(mock_last_pin, "psc_chg_en_high"));
+	assert(eta6965_chg_ops.enable(&sec_chg, true) == -EBUSY);
+	assert(eta6965_chg_ops.enable_chip(&sec_chg, true) == -EBUSY);
+	assert(eta6965_chg_ops.enable_otg(&pri_chg, false) == 0);
+	assert(!mock_otg_en[0]);
 	assert(eta6965_chg_ops.enable_chip(&sec_chg, true) == 0);
 	assert(!strcmp(mock_last_pin, "psc_chg_en_low"));
 	mock_logic_err = -ENODEV;
@@ -378,6 +417,12 @@ MUTATIONS = [
     ('ignore ce_high select error', '\t\t\t\tif (ret) {\n', '\t\t\t\tif (0) {\n'),
     ('shutdown skips the secondary', 'if (!eta || !eta->is_secondary)', 'if (!eta || eta->is_secondary)'),
     ('shutdown drops the CE fallback', '\tret = mindone_eta_io_pin(eta, 0);\n', '\tret = 0;\n'),
+    ('allow secondary OTG enable', 'static int eta6965_set_otg(struct eta6965_device *eta, bool en)\n{\n\tint ret;\n\n\tif (eta->is_secondary)\n\t\treturn -EOPNOTSUPP;',
+     'static int eta6965_set_otg(struct eta6965_device *eta, bool en)\n{\n\tint ret;\n\n\tif (0 && eta->is_secondary)\n\t\treturn -EOPNOTSUPP;'),
+    ('allow secondary boost ilim', 'static int eta_op_set_boost_ilim(struct charger_device *dev, u32 uA)\n{\n\tstruct eta6965_device *eta = charger_get_data(dev);\n\n\tif (eta->is_secondary)\n\t\treturn -EOPNOTSUPP;',
+     'static int eta_op_set_boost_ilim(struct charger_device *dev, u32 uA)\n{\n\tstruct eta6965_device *eta = charger_get_data(dev);\n\n\tif (0 && eta->is_secondary)\n\t\treturn -EOPNOTSUPP;'),
+    ('allow secondary enable during primary OTG', 'if (eta6965_primary_otg_active) {', 'if (0 && eta6965_primary_otg_active) {'),
+    ('skip forcing secondary off on primary OTG', 'if (en)\n\t\teta6965_force_secondary_off_locked();', 'if (0 && en)\n\t\teta6965_force_secondary_off_locked();'),
 ]
 DRIVER_REQUIRED = '\t.shutdown = eta6965_shutdown,\n'
 
@@ -394,10 +439,12 @@ def build_and_run(source, work, tag):
     en_ops = extract_block(source, 'static int eta_op_enable(', 'static int eta_op_plug_in(')
     en_ops = en_ops[:en_ops.rindex('static int eta_op_plug_in(')]
     en_ops = re.sub(r'static int eta_op_send_ta_current_pattern.*?^\}\n', '', en_ops, flags=re.S | re.M)
+    otg_ops = extract_block(source, 'static void eta6965_force_secondary_off_locked(', 'static int eta_op_dump_registers(')
+    otg_ops = otg_ops[:otg_ops.rindex('static int eta_op_dump_registers(')]
     chg_ops = extract_block(source, 'static const struct charger_ops eta6965_chg_ops = {', '\n};\n')
     shutdown = extract_block(source, 'static void eta6965_shutdown(', '\n}\n')
     plat = extract_block(source, 'static void eta6965_platform_release(', 'MODULE_DEVICE_TABLE(of, eta6965_plat_of_match);')
-    c_src = '\n'.join([STUBS, structs, io_pin, LOGIC_IMPL, en_ops, chg_ops, shutdown, plat, TESTS])
+    c_src = '\n'.join([STUBS, structs, io_pin, LOGIC_IMPL, en_ops, otg_ops, chg_ops, shutdown, plat, TESTS])
     c_path = work / (tag + '.c')
     bin_path = work / tag
     c_path.write_text(c_src)

@@ -10,10 +10,16 @@ DRIVER = "mtk_drm_drv.c"
 PLANE = "mtk_drm_plane.c"
 CRTC = "mtk_drm_crtc.c"
 LAYERING = "mtk_layering_rule_base.c"
+FB = "mtk_drm_fb.c"
+OVL = "mtk_disp_ovl.c"
+LOWPOWER = "mtk_drm_lowpower.c"
+DSI = "mtk_dsi.c"
+PMQOS = "mtk_disp_pmqos.c"
 CRTC_H = "mtk_drm_crtc.h"
 DRIVER_H = "mtk_drm_drv.h"
-SOURCES = (DRIVER, PLANE, CRTC, LAYERING)
-HEADERS = (CRTC_H, DRIVER_H)
+LOWPOWER_H = "mtk_drm_lowpower.h"
+SOURCES = (DRIVER, PLANE, CRTC, LAYERING, FB, OVL, LOWPOWER, DSI, PMQOS)
+HEADERS = (CRTC_H, DRIVER_H, LOWPOWER_H)
 
 LYE_GATE = "prop_val[CRTC_PROP_LYE_IDX] == 0"
 STD_KMS_GATES = ("mtk_crtc_is_standard_kms", "mtk_crtc_state_is_standard_kms",
@@ -30,9 +36,12 @@ HWC_METADATA_PROPS = ("CRTC_PROP_OVERLAP_LAYER_NUM", "CRTC_PROP_LYE_IDX",
 
 KMI = ("drm_atomic_helper_wait_for_fences", "drm_atomic_helper_unprepare_planes",
        "drm_atomic_helper_prepare_planes", "drm_atomic_helper_swap_state",
+       "drm_atomic_add_affected_planes",
        "__drm_atomic_state_free", "drm_mode_object_get",
+       "drm_crtc_enable_color_mgmt",
        "drm_plane_create_zpos_immutable_property",
        "drm_plane_create_alpha_property", "drm_plane_create_blend_mode_property",
+       "drm_plane_create_color_properties", "drm_plane_create_rotation_property",
        "__drm_atomic_helper_plane_reset", "drm_crtc_send_vblank_event",
        "drm_crtc_vblank_put", "drm_crtc_vblank_get", "drm_mode_vrefresh",
        "drm_is_current_master",
@@ -47,6 +56,7 @@ HEADER_FIELDS = (
     (CRTC_H, "struct mtk_drm_crtc", "wait_queue_head_t event_wq;"),
     (DRIVER_H, "struct mtk_drm_private", "struct workqueue_struct *nonblock_wq;"),
     (DRIVER_H, "struct mtk_drm_private", "atomic_t nonblock_inflight;"),
+    (LOWPOWER_H, "struct mtk_drm_idlemgr_context", "bool vfp_idle_applied;"),
 )
 
 HEADER_TAILS = (
@@ -63,6 +73,9 @@ HEADER_TAILS = (
      "\tstruct workqueue_struct *nonblock_wq;\n"
      "\tatomic_t nonblock_inflight;\n"
      "\tstruct drm_file *mtk_hwc_file;\n}"),
+    (LOWPOWER_H, "struct mtk_drm_idlemgr_context",
+     "\tint cur_lp_cust_mode;\n"
+     "\tbool vfp_idle_applied;\n}"),
 )
 
 HEADER_COPIES = (
@@ -78,6 +91,9 @@ HEADER_EXCEPTIONS = {
     ("mtk_disp_sec", CRTC_H): (
         "#else\n#include <linux/soc/mediatek/mtk-cmdq-ext.h>\n#endif\n",
         "#else\n#include \"mtk-cmdq-ext.h\"\n#endif\n"),
+    ("mtk_disp_sec", LOWPOWER_H): (
+        "#else\n#include <linux/soc/mediatek/mtk-cmdq-ext.h>\n#endif\n",
+        "#else\n#include \"mtk-cmdq-ext.h\"\n#endif\n"),
 }
 
 HEADER_SYNC_MUTATIONS = (
@@ -85,6 +101,8 @@ HEADER_SYNC_MUTATIONS = (
      "\tstruct drm_file *mtk_hwc_file;\n};", "};"),
     ("drift-disp-sec-copy", "mtk_disp_sec", CRTC_H,
      "\twait_queue_head_t event_wq;\n};", "};"),
+    ("drift-disp-sec-lowpower-copy", "mtk_disp_sec", LOWPOWER_H,
+     "\tbool vfp_idle_applied;\n};", "};"),
     ("drift-panel-ext-copy", "mtk_panel_ext", CRTC_H,
      "\tbool mode_idx_set;\n};", "\tbool mode_idx_set;\n\tbool panel_ext_only;\n};"),
     ("drift-sync-copy", "mtk_sync", CRTC_H,
@@ -157,6 +175,8 @@ REQUIRED = (
         "crtc_state->connectors_changed)",
         "if (to_mtk_crtc_state(old_crtc_state)->prop_val[CRTC_PROP_DISP_MODE_IDX] !=",
         "to_mtk_crtc_state(crtc_state)->prop_val[CRTC_PROP_DISP_MODE_IDX])",
+        "if (to_mtk_crtc_state(old_crtc_state)->lye_state.scn[0] !=",
+        "to_mtk_crtc_state(crtc_state)->lye_state.scn[0])",
         "return count == 1;")),
     (DRIVER, "mtk_atomic_event_pending", (
         "for_each_new_crtc_in_state(state, crtc, crtc_state, i)",
@@ -215,12 +235,28 @@ REQUIRED = (
         "case DRM_FORMAT_RGBX8888:", "case DRM_FORMAT_BGRX8888:",
         "return true;", "return false;")),
     (PLANE, "mtk_plane_init", (
+        "modifiers = mtk_plane_modifiers_afbc;",
         "drm_universal_plane_init(dev, &plane->base, possible_crtcs,",
         "mtk_plane_attach_property(plane);",
         "drm_plane_create_zpos_immutable_property(&plane->base, zpos);",
         "drm_plane_create_alpha_property(&plane->base);",
         "drm_plane_create_blend_mode_property(&plane->base,",
-        "MTK_DRM_STD_KMS_BLEND_MODES);")),
+        "MTK_DRM_STD_KMS_BLEND_MODES);",
+        "drm_plane_create_color_properties(",
+        "drm_plane_create_rotation_property(")),
+    (PLANE, "mtk_plane_afbc_format_supported", (
+        "case DRM_FORMAT_ABGR8888:",
+        "case DRM_FORMAT_XBGR8888:",
+        "case DRM_FORMAT_BGR888:",
+        "case DRM_FORMAT_ABGR2101010:",
+        "return false;")),
+    (PLANE, "mtk_plane_format_mod_supported", (
+        "if (format == DRM_FORMAT_YVYU || format == DRM_FORMAT_VYUY)",
+        "if (((modifier >> 56) == DRM_FORMAT_MOD_VENDOR_NONE ||",
+        "(modifier >> 56) == 0x0aULL) &&",
+        "if (modifier == MTK_AFBC_32X8_MOD)",
+        "mtk_plane_supports_afbc(plane)",
+        "mtk_plane_afbc_format_supported(format);")),
     (PLANE, "mtk_plane_reset", (
         "__drm_atomic_helper_plane_reset(plane, &state->base);",)),
     (PLANE, "mtk_plane_duplicate_state", (
@@ -234,16 +270,25 @@ REQUIRED = (
         "case DRM_FORMAT_RGBA8888:", "return DRM_FORMAT_RGBX8888;",
         "case DRM_FORMAT_BGRA8888:", "return DRM_FORMAT_BGRX8888;")),
     (PLANE, "mtk_plane_apply_standard_blending", (
+        "state->pending.modifier = MTK_FMT_NONE;",
         "state->pending.prop_val[PLANE_PROP_PLANE_ALPHA] = base->alpha >> 8;",
         "state->pending.prop_val[PLANE_PROP_ALPHA_CON] = 0x1;",
         "if (base->pixel_blend_mode == DRM_MODE_BLEND_PREMULTI)",
         "state->pending.modifier |= (uint64_t)MTK_FMT_PREMULTIPLIED;",
         "state->pending.modifier &= ~(uint64_t)MTK_FMT_PREMULTIPLIED;",
-        "if (base->pixel_blend_mode == DRM_MODE_BLEND_PIXEL_NONE)",
-        "mtk_plane_opaque_format(state->pending.format);")),
+        "if (base->pixel_blend_mode == DRM_MODE_BLEND_PIXEL_NONE) {",
+        "mtk_plane_opaque_format(state->pending.format);",
+        "state->pending.prop_val[PLANE_PROP_ALPHA_CON] = 0x0;")),
     (PLANE, "mtk_plane_atomic_update", (
-        "if (mtk_crtc_is_standard_kms(crtc))",
-        "mtk_plane_apply_standard_blending(plane->state, state);")),
+        "standard_kms = mtk_crtc_is_standard_kms(crtc);",
+        "if (standard_kms) {",
+        "state->pending.addr += fb->offsets[0];",
+        "mtk_plane_apply_standard_blending(plane->state, state);",
+        "state->pending.prop_val[PLANE_PROP_COMPRESS] = 1;",
+        "ALIGN(fb->height, 16);",
+        "state->pending.prop_val[PLANE_PROP_COMPRESS] = 0;",
+        "state->pending.prop_val[PLANE_PROP_VPITCH] = 0;",
+        "mtk_plane_std_dataspace(plane->state->color_encoding,")),
     (PLANE, "mtk_plane_atomic_check", (
         "if (mtk_crtc_state_is_standard_kms(new_state->crtc, crtc_state)) {",
         "if (to_crtc_plane_index(plane->index) >=\n\t\t    PRIMARY_OVL_PHY_LAYER_NR) {",
@@ -252,12 +297,69 @@ REQUIRED = (
         "if (new_state->pixel_blend_mode == DRM_MODE_BLEND_PIXEL_NONE &&",
         "fb->format->has_alpha &&",
         "(new_state->alpha != DRM_BLEND_ALPHA_OPAQUE ||",
+        "(fb->format->format != DRM_FORMAT_ABGR2101010 &&",
         "mtk_plane_opaque_format(fb->format->format) ==",
-        "fb->format->format)) {",
+        "fb->format->format))) {",
         "\t\t\t       new_state->alpha);\n\t\t\treturn -EINVAL;",
         "if (new_state->alpha != DRM_BLEND_ALPHA_OPAQUE &&",
         "mtk_plane_format_padded_alpha(fb->format->format)) {",
-        "\t\t\t       &fb->format->format);\n\t\t\treturn -EINVAL;")),
+        "\t\t\t       &fb->format->format);\n\t\t\treturn -EINVAL;",
+        "if (fb->modifier == MTK_AFBC_32X8_MOD) {",
+        "mtk_plane_afbc_min_size(fb->width, fb->height,",
+        "MTK_DRM_STD_KMS_RSZ_MIN_SCALE,",
+        "return drm_atomic_helper_check_plane_state(\n\t\t\tnew_state, crtc_state, DRM_PLANE_NO_SCALING,")),
+    (FB, "mtk_drm_fb_afbc_size", (
+        "tiles_y = (u64)ALIGN(height, 16U) / 8ULL;",
+        "hdr_bytes = ALIGN(tiles * 16ULL, 1024ULL);",
+        "body_bytes = tiles * 32ULL * 8ULL * (u64)bpp;")),
+    (FB, "mtk_drm_mode_fb_create", (
+        "if (((cmd->modifier[0] >> 56) == DRM_FORMAT_MOD_VENDOR_NONE ||",
+        "(cmd->modifier[0] >> 56) == 0x0aULL) &&",
+        "(cmd->modifier[0] & MTK_FMT_SECURE))",
+        "if (cmd->modifier[0] == MTK_AFBC_32X8_MOD) {",
+        "cmd->offsets[0] != 0 ||",
+        "mtk_drm_fb_afbc_size(width, height, cmd->pitches[0],")),
+    (OVL, "_ovl_common_config", (
+        "!pending->prop_val[PLANE_PROP_COMPRESS] &&",
+        "dst_w > 0 && dst_h > 0 &&",
+        "state->base.rotation != DRM_MODE_ROTATE_0) {")),
+    (OVL, "mtk_ovl_layer_config", (
+        "con |= CON_HORI_FLIP;",
+        "con |= CON_VERTICAL_FLIP;")),
+    (LOWPOWER, "mtk_drm_vdo_mode_enter_idle", (
+        "bool standard_kms = mtk_crtc_is_standard_kms(crtc);",
+        "if (!standard_kms &&",
+        "bool vfp_applied = false;",
+        "mtk_ddp_comp_io_cmd(comp, handle, DSI_VFP_IDLE_MODE,",
+        "&vfp_applied);",
+        "mtk_crtc->idlemgr->idlemgr_ctx->vfp_idle_applied =",
+        "vfp_applied;")),
+    (LOWPOWER, "mtk_drm_vdo_mode_leave_idle", (
+        "mtk_crtc->idlemgr->idlemgr_ctx->vfp_idle_applied)",
+        "mtk_ddp_comp_io_cmd(comp, handle, DSI_VFP_DEFAULT_MODE,",
+        "mtk_crtc->idlemgr->idlemgr_ctx->vfp_idle_applied =",
+        "false;")),
+    (DSI, "mtk_dsi_mode_change_index", (
+        "if (!mtk_crtc->avail_modes ||",
+        "src_mode_idx >= mtk_crtc->avail_modes_num ||",
+        "dst_mode_idx >= mtk_crtc->avail_modes_num)")),
+    (DSI, "mtk_dsi_dy_fps_cmdq_cb", (
+        "if (mtk_crtc->enabled && comp &&",)),
+    (DSI, "mtk_dsi_vdo_timing_change", (
+        "if (IS_ERR_OR_NULL(handle)) {",
+        "cmdq_pkt_destroy(handle);",
+        "\t\tdsi->vfp = t_vfp;",
+        "\t\t\tdsi->slave_dsi->vfp = t_vfp;")),
+    (DSI, "mtk_dsi_io_cmd", (
+        "bool *applied = (bool *)params;",
+        "vfp_lp_dyn > cur_vfp)",
+        "if (applied)\n\t\t\t\t*applied = true;",
+        "if (!mod_vfront_porch)\n\t\t\tbreak;")),
+    (PMQOS, "mtk_disp_hrt_cond_change_cb", (
+        "if (!mtk_crtc_is_standard_kms(dev_crtc)) {",)),
+    (DRIVER, "mtk_atomic_disp_rsz_roi", (
+        "if (mtk_crtc_is_standard_kms(crtc) &&",
+        "state->lye_state.scn[0] == ONE_SCALING &&")),
     (PLANE, "mtk_plane_atomic_disable", (
         "if (old_plane_state && old_plane_state->crtc) {",
         "DDPINFO(\"%s, empty crtc state\\n\", __func__);",
@@ -305,11 +407,44 @@ REQUIRED = (
         "comp = mtk_crtc_get_comp(crtc, 0, 1);",
         "\tcomp = mtk_crtc_get_comp(crtc, 0, 0);\n\tif (!comp || mtk_ddp_comp_get_type(comp->id) != MTK_DISP_OVL)\n\t\treturn NULL;",
         "\t\tcomp = mtk_crtc_get_comp(crtc, 0, 1);\n\t\tif (!comp || mtk_ddp_comp_get_type(comp->id) != MTK_DISP_OVL)\n\t\t\treturn NULL;",
+        "if (crtc_state && crtc_state->lye_state.scn[0] == ONE_SCALING)",
+        "layer_num = 1;",
         "if (plane_index >= (unsigned int)layer_num) {",
         "plane_index -= (unsigned int)layer_num;",
         "if (layer_num <= 0)\n\t\treturn NULL;",
         "if (layer_num <= 0 || plane_index >= (unsigned int)layer_num)",
         "*ovl_idx = plane_index;")),
+    (CRTC, "mtk_crtc_std_kms_check_rsz", (
+        "if (!crtc_state->active)",
+        "if (src_w < 5 || src_h < 5 ||",
+        "src_w > (int)private->rsz_in_max[0] ||",
+        "if (has_plane5)",
+        "next_scn = ONE_SCALING;",
+        "drm_atomic_add_affected_planes(state, crtc);")),
+    (CRTC, "mtk_drm_crtc_atomic_check", (
+        "if (mtk_crtc_state_is_standard_kms(crtc, crtc_state)) {",
+        "crtc_state->ctm->length != sizeof(struct drm_color_ctm)",
+        "ret = mtk_crtc_std_kms_check_rsz(crtc, state, crtc_state);")),
+    (CRTC, "mtk_drm_crtc_create", (
+        "if (pipe == 0 && priv->data->mmsys_id == MMSYS_MT6789)",
+        "drm_crtc_enable_color_mgmt(&mtk_crtc->base, 0, true, 0);")),
+    (CRTC, "mtk_crtc_gce_flush", (
+        "if (mtk_crtc_is_standard_kms(crtc)) {",
+        "if (!is_from_dal && crtc->state &&",
+        "std_ctm.color_matrix[c * 4 + r] = (int32_t)v;",
+        "mtk_crtc_dl_config_color_matrix(crtc, &std_ctm,")),
+    (CRTC, "mtk_crtc_restore_plane_setting", (
+        "if (mtk_crtc_is_standard_kms(crtc)) {",
+        "comp = mtk_crtc_std_kms_ovl(crtc, i, &ovl_idx);",
+        "mtk_ddp_comp_layer_off(comp, ovl_idx, 0,",
+        "continue;")),
+    (CRTC, "mtk_crtc_disable_plane_setting", (
+        "mtk_crtc_is_standard_kms(&mtk_crtc->base) &&",
+        "i < PRIMARY_OVL_PHY_LAYER_NR)) {",
+        "plane_state->pending.prop_val[PLANE_PROP_COMPRESS] = 0;")),
+    (CRTC, "mtk_drm_crtc_enable", (
+        "if (!mtk_crtc_is_standard_kms(crtc))",
+        "mtk_crtc_connect_addon_module(crtc);")),
     (CRTC, "mtk_crtc_std_kms_drop_comp_state", (
         "if (!plane_state->comp_state.comp_id)",
         "if (!mtk_crtc_is_standard_kms(crtc))",
@@ -332,12 +467,32 @@ REQUIRED = (
         "} else if (mtk_crtc_is_standard_kms(crtc)) {",
         "mtk_crtc_std_kms_ovl(crtc, plane_index, &ovl_idx);",
         "mtk_ddp_comp_layer_off(ovl, ovl_idx, 0,")),
+    (CRTC, "mtk_mode_timing_equal", (
+        "a->clock == b->clock &&",
+        "a->hdisplay == b->hdisplay &&",
+        "a->hsync_start == b->hsync_start &&",
+        "a->hsync_end == b->hsync_end &&",
+        "a->htotal == b->htotal &&",
+        "a->vdisplay == b->vdisplay &&",
+        "a->vsync_start == b->vsync_start &&",
+        "a->vsync_end == b->vsync_end &&",
+        "a->vtotal == b->vtotal &&",
+        "a->flags == b->flags &&",
+        "a->hskew == b->hskew;")),
+    (CRTC, "mtk_crtc_can_seamless_vfp", (
+        "if (mtk_crtc_is_frame_trigger_mode(crtc))",
+        "panel_params = mtk_drm_get_lcm_ext_params(crtc);",
+        "!panel_params || !panel_params->dyn_fps.switch_en ||",
+        "panel_params->change_fps_by_vfp_send_cmd)",
+        "old_mode->clock != new_mode->clock ||",
+        "old_vfp > 0 && new_vfp > 0 && old_vfp != new_vfp &&")),
+    (CRTC, "mtk_drm_crtc_avail_disp_mode", (
+        "if (!mtk_crtc->avail_modes || !mtk_crtc->avail_modes_num)",
+        "return NULL;")),
     (CRTC, "mtk_crtc_find_disp_mode_idx", (
         "if (!mtk_crtc->avail_modes)",
         "for (i = 0; i < mtk_crtc->avail_modes_num; i++) {",
-        "avail->hdisplay == mode->hdisplay &&",
-        "avail->vdisplay == mode->vdisplay &&",
-        "drm_mode_vrefresh(avail) == drm_mode_vrefresh(mode))",
+        "if (mtk_mode_timing_equal(avail, mode))",
         "return UINT_MAX;")),
     (CRTC, "mtk_drm_crtc_duplicate_state", (
         "state->mode_idx_set = false;",
@@ -374,7 +529,9 @@ REQUIRED = (
         "!new_mtk_state->mode_idx_set) {",
         "mtk_crtc_find_disp_mode_idx(crtc,",
         "new_mtk_state->prop_val[CRTC_PROP_DISP_MODE_IDX] = idx;",
-        "if (seamless_vrefresh) {",
+        "if (!standard_kms) {",
+        "if (seamless_vrefresh &&",
+        "mtk_crtc_can_seamless_vfp(crtc, &old_state->mode, mode)) {",
         "new_state->mode_changed = false;")),
     (CRTC, "mtk_drm_crtc_atomic_begin", (
         "bool standard_kms = mtk_crtc_is_standard_kms(crtc);",
@@ -423,6 +580,7 @@ REQUIRED = (
         "\t\tif (mtk_crtc->event)\n\t\t\tmtk_crtc->pending_needs_vblank = true;",
         "spin_unlock_irqrestore(&crtc->dev->event_lock, flush_flags);",
         "\t\tmtk_crtc_flush_pending_event(crtc, crtc_state);\n\t\treturn;",
+        "if (crtc->state->color_mgmt_changed && crtc->state->gamma_lut)",
         "bool armed = false;",
         "\tarmed = true;\n\tif (standard_kms)\n\t\tmtk_crtc_arm_std_kms_vblank(crtc);",
         "if (!armed && standard_kms)",
@@ -440,7 +598,12 @@ REQUIRED = (
         "pan_disp_frame_weight =",
         "mtk_crtc_std_kms_frame_weight(crtc);",
         "if (!standard_kms &&",
-        "WARN_ON(invalid_commit_count);")),
+        "WARN_ON(invalid_commit_count);",
+        "bool resumed = old_crtc_state &&",
+        "resumed ? NONE",
+        "_mtk_crtc_lye_addon_module_disconnect(",
+        "_mtk_crtc_lye_addon_module_connect(",
+        "mtk_ddp_comp_layer_off(comp0, 1, 0, cmdq_handle);")),
 )
 
 ORDERED = (
@@ -540,8 +703,13 @@ ORDERED = (
       "new_mtk_state->prop_val[CRTC_PROP_DISP_MODE_IDX] = idx;",
       "mtk_drm_crtc_avail_disp_mode(crtc,",
       "copy_drm_disp_mode(mode, &new_state->adjusted_mode);",
-      "if (seamless_vrefresh) {",
+      "if (seamless_vrefresh &&",
+      "mtk_crtc_can_seamless_vfp(crtc, &old_state->mode, mode)) {",
       "new_state->mode_changed = false;")),
+    (LOWPOWER, "mtk_drm_vdo_mode_leave_idle",
+     ("DSI_VFP_DEFAULT_MODE",
+      "mtk_disp_mutex_inten_enable_cmdq(mtk_crtc->mutex[0], handle);",
+      "IRQ_LEVEL_NORMAL")),
     (CRTC, "mtk_drm_crtc_finish_page_flip",
      ("if (mtk_crtc->pending_needs_vblank) {",
       "mtk_crtc->pending_needs_vblank = false;",
@@ -618,6 +786,10 @@ SINGLE = (
     (DRIVER, "mtk_drm_remove", "destroy_workqueue(private->nonblock_wq)", 1),
     (DRIVER, "mtk_drm_probe", "destroy_workqueue(private->nonblock_wq)", 1),
     (CRTC, "mtk_drm_crtc_atomic_flush", "pending_needs_vblank = true", 1),
+    (PLANE, "mtk_plane_atomic_update", "mtk_crtc_is_standard_kms", 1),
+    (PLANE, "mtk_plane_afbc_format_supported", "DRM_FORMAT_ARGB8888", 0),
+    (CRTC, "mtk_drm_crtc_create", "drm_crtc_enable_color_mgmt(&mtk_crtc->base, 0, true, 0)", 1),
+    (DSI, "mtk_dsi_vdo_timing_change", "cmdq_pkt_destroy(handle);", 2),
 )
 
 MUTATIONS = (
@@ -798,11 +970,11 @@ MUTATIONS = (
     ("drop-plane-alpha-mapping", PLANE,
      "	state->pending.prop_val[PLANE_PROP_PLANE_ALPHA] = base->alpha >> 8;\n", ""),
     ("ungate-standard-blending", PLANE,
-     "	if (mtk_crtc_is_standard_kms(crtc))\n		mtk_plane_apply_standard_blending",
-     "	if (true)\n		mtk_plane_apply_standard_blending"),
+     "	standard_kms = mtk_crtc_is_standard_kms(crtc);\n",
+     "	standard_kms = true;\n"),
     ("blend-ignores-hwc-session", PLANE,
-     "	if (mtk_crtc_is_standard_kms(crtc))\n		mtk_plane_apply_standard_blending",
-     "	if (crtc_state->prop_val[CRTC_PROP_LYE_IDX] == 0)\n		mtk_plane_apply_standard_blending"),
+     "	standard_kms = mtk_crtc_is_standard_kms(crtc);\n",
+     "	standard_kms = crtc_state->prop_val[CRTC_PROP_LYE_IDX] == 0;\n"),
     ("accept-seventh-plane", PLANE,
      "		if (to_crtc_plane_index(plane->index) >=\n		    PRIMARY_OVL_PHY_LAYER_NR) {",
      "		if (to_crtc_plane_index(plane->index) >=\n		    OVL_LAYER_NR) {"),
@@ -813,8 +985,109 @@ MUTATIONS = (
      "		    (new_state->alpha != DRM_BLEND_ALPHA_OPAQUE ||\n",
      "		    (false ||\n"),
     ("accept-pixel-none-without-opaque-twin", PLANE,
-     "		     mtk_plane_opaque_format(fb->format->format) ==\n		     fb->format->format)) {",
+     "		     (fb->format->format != DRM_FORMAT_ABGR2101010 &&\n		      mtk_plane_opaque_format(fb->format->format) ==\n		      fb->format->format))) {",
      "		     false)) {"),
+    ("afbc-secure-bit-collision", FB,
+     "	if (((cmd->modifier[0] >> 56) == DRM_FORMAT_MOD_VENDOR_NONE ||\n	     (cmd->modifier[0] >> 56) == 0x0aULL) &&\n	    (cmd->modifier[0] & MTK_FMT_SECURE))\n",
+     "	if (cmd->modifier[0] & MTK_FMT_SECURE)\n"),
+    ("afbc-drop-legacy-mtk-vendor-byte", FB,
+     "	if (((cmd->modifier[0] >> 56) == DRM_FORMAT_MOD_VENDOR_NONE ||\n	     (cmd->modifier[0] >> 56) == 0x0aULL) &&\n",
+     "	if ((cmd->modifier[0] >> 56) == DRM_FORMAT_MOD_VENDOR_NONE &&\n"),
+    ("afbc-8px-vpitch-corruption", FB,
+     "	tiles_y = (u64)ALIGN(height, 16U) / 8ULL;\n",
+     "	tiles_y = (u64)ALIGN(height, 8U) / 8ULL;\n"),
+    ("afbc-allow-non-ytr-argb8888", PLANE,
+     "	case DRM_FORMAT_ABGR2101010:\n		return true;\n",
+     "	case DRM_FORMAT_ABGR2101010:\n	case DRM_FORMAT_ARGB8888:\n		return true;\n"),
+    ("plane-accept-unimplemented-yvyu", PLANE,
+     "	if (format == DRM_FORMAT_YVYU || format == DRM_FORMAT_VYUY)\n		return false;\n",
+     ""),
+    ("ctm-corrupts-mt6789-gamma", CRTC,
+     "		if (crtc->state->color_mgmt_changed && crtc->state->gamma_lut)\n",
+     "		if (crtc->state->color_mgmt_changed)\n"),
+    ("idle-repaint-slab-leak", LOWPOWER,
+     "	if (!standard_kms &&\n	    mtk_drm_helper_get_opt(priv->helper_opt,\n",
+     "	if (mtk_drm_helper_get_opt(priv->helper_opt,\n"),
+    ("idle-vfp-irq-before-restore", LOWPOWER,
+     "	comp = mtk_ddp_comp_request_output(mtk_crtc);\n"
+     "	if (comp) {\n"
+     "		int en = 1;\n\n"
+     "		if (mtk_crtc->idlemgr && mtk_crtc->idlemgr->idlemgr_ctx &&\n"
+     "		    mtk_crtc->idlemgr->idlemgr_ctx->vfp_idle_applied) {\n"
+     "			mtk_ddp_comp_io_cmd(comp, handle, DSI_VFP_DEFAULT_MODE,\n"
+     "					    NULL);\n"
+     "			mtk_crtc->idlemgr->idlemgr_ctx->vfp_idle_applied =\n"
+     "				false;\n"
+     "		}\n"
+     "		mtk_ddp_comp_io_cmd(comp, handle, DSI_LFR_SET, &en);\n"
+     "	}\n\n"
+     "	if (mtk_drm_helper_get_opt(priv->helper_opt,\n"
+     "				   MTK_DRM_OPT_IDLEMGR_DISABLE_ROUTINE_IRQ)) {\n"
+     "		mtk_disp_mutex_inten_enable_cmdq(mtk_crtc->mutex[0], handle);\n"
+     "		for_each_comp_in_cur_crtc_path(comp, mtk_crtc, i, j)\n"
+     "			mtk_ddp_comp_io_cmd(comp, handle, IRQ_LEVEL_NORMAL, NULL);\n"
+     "	}\n",
+     "	if (mtk_drm_helper_get_opt(priv->helper_opt,\n"
+     "				   MTK_DRM_OPT_IDLEMGR_DISABLE_ROUTINE_IRQ)) {\n"
+     "		mtk_disp_mutex_inten_enable_cmdq(mtk_crtc->mutex[0], handle);\n"
+     "		for_each_comp_in_cur_crtc_path(comp, mtk_crtc, i, j)\n"
+     "			mtk_ddp_comp_io_cmd(comp, handle, IRQ_LEVEL_NORMAL, NULL);\n"
+     "	}\n\n"
+     "	comp = mtk_ddp_comp_request_output(mtk_crtc);\n"
+     "	if (comp) {\n"
+     "		int en = 1;\n\n"
+     "		if (mtk_crtc->idlemgr && mtk_crtc->idlemgr->idlemgr_ctx &&\n"
+     "		    mtk_crtc->idlemgr->idlemgr_ctx->vfp_idle_applied) {\n"
+     "			mtk_ddp_comp_io_cmd(comp, handle, DSI_VFP_DEFAULT_MODE,\n"
+     "					    NULL);\n"
+     "			mtk_crtc->idlemgr->idlemgr_ctx->vfp_idle_applied =\n"
+     "				false;\n"
+     "		}\n"
+     "		mtk_ddp_comp_io_cmd(comp, handle, DSI_LFR_SET, &en);\n"
+     "	}\n"),
+    ("idle-vfp-write-when-already-60hz", DSI,
+     "		if (vfp_low_power && vfp_lp_dyn && cur_vfp &&\n		    vfp_lp_dyn > cur_vfp) {\n",
+     "		if (vfp_low_power && vfp_lp_dyn) {\n"),
+    ("idle-vfp-write-zero-on-handoff", DSI,
+     "		if (!mod_vfront_porch)\n			break;\n", ""),
+    ("pmqos-cam-repaint-in-standard-kms", PMQOS,
+     "		if (!mtk_crtc_is_standard_kms(dev_crtc)) {\n",
+     "		if (true) {\n"),
+    ("dsi-mode-idx-oob", DSI,
+     "	if (!mtk_crtc->avail_modes ||\n"
+     "	    src_mode_idx >= mtk_crtc->avail_modes_num ||\n"
+     "	    dst_mode_idx >= mtk_crtc->avail_modes_num) {\n",
+     "	if (!mtk_crtc->avail_modes) {\n"),
+    ("dsi-dy-fps-cb-while-disabled", DSI,
+     "		if (mtk_crtc->enabled && comp &&\n",
+     "		if (comp &&\n"),
+    ("dsi-vdo-timing-stale-vfp", DSI,
+     "		dsi->vm.vfront_porch = vfp;\n		dsi->vfp = t_vfp;\n",
+     "		dsi->vm.vfront_porch = vfp;\n"),
+    ("dsi-vdo-timing-leak-cmdq-on-null-comp", DSI,
+     "			cmdq_pkt_destroy(handle);\n			kfree(cb_data);\n			return;\n",
+     "			kfree(cb_data);\n			return;\n"),
+    ("dsi-vdo-timing-leak-cmdq-on-flush-err", DSI,
+     "		DDPPR_ERR(\"failed to flush dsi_dy_fps\\n\");\n		cmdq_pkt_destroy(handle);\n		kfree(cb_data);\n		return;\n",
+     "		DDPPR_ERR(\"failed to flush dsi_dy_fps\\n\");\n"),
+    ("rsz-allow-plane5-in-one-scaling", CRTC,
+     "			if (has_plane5)\n				return -EINVAL;\n",
+     ""),
+    ("rsz-skip-affected-planes", CRTC,
+     "		int ret = drm_atomic_add_affected_planes(state, crtc);\n",
+     "		int ret = 0;\n"),
+    ("rsz-skip-lk-boot-connect", CRTC,
+     "				enum addon_scenario old_scn =\n					resumed ? NONE\n						: old_mtk_state->lye_state.scn[0];\n",
+     "				enum addon_scenario old_scn =\n					resumed ? crtc_state->lye_state.scn[0]\n						: old_mtk_state->lye_state.scn[0];\n"),
+    ("resume-scans-out-stale-planes", CRTC,
+     "			if (comp)\n				mtk_ddp_comp_layer_off(comp, ovl_idx, 0,\n						       cmdq_handle);\n			continue;\n",
+     ""),
+    ("suspend-leaks-plane45-enable", CRTC,
+     "		if (i < OVL_PHY_LAYER_NR || plane_state->comp_state.comp_id ||\n		    (mtk_crtc_is_standard_kms(&mtk_crtc->base) &&\n		     i < PRIMARY_OVL_PHY_LAYER_NR)) {\n",
+     "		if (i < OVL_PHY_LAYER_NR || plane_state->comp_state.comp_id) {\n"),
+    ("nonblock-across-rsz-topology-switch", DRIVER,
+     "		if (to_mtk_crtc_state(old_crtc_state)->lye_state.scn[0] !=\n		    to_mtk_crtc_state(crtc_state)->lye_state.scn[0])\n			return false;\n",
+     ""),
     ("warn-instead-of-rejecting-blend", PLANE,
      "			       new_state->alpha);\n			return -EINVAL;\n",
      "			       new_state->alpha);\n"),
@@ -913,7 +1186,7 @@ MUTATIONS = (
      "				mtk_ddp_comp_layer_off(ovl, ovl_idx, 0,\n",
      "				mtk_ddp_comp_layer_off(ovl, plane_index, 0,\n"),
     ("leave-clipped-plane-on-screen", CRTC,
-     "	} else if (!plane_state->pending.enable && !need_skip &&\n		   plane_state->comp_state.comp_id == 0 &&\n		   mtk_crtc_is_standard_kms(crtc)) {\n		unsigned int ovl_idx = 0;\n\n		comp = mtk_crtc_std_kms_ovl(crtc, plane_index, &ovl_idx);\n		if (comp)\n			mtk_ddp_comp_layer_off(comp, ovl_idx, 0, cmdq_handle);\n		else\n			DDPPR_ERR(\"%s: no OVL window for plane %u\\n\",\n				__func__, plane_index);\n",
+     "	} else if (!plane_state->pending.enable && !need_skip &&\n		   plane_state->comp_state.comp_id == 0 &&\n		   mtk_crtc_is_standard_kms(crtc)) {\n		unsigned int ovl_idx = 0;\n\n		comp = mtk_crtc_std_kms_ovl(crtc, plane_index, &ovl_idx);\n		if (comp)\n			mtk_ddp_comp_layer_off(comp, ovl_idx, 0, cmdq_handle);\n		else if (plane_index != PRIMARY_OVL_PHY_LAYER_NR - 1 ||\n			 state->lye_state.scn[0] != ONE_SCALING)\n			DDPPR_ERR(\"%s: no OVL window for plane %u\\n\",\n				__func__, plane_index);\n",
      ""),
     ("keep-stale-comp-state-on-update", CRTC,
      "	mtk_crtc_std_kms_drop_comp_state(crtc, plane_state);\n\n	if (comp && !need_skip)\n", "	if (comp && !need_skip)\n"),
@@ -999,7 +1272,22 @@ MUTATIONS = (
      "			mtk_drm_hwc_session_active(priv);\n",
      "		hwc_active = mtk_drm_hwc_session_active(priv);\n"),
     ("blank-panel-on-vrefresh-switch", CRTC,
-     "	if (seamless_vrefresh) {\n", "	if (false) {\n"),
+     "	if (seamless_vrefresh &&\n	    mtk_crtc_can_seamless_vfp(crtc, &old_state->mode, mode)) {\n",
+     "	if (false) {\n"),
+    ("seamless-without-vfp-timing-check", CRTC,
+     "	if (seamless_vrefresh &&\n	    mtk_crtc_can_seamless_vfp(crtc, &old_state->mode, mode)) {\n",
+     "	if (seamless_vrefresh) {\n"),
+    ("seamless-on-cmd-panel", CRTC,
+     "	if (mtk_crtc_is_frame_trigger_mode(crtc))\n		return false;\n", ""),
+    ("seamless-ignores-clock-change", CRTC,
+     "	if (old_mode->clock != new_mode->clock ||\n",
+     "	if (false ||\n"),
+    ("mode-idx-fuzzy-match", CRTC,
+     "		if (mtk_mode_timing_equal(avail, mode))\n",
+     "		if (avail->hdisplay == mode->hdisplay)\n"),
+    ("hwc-skip-switch-clobbers-standard-kms", CRTC,
+     "	if (!standard_kms) {\n		if (mtk_crtc->res_switch || mtk_crtc->skip_unnecessary_switch) {\n",
+     "	if (true) {\n		if (mtk_crtc->res_switch || mtk_crtc->skip_unnecessary_switch) {\n"),
     ("seamless-across-resolution-change", CRTC,
      "		old_state->mode.hdisplay == new_state->mode.hdisplay &&\n		old_state->mode.vdisplay == new_state->mode.vdisplay &&\n", ""),
     ("seamless-while-inactive", CRTC,
@@ -1172,6 +1460,9 @@ MUTATIONS = (
     ("mode-idx-mid-crtc-state-struct", CRTC_H,
      "	bool doze_changed;\n	bool mode_idx_set;\n};",
      "	bool mode_idx_set;\n	bool doze_changed;\n};"),
+    ("vfp-idle-applied-mid-idlemgr-struct", LOWPOWER_H,
+     "	int cur_lp_cust_mode;\n	bool vfp_idle_applied;\n};",
+     "	bool vfp_idle_applied;\n	int cur_lp_cust_mode;\n};"),
 )
 
 

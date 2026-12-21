@@ -9,11 +9,16 @@
 #include <asm/arch_timer.h>
 #endif
 
+#include <linux/cache.h>
+#include <linux/capability.h>
+#include <linux/dma-mapping.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/overflow.h>
 #include <linux/pagemap.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <drm/drm_auth.h>
 #include <drm/panfrost_drm.h>
 #include <drm/drm_debugfs.h>
 #include <drm/drm_drv.h>
@@ -29,6 +34,7 @@
 #include "panfrost_mt6789.h"
 #include "panfrost_gpu.h"
 #include "panfrost_perfcnt.h"
+#include "panfrost_uapi_ext.h"
 
 #define JOB_REQUIREMENTS (PANFROST_JD_REQ_FS | PANFROST_JD_REQ_CYCLE_COUNT)
 
@@ -113,6 +119,19 @@ static int panfrost_ioctl_get_param(struct drm_device *ddev, void *data, struct 
 #endif
 		break;
 
+	case DRM_PANFROST_PARAM_ALLOWED_JM_CTX_PRIORITIES_EXT:
+		param->value = BIT(PANFROST_JM_CTX_PRIORITY_LOW) |
+			       BIT(PANFROST_JM_CTX_PRIORITY_MEDIUM);
+		if (capable(CAP_SYS_NICE) || drm_is_current_master(file))
+			param->value |= BIT(PANFROST_JM_CTX_PRIORITY_HIGH);
+		break;
+
+	case DRM_PANFROST_PARAM_SELECTED_COHERENCY_EXT:
+		param->value = pfdev->coherent ?
+			       DRM_PANFROST_GPU_COHERENCY_ACE_LITE :
+			       DRM_PANFROST_GPU_COHERENCY_NONE;
+		break;
+
 	default:
 		return -EINVAL;
 	}
@@ -130,11 +149,13 @@ static int panfrost_ioctl_create_bo(struct drm_device *dev, void *data,
 	int ret;
 
 	if (!args->size || args->pad ||
-	    (args->flags & ~(PANFROST_BO_NOEXEC | PANFROST_BO_HEAP)))
+	    (args->flags & ~(PANFROST_BO_NOEXEC | PANFROST_BO_HEAP |
+			     PANFROST_BO_WB_MMAP)))
 		return -EINVAL;
 
 	if ((args->flags & PANFROST_BO_HEAP) &&
-	    !(args->flags & PANFROST_BO_NOEXEC))
+	    (!(args->flags & PANFROST_BO_NOEXEC) ||
+	     (args->flags & PANFROST_BO_WB_MMAP)))
 		return -EINVAL;
 
 	bo = panfrost_gem_create(dev, args->size, args->flags);
@@ -162,7 +183,7 @@ out:
 static int
 panfrost_lookup_bos(struct drm_device *dev,
 		  struct drm_file *file_priv,
-		  struct drm_panfrost_submit *args,
+		  struct drm_panfrost_submit_v15 *args,
 		  struct panfrost_job *job)
 {
 	struct panfrost_file_priv *priv = file_priv->driver_priv;
@@ -207,7 +228,7 @@ panfrost_lookup_bos(struct drm_device *dev,
 static int
 panfrost_copy_in_sync(struct drm_device *dev,
 		  struct drm_file *file_priv,
-		  struct drm_panfrost_submit *args,
+		  struct drm_panfrost_submit_v15 *args,
 		  struct panfrost_job *job)
 {
 	u32 *handles;
@@ -251,25 +272,36 @@ static int panfrost_ioctl_submit(struct drm_device *dev, void *data,
 {
 	struct panfrost_device *pfdev = dev->dev_private;
 	struct panfrost_file_priv *file_priv = file->driver_priv;
-	struct drm_panfrost_submit *args = data;
+	struct drm_panfrost_submit_v15 *args = data;
 	struct drm_syncobj *sync_out = NULL;
+	struct panfrost_jm_ctx *jm_ctx;
 	struct panfrost_job *job;
 	int ret = 0, slot;
 
-	if (!args->jc)
+	BUILD_BUG_ON(sizeof(*args) != 48);
+	BUILD_BUG_ON(offsetof(struct drm_panfrost_submit_v15, jm_ctx_handle) != 40);
+
+	if (!args->jc || args->pad)
 		return -EINVAL;
 
 	if (args->requirements & ~JOB_REQUIREMENTS)
 		return -EINVAL;
 
+	jm_ctx = panfrost_jm_ctx_from_handle(file, args->jm_ctx_handle);
+	if (!jm_ctx)
+		return -EINVAL;
+
 	if (args->out_sync > 0) {
 		sync_out = drm_syncobj_find(file, args->out_sync);
-		if (!sync_out)
+		if (!sync_out) {
+			panfrost_jm_ctx_put(jm_ctx);
 			return -ENODEV;
+		}
 	}
 
 	job = kzalloc(sizeof(*job), GFP_KERNEL);
 	if (!job) {
+		panfrost_jm_ctx_put(jm_ctx);
 		ret = -ENOMEM;
 		goto out_put_syncout;
 	}
@@ -280,13 +312,14 @@ static int panfrost_ioctl_submit(struct drm_device *dev, void *data,
 	job->jc = args->jc;
 	job->requirements = args->requirements;
 	job->flush_id = panfrost_gpu_get_latest_flush_id(pfdev);
-	job->mmu = file_priv->mmu;
+	job->mmu = panfrost_mmu_ctx_get(file_priv->mmu);
+	job->jm_ctx = jm_ctx;
 	job->engine_usage = &file_priv->engine_usage;
 
 	slot = panfrost_job_get_slot(job);
 
 	ret = drm_sched_job_init(&job->base,
-				 &file_priv->sched_entity[slot],
+				 &jm_ctx->sched_entity[slot],
 				 1, NULL, file->client_id);
 	if (ret)
 		goto out_put_job;
@@ -494,6 +527,195 @@ err_put_obj:
 	return ret;
 }
 
+static int panfrost_ioctl_jm_ctx_create(struct drm_device *ddev, void *data,
+					struct drm_file *file)
+{
+	struct drm_panfrost_jm_ctx_create *args = data;
+
+	return panfrost_jm_ctx_create(file, args);
+}
+
+static int panfrost_ioctl_jm_ctx_destroy(struct drm_device *ddev, void *data,
+					 struct drm_file *file)
+{
+	struct drm_panfrost_jm_ctx_destroy *args = data;
+
+	if (args->pad)
+		return -EINVAL;
+
+	return panfrost_jm_ctx_destroy(file, args->handle);
+}
+
+static int panfrost_sync_bo_op(struct panfrost_device *pfdev,
+			       struct drm_file *file_priv,
+			       const struct drm_panfrost_bo_sync_op *op)
+{
+	struct drm_gem_object *obj;
+	struct panfrost_gem_object *bo;
+	struct sg_table *sgt;
+	struct scatterlist *sgl;
+	unsigned int si;
+	size_t start, end, pos = 0;
+	int ret = 0;
+
+	if (op->type != PANFROST_BO_SYNC_CPU_CACHE_FLUSH &&
+	    op->type != PANFROST_BO_SYNC_CPU_CACHE_FLUSH_AND_INVALIDATE)
+		return -EINVAL;
+
+	obj = drm_gem_object_lookup(file_priv, op->handle);
+	if (!obj)
+		return -ENOENT;
+
+	bo = to_panfrost_bo(obj);
+	if (bo->is_heap || drm_gem_is_imported(obj)) {
+		ret = -EINVAL;
+		goto out_put;
+	}
+
+	if (check_add_overflow((size_t)op->offset, (size_t)op->size, &end) ||
+	    end > obj->size) {
+		ret = -EINVAL;
+		goto out_put;
+	}
+
+	if (!op->size || pfdev->coherent || bo->base.map_wc)
+		goto out_put;
+
+	start = round_down((size_t)op->offset, cache_line_size());
+	end = min(obj->size, round_up(end, cache_line_size()));
+
+	ret = dma_resv_lock_interruptible(obj->resv, NULL);
+	if (ret)
+		goto out_put;
+
+	if (bo->base.madv < 0) {
+		ret = -EINVAL;
+		goto out_unlock;
+	}
+
+	sgt = bo->base.sgt;
+	if (!sgt) {
+		dma_resv_unlock(obj->resv);
+		sgt = drm_gem_shmem_get_pages_sgt(&bo->base);
+		if (IS_ERR(sgt)) {
+			ret = PTR_ERR(sgt);
+			goto out_put;
+		}
+		ret = dma_resv_lock_interruptible(obj->resv, NULL);
+		if (ret)
+			goto out_put;
+		if (bo->base.madv < 0) {
+			ret = -EINVAL;
+			goto out_unlock;
+		}
+		sgt = bo->base.sgt;
+		if (!sgt)
+			goto out_unlock;
+	}
+
+	if (start == 0 && end == obj->size) {
+		dma_sync_sgtable_for_device(pfdev->dev, sgt, DMA_TO_DEVICE);
+		if (op->type == PANFROST_BO_SYNC_CPU_CACHE_FLUSH_AND_INVALIDATE)
+			dma_sync_sgtable_for_cpu(pfdev->dev, sgt,
+						 DMA_FROM_DEVICE);
+		goto out_unlock;
+	}
+
+	for_each_sgtable_dma_sg(sgt, sgl, si) {
+		size_t sg_len = sg_dma_len(sgl);
+		size_t seg_end;
+
+		if (!sg_len)
+			continue;
+
+		seg_end = pos + sg_len;
+		if (seg_end > start && pos < end) {
+			size_t sync_start = max(pos, start);
+			size_t sync_end = min(seg_end, end);
+			dma_addr_t addr = sg_dma_address(sgl) + (sync_start - pos);
+			size_t len = sync_end - sync_start;
+
+			if (len) {
+				dma_sync_single_for_device(pfdev->dev, addr, len,
+							   DMA_TO_DEVICE);
+				if (op->type == PANFROST_BO_SYNC_CPU_CACHE_FLUSH_AND_INVALIDATE)
+					dma_sync_single_for_cpu(pfdev->dev, addr, len,
+								DMA_FROM_DEVICE);
+			}
+		}
+
+		pos = seg_end;
+		if (pos >= end)
+			break;
+	}
+
+out_unlock:
+	dma_resv_unlock(obj->resv);
+out_put:
+	drm_gem_object_put(obj);
+	return ret;
+}
+
+static int panfrost_ioctl_sync_bo(struct drm_device *ddev, void *data,
+				  struct drm_file *file)
+{
+	struct panfrost_device *pfdev = ddev->dev_private;
+	struct drm_panfrost_sync_bo *args = data;
+	struct drm_panfrost_bo_sync_op *ops;
+	u32 i;
+	int ret = 0;
+
+	if (args->pad)
+		return -EINVAL;
+
+	if (!args->op_count)
+		return 0;
+
+	if (args->op_count > (SZ_1M / sizeof(*ops)))
+		return -EINVAL;
+
+	ops = kvmalloc_array(args->op_count, sizeof(*ops), GFP_KERNEL);
+	if (!ops)
+		return -ENOMEM;
+
+	if (copy_from_user(ops, u64_to_user_ptr(args->ops),
+			   args->op_count * sizeof(*ops))) {
+		ret = -EFAULT;
+		goto out_free;
+	}
+
+	for (i = 0; i < args->op_count; i++) {
+		ret = panfrost_sync_bo_op(pfdev, file, &ops[i]);
+		if (ret)
+			break;
+	}
+
+out_free:
+	kvfree(ops);
+	return ret;
+}
+
+static int panfrost_ioctl_query_bo_info(struct drm_device *ddev, void *data,
+					struct drm_file *file)
+{
+	struct drm_panfrost_query_bo_info *args = data;
+	struct drm_gem_object *obj;
+	struct panfrost_gem_object *bo;
+
+	obj = drm_gem_object_lookup(file, args->handle);
+	if (!obj)
+		return -ENOENT;
+
+	bo = to_panfrost_bo(obj);
+	args->create_flags = bo->create_flags;
+	args->extra_flags = drm_gem_is_imported(obj) ?
+			    DRM_PANFROST_BO_IS_IMPORTED : 0;
+	args->pad = 0;
+
+	drm_gem_object_put(obj);
+	return 0;
+}
+
 int panfrost_unstable_ioctl_check(void)
 {
 	if (!unstable_ioctls)
@@ -551,7 +773,7 @@ static const struct drm_ioctl_desc panfrost_drm_driver_ioctls[] = {
 #define PANFROST_IOCTL(n, func, flags) \
 	DRM_IOCTL_DEF_DRV(PANFROST_##n, panfrost_ioctl_##func, flags)
 
-	PANFROST_IOCTL(SUBMIT,		submit,		DRM_RENDER_ALLOW),
+	PANFROST_IOCTL(SUBMIT_V15,	submit,		DRM_RENDER_ALLOW),
 	PANFROST_IOCTL(WAIT_BO,		wait_bo,	DRM_RENDER_ALLOW),
 	PANFROST_IOCTL(CREATE_BO,	create_bo,	DRM_RENDER_ALLOW),
 	PANFROST_IOCTL(MMAP_BO,		mmap_bo,	DRM_RENDER_ALLOW),
@@ -561,6 +783,10 @@ static const struct drm_ioctl_desc panfrost_drm_driver_ioctls[] = {
 	PANFROST_IOCTL(PERFCNT_DUMP,	perfcnt_dump,	DRM_RENDER_ALLOW),
 	PANFROST_IOCTL(MADVISE,		madvise,	DRM_RENDER_ALLOW),
 	PANFROST_IOCTL(SET_LABEL_BO,	set_label_bo,	DRM_RENDER_ALLOW),
+	PANFROST_IOCTL(JM_CTX_CREATE,	jm_ctx_create,	DRM_RENDER_ALLOW),
+	PANFROST_IOCTL(JM_CTX_DESTROY,	jm_ctx_destroy,	DRM_RENDER_ALLOW),
+	PANFROST_IOCTL(SYNC_BO,		sync_bo,	DRM_RENDER_ALLOW),
+	PANFROST_IOCTL(QUERY_BO_INFO,	query_bo_info,	DRM_RENDER_ALLOW),
 };
 
 static void panfrost_gpu_show_fdinfo(struct panfrost_device *pfdev,
@@ -647,9 +873,10 @@ static const struct drm_driver panfrost_drm_driver = {
 	.name			= "panfrost",
 	.desc			= "panfrost DRM",
 	.major			= 1,
-	.minor			= 4,
+	.minor			= 6,
 
 	.gem_create_object	= panfrost_gem_create_object,
+	.gem_prime_import	= panfrost_gem_prime_import,
 	.gem_prime_import_sg_table = panfrost_gem_prime_import_sg_table,
 #ifdef CONFIG_DEBUG_FS
 	.debugfs_init = panfrost_debugfs_init,
@@ -697,7 +924,7 @@ static int panfrost_probe(struct platform_device *pdev)
 	pm_runtime_set_active(pfdev->dev);
 	pm_runtime_mark_last_busy(pfdev->dev);
 	pm_runtime_enable(pfdev->dev);
-	pm_runtime_set_autosuspend_delay(pfdev->dev, 50);
+	pm_runtime_set_autosuspend_delay(pfdev->dev, 30);
 	pm_runtime_use_autosuspend(pfdev->dev);
 
 	err = drm_dev_register(ddev, 0);
@@ -842,13 +1069,11 @@ static const struct panfrost_compatible mediatek_mt6789_data = {
 	.supply_names = default_supplies,
 	.num_pm_domains = 2,
 	.pm_domain_names = mediatek_pm_domains,
-	.pm_features = BIT(GPU_PM_CLK_DIS) | BIT(GPU_PM_VREG_OFF),
+	.pm_features = BIT(GPU_PM_RT_OPP_OFF),
 	.gpu_quirks = BIT(GPU_QUIRK_FORCE_AARCH64_PGTABLE),
 	.vendor_init = panfrost_mt6789_init,
 	.pre_reset_quirk = panfrost_mt6789_quirk,
 	.vendor_rails_init = panfrost_mt6789_rails_init,
-	.vendor_rails_enable = panfrost_mt6789_rails_enable,
-	.vendor_rails_disable = panfrost_mt6789_rails_disable,
 };
 
 static const struct panfrost_compatible mediatek_mt8370_data = {

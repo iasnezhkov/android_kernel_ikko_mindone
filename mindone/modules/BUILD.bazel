@@ -3249,8 +3249,9 @@ ddk_submodule(
     deps = [":mindone_headers"],
 )
 
-ddk_submodule(
+ddk_module(
     name = "mtk_dynamic_loading_throttling",
+    kernel_build = "//common/mindone:mindone",
     srcs = [
         "mtk_dynamic_loading_throttling/mtk_dynamic_loading_throttling.c",
     ],
@@ -3261,13 +3262,18 @@ ddk_submodule(
     ], allow_empty = True),
     includes = [
         "mtk_dynamic_loading_throttling",
+        "include/drivers/misc/mediatek/power_throttling",
     ],
     local_defines = [
         "DYNAMIC_DEBUG_MODULE",
         "CONFIG_MTK_DYNAMIC_LOADING_POWER_THROTTLING=1",
+        "CONFIG_MTK_LOW_BATTERY_POWER_THROTTLING=1",
     ],
     copts = _MINDONE_COPTS,
-    deps = [":mindone_headers"],
+    deps = [
+        ":mindone_headers",
+        ":mindone_batch_l1_3",
+    ],
 )
 
 ddk_submodule(
@@ -3789,6 +3795,7 @@ ddk_submodule(
     copts = _MINDONE_COPTS,
     deps = [
         ":mindone_headers",
+        ":mtk_dynamic_loading_throttling",
         ":mindone_batch_l0_1",
         ":mindone_batch_l0_5",
     ],
@@ -5634,7 +5641,6 @@ ddk_module(
     name = "mindone_batch_l0_1",
     kernel_build = "//common/mindone:mindone",
     deps = [
-        ":mtk_dynamic_loading_throttling",
         ":mtk_kpd",
         ":mtk_lvts_thermal_ack",
         ":mtk_mbox_mailbox",
@@ -5913,6 +5919,7 @@ kernel_module_group(
         ":mindone_batch_l4_0",
         ":ged",
         ":mindone_batch_l1_2",
+        ":mtk_dynamic_loading_throttling",
         ":hynitron_touch",
         ":imgsensor_isp6s",
         ":mindone_batch_l0_5",
@@ -6086,6 +6093,7 @@ ddk_module(
         "panfrost_mt6789/panfrost_mt6789.h",
         "panfrost_mt6789/panfrost_perfcnt.h",
         "panfrost_mt6789/panfrost_regs.h",
+        "panfrost_mt6789/panfrost_uapi_ext.h",
     ],
     kernel_build = "//common/mindone:mindone",
     includes = ["panfrost_mt6789"],

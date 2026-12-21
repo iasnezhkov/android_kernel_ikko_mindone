@@ -1990,15 +1990,11 @@ static ssize_t store_cmd_charge_disable(const struct class *class, const struct 
 
 		if((info->chr_type != POWER_SUPPLY_TYPE_UNKNOWN) && (reg == 1)){
 		   charger_dev_enable(info->chg1_dev, false);
-		   //FIXME:prize-Solve 90% of the problems not as of charging-pengzhipeng-20220725-start
-		  // if(dvchg1_chip_enabled){
-		   //	   charger_dev_enable(pinfo->dvchg1_dev, false);
-			  // charger_dev_enable_chip(pinfo->chg2_dev, false);
-		  // }
-		  
-		   	charger_dev_do_event(info->chg1_dev,EVENT_DISCHARGE, 0);
-		   //FIXME:prize-Solve 90% of the problems not as of charging-pengzhipeng-20220725-end
-		   //charger_manager_notifier(info,CHARGER_NOTIFY_STOP_CHARGING);
+		   if (info->chg2_dev) {
+			   charger_dev_enable(info->chg2_dev, false);
+			   charger_dev_enable_chip(info->chg2_dev, false);
+		   }
+		   charger_dev_do_event(info->chg1_dev,EVENT_DISCHARGE, 0);
 		   pr_info("[store_cmd_charge_disable] disable charge\n");
 		}else if((info->chr_type != POWER_SUPPLY_TYPE_UNKNOWN) && (reg == 0)){
 		   charger_dev_enable(info->chg1_dev, true);
@@ -2043,7 +2039,7 @@ int mtk_chg_enable_vbus_ovp(bool enable)
 	if (enable)
 		sw_ovp = pinfo->data.max_charger_voltage_setting;
 	else
-		sw_ovp = 15500000;//prize
+		sw_ovp = 10500000;
 
 	/* Enable/Disable SW OVP status */
 	pinfo->data.max_charger_voltage = sw_ovp;

@@ -1664,11 +1664,25 @@ static void _ovl_common_config(struct mtk_ddp_comp *comp, unsigned int idx,
 	if (params && params->rotate == MTK_PANEL_ROTATE_180)
 		rotate = 1;
 
-	if (rotate)
+	if (rotate) {
 		offset = (src_x + dst_w) * mtk_drm_format_plane_cpp(fmt, 0) +
 			 (src_y + dst_h - 1) * pitch - 1;
-	else
+	} else if (!pending->prop_val[PLANE_PROP_COMPRESS] &&
+		   dst_w > 0 && dst_h > 0 &&
+		   state->base.rotation &&
+		   state->base.rotation != DRM_MODE_ROTATE_0) {
+		unsigned int cpp = mtk_drm_format_plane_cpp(fmt, 0);
+		unsigned int rot = state->base.rotation;
+		bool hflip = !!(rot & DRM_MODE_REFLECT_X) ^
+			     !!(rot & DRM_MODE_ROTATE_180);
+		bool vflip = !!(rot & DRM_MODE_REFLECT_Y) ^
+			     !!(rot & DRM_MODE_ROTATE_180);
+
+		offset = (hflip ? ((src_x + dst_w) * cpp - 1) : (src_x * cpp)) +
+			 (vflip ? ((src_y + dst_h - 1) * pitch) : (src_y * pitch));
+	} else {
 		offset = src_x * mtk_drm_format_plane_cpp(fmt, 0) + src_y * pitch;
+	}
 	addr += offset;
 
 	if (state->comp_state.comp_id) {
@@ -1907,6 +1921,18 @@ static void mtk_ovl_layer_config(struct mtk_ddp_comp *comp, unsigned int idx,
 		con |= (CON_HORI_FLIP + CON_VERTICAL_FLIP);
 	} else {
 		offset = (pending->dst_y << 16) | pending->dst_x;
+		if (!pending->prop_val[PLANE_PROP_COMPRESS] &&
+		    state->base.rotation &&
+		    state->base.rotation != DRM_MODE_ROTATE_0) {
+			unsigned int rot = state->base.rotation;
+
+			if (!!(rot & DRM_MODE_REFLECT_X) ^
+			    !!(rot & DRM_MODE_ROTATE_180))
+				con |= CON_HORI_FLIP;
+			if (!!(rot & DRM_MODE_REFLECT_Y) ^
+			    !!(rot & DRM_MODE_ROTATE_180))
+				con |= CON_VERTICAL_FLIP;
+		}
 	}
 
 	if (fmt == DRM_FORMAT_ABGR2101010)
