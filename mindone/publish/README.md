@@ -5,7 +5,7 @@
 
 # Linux 6.18 · iKKO MindOne
 
-**Independent out-of-tree kernel port for the iKKO MindOne over Google's `android17-6.18` GKI core.**
+**Out-of-tree Linux 6.18 GKI kernel and board modules for the iKKO MindOne over Google's `android17-6.18` GKI core.**
 
 <p>
   <a href="https://github.com/iasnezhkov/android_kernel_ikko_mindone/actions/workflows/lint.yml"><img alt="Lint" src="https://img.shields.io/github/actions/workflow/status/iasnezhkov/android_kernel_ikko_mindone/lint.yml?style=flat-square&label=checks&labelColor=18181b"></a>
@@ -24,19 +24,19 @@
   &nbsp;&middot;&nbsp;
   <a href="docs/PORTING.md">Porting</a>
   &nbsp;&middot;&nbsp;
-  <a href="https://github.com/iasnezhkov/android_device_ikko_mindone">LineageOS 24 Tree</a>
+  <a href="https://github.com/iasnezhkov/android_device_ikko_mindone">Device Tree</a>
 </p>
 
 </div>
 
 > [!NOTE]
-> Independent, unofficial device-support source release. The forward-port progressed from stock
+> Unofficial device-support source release. Board support progressed from stock
 > **5.10 -> 6.1 -> 6.12 -> 6.18** without vendor support (`android17-6.18` is current;
 > `android16-6.12` remains available as the previous line; `android14-6.1` is historical).
 
 ## Overview
 
-The MindOne shipped with Linux 5.10. This repository ports its board support to Google's
+The MindOne shipped with Linux 5.10. This repository builds its board support on Google's
 **`android17-6.18-2026-12_r1` GKI prebuilt**, CI **17093686** (`6.18.39-android17-6`). The shipped
 core kernel is Google's binary; device support ships exclusively as loadable Kleaf DDK / platform
 modules and paired DTB/DTBO outputs, with zero out-of-tree modifications to the GKI core.
@@ -49,7 +49,7 @@ Kleaf DDK         out-of-tree device drivers
 external imports  Google's abi_symbollist (no private core allowlist)
 ```
 
-The LineageOS 24 build targets **Android 17**, kernel **FCM 202604**, and a **64-bit-only**
+LineageOS 24 and crDroid 13.2 builds target **Android 17**, kernel **FCM 202604**, and a **64-bit-only**
 product. Proprietary userspace, firmware, and prebuilt release artifacts are not redistributed here.
 
 ## What is in here
@@ -108,7 +108,7 @@ directly as an in-tree module (`arm_dsu_pmu`, `mediatek-cpufreq-hw`, `thermal-ge
 `reboot-mode`, `syscon-reboot-mode`, `phy-generic`, `mtk-uart-apdma`, `mtk-sd` with `cqhci`/`mmc_hsq`,
 `mtk_wdt`, `pinctrl-paris`, `pinctrl-mtk-common-v2`, `mtk-eint`, and `i2c-dev`).
 
-Drivers lacking MT6789 support in r15 are carried from ACK 6.18 as clean DDK modules with minimal
+Drivers lacking MT6789 support in `2026-12_r1` are carried from ACK 6.18 as clean DDK modules with minimal
 board additions:
 
 | Subsystem | Module | Key MT6789 / 6.18 work |
