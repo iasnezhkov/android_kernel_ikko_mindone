@@ -1012,6 +1012,18 @@ static const struct wiphy_vendor_command
 		.policy = nla_parse_wifi_dtim,
 		.maxattr = WIFI_ATTRIBUTE_DTIM_MAX
 	},
+	{
+		{
+			.vendor_id = GOOGLE_OUI,
+			.subcmd = WIFI_SUBCMD_SET_LATENCY_MODE
+		},
+		.flags = WIPHY_VENDOR_CMD_NEED_WDEV |
+				WIPHY_VENDOR_CMD_NEED_NETDEV,
+		.doit = mtk_cfg80211_vendor_set_latency_mode
+		,
+		.policy = nla_parse_wifi_attribute,
+		.maxattr = WIFI_ATTRIBUTE_MAX
+	},
 #if CFG_SUPPORT_P2P_PREFERRED_FREQ_LIST
 	/* P2P get preferred freq list */
 	{
@@ -1181,6 +1193,18 @@ static const struct wiphy_vendor_command
 		.doit = mtk_cfg80211_vendor_trigger_reset
 		,
 		.policy = VENDOR_CMD_RAW_DATA
+	},
+	{
+		{
+			.vendor_id = OUI_MTK,
+			.subcmd = MTK_SUBCMD_GET_USABLE_CHANNEL
+		},
+		.flags = WIPHY_VENDOR_CMD_NEED_WDEV |
+				WIPHY_VENDOR_CMD_NEED_NETDEV,
+		.doit = mtk_cfg80211_vendor_get_usable_channel
+		,
+		.policy = nla_parse_wifi_usable_channel,
+		.maxattr = WIFI_ATTRIBUTE_USABLE_CHANNEL_MAX
 	},
 };
 
@@ -3148,6 +3172,7 @@ struct wireless_dev *wlanNetCreate(void *pvData,
 	prAdapter->chip_info = prChipInfo;
 	prAdapter->fw_flavor = ((struct mt66xx_hif_driver_data *)
 		pvDriverData)->fw_flavor;
+	spin_lock_init(&prAdapter->rPerMonitor.rPerMonLock);
 	prGlueInfo->prAdapter = prAdapter;
 
 	/* 4 <3> Initialize Glue structure */

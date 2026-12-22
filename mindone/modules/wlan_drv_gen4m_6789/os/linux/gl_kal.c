@@ -1588,6 +1588,11 @@ kalIndicateStatusAndComplete(IN struct GLUE_INFO
 		kalSetMediaStateIndicated(prGlueInfo,
 			MEDIA_STATE_CONNECTED,
 			ucBssIndex);
+#if CFG_SUPPORT_LOWLATENCY_MODE
+		if (ucBssIndex == AIS_DEFAULT_INDEX &&
+		    prGlueInfo->prAdapter->fgHalLowLatencyMode)
+			wlanApplyHalLatencyMode(prGlueInfo->prAdapter);
+#endif
 
 		/* indicate assoc event */
 		SET_IOCTL_BSSIDX(prGlueInfo->prAdapter, ucBssIndex);
@@ -1921,6 +1926,10 @@ kalIndicateStatusAndComplete(IN struct GLUE_INFO
 		kalSetMediaStateIndicated(prGlueInfo,
 			MEDIA_STATE_DISCONNECTED,
 			ucBssIndex);
+#if CFG_SUPPORT_LOWLATENCY_MODE
+		if (ucBssIndex == AIS_DEFAULT_INDEX)
+			wlanApplyHalLatencyMode(prGlueInfo->prAdapter);
+#endif
 
 		/* Check SAP channel */
 		p2pFuncSwitchSapChannel(prGlueInfo->prAdapter);
@@ -2143,6 +2152,10 @@ kalIndicateStatusAndComplete(IN struct GLUE_INFO
 		kalSetMediaStateIndicated(prGlueInfo,
 			MEDIA_STATE_DISCONNECTED,
 			ucBssIndex);
+#if CFG_SUPPORT_LOWLATENCY_MODE
+		if (ucBssIndex == AIS_DEFAULT_INDEX)
+			wlanApplyHalLatencyMode(prGlueInfo->prAdapter);
+#endif
 
 		/* Check SAP channel */
 		p2pFuncSwitchSapChannel(prGlueInfo->prAdapter);
@@ -8281,6 +8294,9 @@ inline int32_t kalPerMonInit(IN struct GLUE_INFO
 	KAL_CLR_BIT(PERF_MON_DISABLE_BIT,
 		    prPerMonitor->ulPerfMonFlag);
 	KAL_SET_BIT(PERF_MON_STOP_BIT, prPerMonitor->ulPerfMonFlag);
+	atomic_set(&prPerMonitor->rSuspendBurstPkts, 0);
+	WRITE_ONCE(prPerMonitor->ulSuspendBurstJiffies, jiffies);
+	prPerMonitor->fgSampleFresh = FALSE;
 	prPerMonitor->u4UpdatePeriod =
 		prGlueInfo->prAdapter->rWifiVar.u4PerfMonUpdatePeriod;
 	cnmTimerInitTimerOption(prGlueInfo->prAdapter,
@@ -8321,17 +8337,39 @@ inline int32_t kalPerMonDisable(IN struct GLUE_INFO
 				*prGlueInfo)
 {
 	struct PERF_MONITOR *prPerMonitor;
+	unsigned long ulFlags;
+	u_int8_t fgNeedUnboost = FALSE;
+	uint8_t i;
 
 	prPerMonitor = &prGlueInfo->prAdapter->rPerMonitor;
 
 	DBGLOG(SW4, INFO, "enter %s\n", __func__);
-	if (KAL_TEST_BIT(PERF_MON_RUNNING_BIT,
-			 prPerMonitor->ulPerfMonFlag)) {
-		DBGLOG(SW4, TRACE, "need to stop before disable\n");
-		kalPerMonStop(prGlueInfo);
-	}
+	spin_lock_irqsave(&prPerMonitor->rPerMonLock, ulFlags);
 	KAL_SET_BIT(PERF_MON_DISABLE_BIT,
 		    prPerMonitor->ulPerfMonFlag);
+	KAL_SET_BIT(PERF_MON_STOP_BIT,
+		    prPerMonitor->ulPerfMonFlag);
+	if (KAL_TEST_BIT(PERF_MON_INIT_BIT, prPerMonitor->ulPerfMonFlag) &&
+	    KAL_TEST_BIT(PERF_MON_RUNNING_BIT,
+			 prPerMonitor->ulPerfMonFlag)) {
+		cnmTimerStopTimer(prGlueInfo->prAdapter,
+				  &prPerMonitor->rPerfMonTimer);
+		KAL_CLR_BIT(PERF_MON_RUNNING_BIT,
+			    prPerMonitor->ulPerfMonFlag);
+		prPerMonitor->u4CurrPerfLevel = 0;
+		prPerMonitor->u4TarPerfLevel = 0;
+		fgNeedUnboost = TRUE;
+	}
+	for (i = 0; i < BSS_DEFAULT_NUM; i++) {
+		prPerMonitor->ulTxPacketsDiffLastSec[i] = 0;
+		prPerMonitor->ulRxPacketsDiffLastSec[i] = 0;
+	}
+	prPerMonitor->fgSampleFresh = FALSE;
+	atomic_set(&prPerMonitor->rSuspendBurstPkts, 0);
+	spin_unlock_irqrestore(&prPerMonitor->rPerMonLock, ulFlags);
+	if (fgNeedUnboost)
+		kalBoostCpu(prGlueInfo->prAdapter, 0,
+			    prGlueInfo->prAdapter->rWifiVar.u4BoostCpuTh);
 	DBGLOG(SW4, TRACE, "exit %s\n", __func__);
 	return 0;
 }
@@ -8372,6 +8410,7 @@ inline int32_t kalPerMonStart(IN struct GLUE_INFO
 			      *prGlueInfo)
 {
 	struct PERF_MONITOR *prPerMonitor;
+	unsigned long ulFlags;
 #ifdef CFG_SUPPORT_SNIFFER_RADIOTAP
 	if (prGlueInfo->fgIsEnableMon)
 		return 0;
@@ -8380,27 +8419,43 @@ inline int32_t kalPerMonStart(IN struct GLUE_INFO
 	DBGLOG(SW4, TEMP, "enter %s\n", __func__);
 
 	if (!wlan_perf_monitor_force_enable &&
-		(wlan_fb_power_down
-		|| prGlueInfo->fgIsInSuspendMode
-		))
+	    (wlan_fb_power_down ||
+	     READ_ONCE(prGlueInfo->fgIsInSuspendMode)) &&
+	    !READ_ONCE(prGlueInfo->prAdapter->fgSuspendTrafficActive)) {
+		unsigned long ulNow = jiffies;
+		unsigned long ulPrev =
+			READ_ONCE(prPerMonitor->ulSuspendBurstJiffies);
 
-		return 0;
+		if (time_after(ulNow, ulPrev + HZ)) {
+			WRITE_ONCE(prPerMonitor->ulSuspendBurstJiffies, ulNow);
+			atomic_set(&prPerMonitor->rSuspendBurstPkts, 1);
+			return 0;
+		}
+		if (atomic_inc_return(&prPerMonitor->rSuspendBurstPkts) <=
+		    SCAN_SPLIT_PACKETS_THRESHOLD)
+			return 0;
+	}
 
-	if (KAL_TEST_BIT(PERF_MON_DISABLE_BIT,
+	spin_lock_irqsave(&prPerMonitor->rPerMonLock, ulFlags);
+	if (!KAL_TEST_BIT(PERF_MON_INIT_BIT, prPerMonitor->ulPerfMonFlag) ||
+	    KAL_TEST_BIT(PERF_MON_DISABLE_BIT,
 			 prPerMonitor->ulPerfMonFlag) ||
 	    KAL_TEST_BIT(PERF_MON_RUNNING_BIT,
-			 prPerMonitor->ulPerfMonFlag))
+			 prPerMonitor->ulPerfMonFlag)) {
+		spin_unlock_irqrestore(&prPerMonitor->rPerMonLock, ulFlags);
 		return 0;
+	}
 
 	prPerMonitor->u4CurrPerfLevel = 0;
 	prPerMonitor->u4TarPerfLevel = 0;
 	prPerMonitor->u4UpdatePeriod =
 		prGlueInfo->prAdapter->rWifiVar.u4PerfMonUpdatePeriod;
-	cnmTimerStartTimer(prGlueInfo->prAdapter,
-		&prPerMonitor->rPerfMonTimer, prPerMonitor->u4UpdatePeriod);
 	KAL_SET_BIT(PERF_MON_RUNNING_BIT,
 		    prPerMonitor->ulPerfMonFlag);
 	KAL_CLR_BIT(PERF_MON_STOP_BIT, prPerMonitor->ulPerfMonFlag);
+	cnmTimerStartTimer(prGlueInfo->prAdapter,
+		&prPerMonitor->rPerfMonTimer, prPerMonitor->u4UpdatePeriod);
+	spin_unlock_irqrestore(&prPerMonitor->rPerMonLock, ulFlags);
 	DBGLOG(SW4, INFO, "perf monitor started\n");
 	return 0;
 }
@@ -8409,24 +8464,32 @@ inline int32_t kalPerMonStop(IN struct GLUE_INFO
 			     *prGlueInfo)
 {
 	struct PERF_MONITOR *prPerMonitor;
+	unsigned long ulFlags;
+	u_int8_t fgNeedUnboost = FALSE;
+	uint8_t i;
 
 	prPerMonitor = &prGlueInfo->prAdapter->rPerMonitor;
 	DBGLOG(SW4, TRACE, "enter %s\n", __func__);
 
-	if (KAL_TEST_BIT(PERF_MON_DISABLE_BIT,
+	spin_lock_irqsave(&prPerMonitor->rPerMonLock, ulFlags);
+	if (!KAL_TEST_BIT(PERF_MON_INIT_BIT, prPerMonitor->ulPerfMonFlag) ||
+	    KAL_TEST_BIT(PERF_MON_DISABLE_BIT,
 			 prPerMonitor->ulPerfMonFlag)) {
+		spin_unlock_irqrestore(&prPerMonitor->rPerMonLock, ulFlags);
 		DBGLOG(SW4, TRACE, "perf monitor disabled\n");
 		return 0;
 	}
 
 	if (KAL_TEST_BIT(PERF_MON_STOP_BIT,
 			 prPerMonitor->ulPerfMonFlag)) {
+		spin_unlock_irqrestore(&prPerMonitor->rPerMonLock, ulFlags);
 		DBGLOG(SW4, TRACE, "perf monitor already stopped\n");
 		return 0;
 	}
 
 	KAL_SET_BIT(PERF_MON_STOP_BIT, prPerMonitor->ulPerfMonFlag);
-	if (KAL_TEST_BIT(PERF_MON_RUNNING_BIT,
+	if (KAL_TEST_BIT(PERF_MON_INIT_BIT, prPerMonitor->ulPerfMonFlag) &&
+	    KAL_TEST_BIT(PERF_MON_RUNNING_BIT,
 			 prPerMonitor->ulPerfMonFlag)) {
 		cnmTimerStopTimer(prGlueInfo->prAdapter,
 				  &prPerMonitor->rPerfMonTimer);
@@ -8435,11 +8498,20 @@ inline int32_t kalPerMonStop(IN struct GLUE_INFO
 
 		prPerMonitor->u4CurrPerfLevel = 0;
 		prPerMonitor->u4TarPerfLevel = 0;
-		/*Cancel CPU performance mode request*/
-		kalBoostCpu(prGlueInfo->prAdapter,
-			    prPerMonitor->u4TarPerfLevel,
-			    prGlueInfo->prAdapter->rWifiVar.u4BoostCpuTh);
+		fgNeedUnboost = TRUE;
 	}
+	for (i = 0; i < BSS_DEFAULT_NUM; i++) {
+		prPerMonitor->ulTxPacketsDiffLastSec[i] = 0;
+		prPerMonitor->ulRxPacketsDiffLastSec[i] = 0;
+	}
+	prPerMonitor->fgSampleFresh = FALSE;
+	atomic_set(&prPerMonitor->rSuspendBurstPkts, 0);
+	spin_unlock_irqrestore(&prPerMonitor->rPerMonLock, ulFlags);
+
+	if (fgNeedUnboost)
+		kalBoostCpu(prGlueInfo->prAdapter,
+			    0,
+			    prGlueInfo->prAdapter->rWifiVar.u4BoostCpuTh);
 	DBGLOG(SW4, INFO, "perf monitor stopped\n");
 	return 0;
 }
@@ -8465,7 +8537,8 @@ static uint32_t kalPerMonUpdate(IN struct ADAPTER *prAdapter)
 	struct WIFI_LINK_QUALITY_INFO *lq = &prAdapter->rLinkQualityInfo;
 
 	OS_SYSTIME now, last;
-	int32_t period;
+	uint32_t period;
+	uint64_t u8PeriodMs;
 	uint8_t i, j;
 	signed long txDiffBytes[BSS_DEFAULT_NUM],
 		    rxDiffBytes[BSS_DEFAULT_NUM],
@@ -8489,13 +8562,30 @@ static uint32_t kalPerMonUpdate(IN struct ADAPTER *prAdapter)
 
 	perf->rLastUpdateTime = now;
 
-	period = ((int32_t) now - (int32_t) last) * MSEC_PER_SEC / KAL_HZ;
-	if (period < 0) {
-		/* overflow should not happen */
-		DBGLOG(SW4, WARN, "wrong period: now=%u, last=%u, period=%d\n",
-			now, last, period);
-		goto fail;
+	u8PeriodMs = (uint64_t)(uint32_t)(now - last) * MSEC_PER_SEC;
+	do_div(u8PeriodMs, KAL_HZ);
+	if (u8PeriodMs == 0 || u8PeriodMs > 3600000ULL) {
+		for (i = 0; i < BSS_DEFAULT_NUM; i++) {
+			ndev = wlanGetNetDev(glue, i);
+			bss = GET_BSS_INFO_BY_INDEX(prAdapter, i);
+			if (ndev && IS_BSS_ALIVE(prAdapter, bss)) {
+				perf->ulLastTxBytes[i] = ndev->stats.tx_bytes;
+				perf->ulLastRxBytes[i] = ndev->stats.rx_bytes;
+				perf->ulLastTxPackets[i] =
+					ndev->stats.tx_packets;
+				perf->ulLastRxPackets[i] =
+					ndev->stats.rx_packets;
+			}
+			perf->ulTxPacketsDiffLastSec[i] = 0;
+			perf->ulRxPacketsDiffLastSec[i] = 0;
+			perf->ulTxTp[i] = 0;
+			perf->ulRxTp[i] = 0;
+		}
+		perf->ulThroughput = 0;
+		perf->fgSampleFresh = FALSE;
+		return WLAN_STATUS_PENDING;
 	}
+	period = (uint32_t)u8PeriodMs;
 
 	for (i = 0; i < BSS_DEFAULT_NUM; i++) {
 		ndev = wlanGetNetDev(glue, i);
@@ -8528,8 +8618,22 @@ static uint32_t kalPerMonUpdate(IN struct ADAPTER *prAdapter)
 		perf->ulLastRxPackets[i] = currentRxPkts;
 		txDiffPkts[i] = (signed long) (currentTxPkts - lastTxPkts);
 		rxDiffPkts[i] = (signed long) (currentRxPkts - lastRxPkts);
-		perf->ulTxPacketsDiffLastSec[i] = txDiffPkts[i];
-		perf->ulRxPacketsDiffLastSec[i] = rxDiffPkts[i];
+		if (txDiffPkts[i] > 0) {
+			uint64_t u8TxRate = (uint64_t)txDiffPkts[i] * MSEC_PER_SEC;
+
+			do_div(u8TxRate, (uint32_t)period);
+			perf->ulTxPacketsDiffLastSec[i] = (unsigned long)u8TxRate;
+		} else {
+			perf->ulTxPacketsDiffLastSec[i] = 0;
+		}
+		if (rxDiffPkts[i] > 0) {
+			uint64_t u8RxRate = (uint64_t)rxDiffPkts[i] * MSEC_PER_SEC;
+
+			do_div(u8RxRate, (uint32_t)period);
+			perf->ulRxPacketsDiffLastSec[i] = (unsigned long)u8RxRate;
+		} else {
+			perf->ulRxPacketsDiffLastSec[i] = 0;
+		}
 
 		if (txDiffBytes[i] < 0 || rxDiffBytes[i] < 0) {
 			DBGLOG(SW4, WARN,
@@ -8557,6 +8661,10 @@ static uint32_t kalPerMonUpdate(IN struct ADAPTER *prAdapter)
 	perf->ulThroughput = throughput * MSEC_PER_SEC;
 	do_div(perf->ulThroughput, period);
 	perf->ulThroughput <<= 3;
+	perf->fgSampleFresh = TRUE;
+
+	if (wlan_fb_power_down || READ_ONCE(glue->fgIsInSuspendMode))
+		return WLAN_STATUS_SUCCESS;
 
 	/* The length should include
 	 * 1. "[%ld:%ld:%ld:%ld]" for each bss, %ld range is
@@ -8698,8 +8806,25 @@ static uint32_t kalPerMonUpdate(IN struct ADAPTER *prAdapter)
 
 	kalMemFree(buf, VIR_MEM_TYPE, slen);
 	return WLAN_STATUS_SUCCESS;
-fail:
-	return WLAN_STATUS_FAILURE;
+}
+
+static void kalPerMonRearmTimer(struct ADAPTER *prAdapter,
+				struct PERF_MONITOR *prPerMonitor)
+{
+	unsigned long ulFlags;
+
+	spin_lock_irqsave(&prPerMonitor->rPerMonLock, ulFlags);
+	if (KAL_TEST_BIT(PERF_MON_INIT_BIT, prPerMonitor->ulPerfMonFlag) &&
+	    !KAL_TEST_BIT(PERF_MON_DISABLE_BIT, prPerMonitor->ulPerfMonFlag) &&
+	    !KAL_TEST_BIT(PERF_MON_STOP_BIT, prPerMonitor->ulPerfMonFlag) &&
+	    KAL_TEST_BIT(PERF_MON_RUNNING_BIT, prPerMonitor->ulPerfMonFlag)) {
+		prPerMonitor->u4UpdatePeriod =
+			prAdapter->rWifiVar.u4PerfMonUpdatePeriod;
+		cnmTimerStartTimer(prAdapter,
+				   &prPerMonitor->rPerfMonTimer,
+				   prPerMonitor->u4UpdatePeriod);
+	}
+	spin_unlock_irqrestore(&prPerMonitor->rPerMonLock, ulFlags);
 }
 
 void kalPerMonHandler(IN struct ADAPTER *prAdapter,
@@ -8787,12 +8912,68 @@ void kalPerMonHandler(IN struct ADAPTER *prAdapter,
 		}
 	}
 
-	if (!wlan_perf_monitor_force_enable &&
-			(wlan_fb_power_down ||
-			prGlueInfo->fgIsInSuspendMode ||
-			!keep_alive))
+	if (!keep_alive) {
+		prAdapter->fgSuspendTrafficActive = FALSE;
+		prAdapter->ucSuspendIdleTicks = 0;
 		kalPerMonStop(prGlueInfo);
-	else {
+		return;
+	} else if (!wlan_perf_monitor_force_enable &&
+		   (wlan_fb_power_down ||
+		    READ_ONCE(prGlueInfo->fgIsInSuspendMode))) {
+		unsigned long ulTrxPkts = 0;
+		u_int8_t fgFresh = prPerMonitor->fgSampleFresh;
+
+		prPerMonitor->fgSampleFresh = FALSE;
+		if (prPerMonitor->u4CurrPerfLevel != 0) {
+			prPerMonitor->u4CurrPerfLevel = 0;
+			prPerMonitor->u4TarPerfLevel = 0;
+			kalBoostCpu(prAdapter, 0, u4BoostCpuTh);
+		}
+		if (fgFresh) {
+			for (i = 0; i < BSS_DEFAULT_NUM; i++) {
+				struct BSS_INFO *prBssInfo =
+					GET_BSS_INFO_BY_INDEX(prAdapter, i);
+
+				if (IS_BSS_ALIVE(prAdapter, prBssInfo))
+					ulTrxPkts +=
+						prPerMonitor->ulTxPacketsDiffLastSec[i] +
+						prPerMonitor->ulRxPacketsDiffLastSec[i];
+			}
+			if (ulTrxPkts > SCAN_SPLIT_PACKETS_THRESHOLD) {
+				prAdapter->ucSuspendIdleTicks = 0;
+				if (!prAdapter->fgSuspendTrafficActive) {
+					prAdapter->fgSuspendTrafficActive = TRUE;
+					wlanRefreshSuspendMode(prAdapter);
+				}
+			} else if (prAdapter->fgSuspendTrafficActive) {
+				prAdapter->ucSuspendIdleTicks++;
+				if (prAdapter->ucSuspendIdleTicks >=
+				    WLAN_SUSPEND_IDLE_TICKS) {
+					prAdapter->fgSuspendTrafficActive =
+						FALSE;
+					prAdapter->ucSuspendIdleTicks = 0;
+					wlanRefreshSuspendMode(prAdapter);
+				}
+			}
+		} else if (!prAdapter->fgSuspendTrafficActive) {
+			prAdapter->ucSuspendIdleTicks++;
+		}
+		if (prAdapter->fgSuspendTrafficActive ||
+		    (!fgFresh && prAdapter->ucSuspendIdleTicks < 2)) {
+			kalPerMonRearmTimer(prAdapter, prPerMonitor);
+		} else {
+			prAdapter->ucSuspendIdleTicks = 0;
+			kalPerMonStop(prGlueInfo);
+		}
+		prPerMonitor->u4TarPerfLevel = 0;
+		prPerMonitor->u4CurrPerfLevel = 0;
+		return;
+	} else {
+		if (!wlan_fb_power_down &&
+		    !READ_ONCE(prGlueInfo->fgIsInSuspendMode)) {
+			prAdapter->fgSuspendTrafficActive = FALSE;
+			prAdapter->ucSuspendIdleTicks = 0;
+		}
 		if (kalCheckTputLoad(prAdapter,
 			prPerMonitor->u4CurrPerfLevel,
 			prPerMonitor->u4TarPerfLevel,
@@ -8831,12 +9012,7 @@ void kalPerMonHandler(IN struct ADAPTER *prAdapter,
 				    u4BoostCpuTh);
 		}
 
-		prPerMonitor->u4UpdatePeriod =
-			prAdapter->rWifiVar.u4PerfMonUpdatePeriod;
-
-		cnmTimerStartTimer(prGlueInfo->prAdapter,
-				&prPerMonitor->rPerfMonTimer,
-				prPerMonitor->u4UpdatePeriod);
+		kalPerMonRearmTimer(prAdapter, prPerMonitor);
 
 	}
 	prPerMonitor->u4CurrPerfLevel =
@@ -9120,8 +9296,6 @@ static int wlan_fb_notifier_callback(struct notifier_block
 		break;
 	case MTK_DISP_BLANK_POWERDOWN:
 		wlan_fb_power_down = TRUE;
-		if (!wlan_perf_monitor_force_enable)
-			kalSetPerMonDisable(prGlueInfo);
 		break;
 	default:
 		break;

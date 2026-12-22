@@ -4289,6 +4289,12 @@ wlanoidSetLowLatencyMode(IN struct ADAPTER *prAdapter,
 			 IN void *pvSetBuffer,
 			 IN uint32_t u4SetBufferLen,
 			 OUT uint32_t *pu4SetInfoLen);
+
+uint32_t
+wlanoidSetHalLatencyMode(IN struct ADAPTER *prAdapter,
+			 IN void *pvSetBuffer,
+			 IN uint32_t u4SetBufferLen,
+			 OUT uint32_t *pu4SetInfoLen);
 #endif /* CFG_SUPPORT_LOWLATENCY_MODE */
 
 #if CFG_SUPPORT_ANT_SWAP

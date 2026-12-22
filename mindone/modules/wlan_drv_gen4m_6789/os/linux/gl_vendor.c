@@ -126,6 +126,7 @@ const struct nla_policy nla_parse_wifi_attribute[
 	[WIFI_ATTRIBUTE_ROAMING_WHITELIST_SSID] = NLA_POLICY_MIN_LEN(0),
 	[WIFI_ATTRIBUTE_ROAMING_STATE] = {.type = NLA_U32},
 	[WIFI_ATTRIBUTE_TX_POWER_SCENARIO] = {.type = NLA_U32},
+	[WIFI_ATTRIBUTE_LATENCY_MODE] = {.type = NLA_U32},
 };
 
 const struct nla_policy nla_parse_wifi_multista[
@@ -137,6 +138,14 @@ const struct nla_policy nla_parse_wifi_multista[
 const struct nla_policy nla_parse_wifi_dtim[
 		WIFI_ATTRIBUTE_DTIM_MAX + 1] = {
 	[WIFI_ATTRIBUTE_DTIM_MULTIPLIER] = {.type = NLA_U32},
+};
+
+const struct nla_policy nla_parse_wifi_usable_channel[
+		WIFI_ATTRIBUTE_USABLE_CHANNEL_MAX + 1] = {
+	[WIFI_ATTRIBUTE_USABLE_CHANNEL_BAND] = {.type = NLA_U32},
+	[WIFI_ATTRIBUTE_USABLE_CHANNEL_IFACE] = {.type = NLA_U32},
+	[WIFI_ATTRIBUTE_USABLE_CHANNEL_FILTER] = {.type = NLA_U32},
+	[WIFI_ATTRIBUTE_USABLE_CHANNEL_MAX_SIZE] = {.type = NLA_U32},
 };
 
 const struct nla_policy nla_parse_wifi_rssi_monitor[
@@ -2313,6 +2322,315 @@ int mtk_cfg80211_vendor_set_dtim_config(struct wiphy *wiphy,
 		wlanNotifyFwSuspend(prGlueInfo, wdev->netdev, TRUE);
 
 	return 0;
+}
+
+int mtk_cfg80211_vendor_set_latency_mode(struct wiphy *wiphy,
+		struct wireless_dev *wdev, const void *data, int data_len)
+{
+	struct GLUE_INFO *prGlueInfo;
+	const struct nlattr *attr;
+	int rem;
+	uint32_t u4LatencyMode = 0;
+	u_int8_t fgSeen = FALSE;
+#if CFG_SUPPORT_LOWLATENCY_MODE
+	uint32_t rStatus;
+	uint32_t u4BufLen = 0;
+#endif
+
+	ASSERT(wiphy);
+	ASSERT(wdev);
+	if (!data || data_len <= 0)
+		return -EINVAL;
+
+	WIPHY_PRIV(wiphy, prGlueInfo);
+	if (!prGlueInfo || !prGlueInfo->prAdapter)
+		return -EFAULT;
+
+	if (prGlueInfo->u4ReadyFlag == 0) {
+		DBGLOG(REQ, WARN, "driver is not ready\n");
+		return -EFAULT;
+	}
+
+	nla_for_each_attr(attr, (const struct nlattr *)data, data_len, rem) {
+		if (nla_type(attr) == WIFI_ATTRIBUTE_LATENCY_MODE) {
+			if (fgSeen || nla_len(attr) != sizeof(uint32_t))
+				return -EINVAL;
+			u4LatencyMode = nla_get_u32(attr);
+			fgSeen = TRUE;
+		}
+	}
+	if (rem != 0 || !fgSeen || u4LatencyMode > 1)
+		return -EINVAL;
+
+#if CFG_SUPPORT_LOWLATENCY_MODE
+	rStatus = kalIoctl(prGlueInfo, wlanoidSetHalLatencyMode,
+			   &u4LatencyMode, sizeof(u4LatencyMode),
+			   FALSE, FALSE, TRUE, &u4BufLen);
+	if (rStatus != WLAN_STATUS_SUCCESS) {
+		DBGLOG(REQ, WARN, "set latency mode %u fail 0x%x\n",
+		       u4LatencyMode, rStatus);
+		return -EFAULT;
+	}
+	DBGLOG(REQ, INFO, "set latency mode %u\n", u4LatencyMode);
+	return 0;
+#else
+	return -EOPNOTSUPP;
+#endif
+}
+
+static uint32_t mtk_usable_channel_append_band(
+		struct wiphy *wiphy, struct ADAPTER *prAdapter,
+		enum ENUM_BAND eBand, uint32_t u4IfaceMask,
+		uint32_t u4FilterMask, u_int8_t fgStaConnected,
+		uint32_t u4StaFreq, u_int8_t fgStaOn5gDfs, uint32_t u4Limit,
+		struct RF_CHANNEL_INFO *aucChannelList,
+		struct wifi_usable_channel_entry *arOut,
+		uint32_t u4OutCount)
+{
+	uint8_t ucNumOfChannel = 0;
+	uint8_t i;
+	uint32_t j;
+
+	rlmDomainGetChnlList(prAdapter, eBand, FALSE,
+			     MAX_CHN_NUM, &ucNumOfChannel, aucChannelList);
+
+	for (i = 0; i < ucNumOfChannel && u4OutCount < u4Limit; i++) {
+		uint32_t u4Freq;
+		struct ieee80211_channel *prChan;
+		uint32_t u4AllowedModes;
+		int32_t i4Width;
+		u_int8_t fgDup = FALSE;
+
+		u4Freq = nicChannelNum2Freq(aucChannelList[i].ucChannelNum,
+					    aucChannelList[i].eBand) / 1000;
+		if (u4Freq == 0)
+			continue;
+
+		for (j = 0; j < u4OutCount; j++) {
+			if ((uint32_t)arOut[j].freq == u4Freq) {
+				fgDup = TRUE;
+				break;
+			}
+		}
+		if (fgDup)
+			continue;
+
+		prChan = ieee80211_get_channel(wiphy, (int)u4Freq);
+		if (!prChan || (prChan->flags & IEEE80211_CHAN_DISABLED))
+			continue;
+
+		u4AllowedModes = BIT(WIFI_USABLE_IFACE_STA) |
+				 BIT(WIFI_USABLE_IFACE_P2P_CLIENT);
+		if (fgStaConnected && u4StaFreq != 0 && u4Freq == u4StaFreq)
+			u4AllowedModes |= BIT(WIFI_USABLE_IFACE_TDLS);
+		if (!(prChan->flags &
+		      (IEEE80211_CHAN_RADAR | IEEE80211_CHAN_NO_IR)) &&
+		    !((u4FilterMask & WIFI_USABLE_FILTER_CONCURRENCY) &&
+		      fgStaOn5gDfs && eBand == BAND_5G))
+			u4AllowedModes |= BIT(WIFI_USABLE_IFACE_SOFTAP) |
+					  BIT(WIFI_USABLE_IFACE_P2P_GO);
+
+		u4AllowedModes &= u4IfaceMask;
+		if (u4AllowedModes == 0)
+			continue;
+
+		if (eBand == BAND_5G) {
+			if (!(prChan->flags & IEEE80211_CHAN_NO_80MHZ))
+				i4Width = WIFI_USABLE_CHAN_WIDTH_80;
+			else if ((prChan->flags & IEEE80211_CHAN_NO_HT40) !=
+				 IEEE80211_CHAN_NO_HT40)
+				i4Width = WIFI_USABLE_CHAN_WIDTH_40;
+			else
+				i4Width = WIFI_USABLE_CHAN_WIDTH_20;
+		} else {
+			i4Width = WIFI_USABLE_CHAN_WIDTH_20;
+		}
+
+		arOut[u4OutCount].freq = (int32_t)u4Freq;
+		arOut[u4OutCount].width = i4Width;
+		arOut[u4OutCount].iface_mode_mask = u4AllowedModes;
+		u4OutCount++;
+	}
+
+	return u4OutCount;
+}
+
+int mtk_cfg80211_vendor_get_usable_channel(struct wiphy *wiphy,
+		struct wireless_dev *wdev, const void *data, int data_len)
+{
+	struct GLUE_INFO *prGlueInfo;
+	struct ADAPTER *prAdapter;
+	const struct nlattr *attr;
+	int rem;
+	uint32_t u4BandMask = 0;
+	uint32_t u4IfaceMask = 0;
+	uint32_t u4FilterMask = 0;
+	uint32_t u4MaxSize = 0;
+	uint32_t u4SeenMask = 0;
+	uint32_t u4Limit;
+	uint32_t u4OutCount = 0;
+	uint32_t u4RespAllocLen;
+	uint32_t u4RespLen;
+	uint32_t u4StaFreq = 0;
+	u_int8_t fgStaConnected;
+	u_int8_t fgStaOn5gDfs = FALSE;
+	struct RF_CHANNEL_INFO *aucChannelList = NULL;
+	struct wifi_usable_channel_resp *prResp = NULL;
+	struct sk_buff *skb;
+	int i4Ret = 0;
+
+	BUILD_BUG_ON(sizeof(struct wifi_usable_channel_entry) != 12);
+	BUILD_BUG_ON(sizeof(struct wifi_usable_channel_resp) != 4);
+
+	ASSERT(wiphy);
+	ASSERT(wdev);
+	if (!data || data_len <= 0)
+		return -EINVAL;
+
+	WIPHY_PRIV(wiphy, prGlueInfo);
+	if (!prGlueInfo || !prGlueInfo->prAdapter)
+		return -EFAULT;
+
+	if (prGlueInfo->u4ReadyFlag == 0) {
+		DBGLOG(REQ, WARN, "driver is not ready\n");
+		return -EFAULT;
+	}
+
+	if (kalIsResetting())
+		return -EBUSY;
+
+	nla_for_each_attr(attr, (const struct nlattr *)data, data_len, rem) {
+		int i4Type = nla_type(attr);
+
+		switch (i4Type) {
+		case WIFI_ATTRIBUTE_USABLE_CHANNEL_BAND:
+			if ((u4SeenMask & BIT(1)) ||
+			    nla_len(attr) != sizeof(uint32_t))
+				return -EINVAL;
+			u4BandMask = nla_get_u32(attr);
+			u4SeenMask |= BIT(1);
+			break;
+		case WIFI_ATTRIBUTE_USABLE_CHANNEL_IFACE:
+			if ((u4SeenMask & BIT(2)) ||
+			    nla_len(attr) != sizeof(uint32_t))
+				return -EINVAL;
+			u4IfaceMask = nla_get_u32(attr);
+			u4SeenMask |= BIT(2);
+			break;
+		case WIFI_ATTRIBUTE_USABLE_CHANNEL_FILTER:
+			if ((u4SeenMask & BIT(3)) ||
+			    nla_len(attr) != sizeof(uint32_t))
+				return -EINVAL;
+			u4FilterMask = nla_get_u32(attr);
+			u4SeenMask |= BIT(3);
+			break;
+		case WIFI_ATTRIBUTE_USABLE_CHANNEL_MAX_SIZE:
+			if ((u4SeenMask & BIT(4)) ||
+			    nla_len(attr) != sizeof(uint32_t))
+				return -EINVAL;
+			u4MaxSize = nla_get_u32(attr);
+			u4SeenMask |= BIT(4);
+			break;
+		default:
+			break;
+		}
+	}
+	if (rem != 0 || (u4SeenMask & (BIT(1) | BIT(2) | BIT(4))) !=
+			(BIT(1) | BIT(2) | BIT(4)))
+		return -EINVAL;
+
+	prAdapter = prGlueInfo->prAdapter;
+	u4Limit = min_t(uint32_t, u4MaxSize, MAX_CHN_NUM);
+	u4RespAllocLen = sizeof(struct wifi_usable_channel_resp) +
+			 u4Limit * sizeof(struct wifi_usable_channel_entry);
+
+	prResp = kalMemAlloc(u4RespAllocLen, VIR_MEM_TYPE);
+	if (!prResp)
+		return -ENOMEM;
+	kalMemZero(prResp, u4RespAllocLen);
+
+	if (u4Limit > 0 && u4IfaceMask != 0) {
+		struct BSS_INFO *prAisBssInfo;
+
+		aucChannelList = kalMemAlloc(
+			sizeof(struct RF_CHANNEL_INFO) * MAX_CHN_NUM,
+			VIR_MEM_TYPE);
+		if (!aucChannelList) {
+			i4Ret = -ENOMEM;
+			goto out_free;
+		}
+		kalMemZero(aucChannelList,
+			   sizeof(struct RF_CHANNEL_INFO) * MAX_CHN_NUM);
+
+		fgStaConnected =
+			(kalGetMediaStateIndicated(prGlueInfo,
+						   AIS_DEFAULT_INDEX) ==
+			 MEDIA_STATE_CONNECTED) ? TRUE : FALSE;
+		prAisBssInfo = aisGetAisBssInfo(prAdapter, AIS_DEFAULT_INDEX);
+		if (fgStaConnected && prAisBssInfo &&
+		    prAisBssInfo->ucPrimaryChannel > 0) {
+			struct ieee80211_channel *prStaChan;
+
+			u4StaFreq = nicChannelNum2Freq(
+					    prAisBssInfo->ucPrimaryChannel,
+					    prAisBssInfo->eBand) /
+				    1000;
+			if (u4StaFreq != 0 && prAisBssInfo->eBand == BAND_5G) {
+				prStaChan = ieee80211_get_channel(
+					wiphy, (int)u4StaFreq);
+				if (prStaChan &&
+				    (prStaChan->flags & IEEE80211_CHAN_RADAR))
+					fgStaOn5gDfs = TRUE;
+			}
+		}
+
+		if (u4BandMask & WIFI_USABLE_BAND_2_4)
+			u4OutCount = mtk_usable_channel_append_band(
+				wiphy, prAdapter, BAND_2G4, u4IfaceMask,
+				u4FilterMask, fgStaConnected, u4StaFreq,
+				fgStaOn5gDfs, u4Limit, aucChannelList,
+				prResp->channel_array, u4OutCount);
+
+		if ((u4BandMask & WIFI_USABLE_BAND_5_0) &&
+		    prAdapter->fgEnable5GBand)
+			u4OutCount = mtk_usable_channel_append_band(
+				wiphy, prAdapter, BAND_5G, u4IfaceMask,
+				u4FilterMask, fgStaConnected, u4StaFreq,
+				fgStaOn5gDfs, u4Limit, aucChannelList,
+				prResp->channel_array, u4OutCount);
+	}
+
+	prResp->array_size = (uint16_t)u4OutCount;
+	u4RespLen = sizeof(struct wifi_usable_channel_resp) +
+		    u4OutCount * sizeof(struct wifi_usable_channel_entry);
+
+	skb = cfg80211_vendor_cmd_alloc_reply_skb(
+		wiphy, nla_total_size(u4RespLen) + 64);
+	if (!skb) {
+		i4Ret = -ENOMEM;
+		goto out_free;
+	}
+
+	if (unlikely(nla_put(skb, WIFI_ATTRIBUTE_USABLE_CHANNEL_RESP_ARRAY,
+			     u4RespLen, prResp) < 0)) {
+		kfree_skb(skb);
+		i4Ret = -EFAULT;
+		goto out_free;
+	}
+
+	DBGLOG(REQ, INFO,
+	       "usable channels band=0x%x iface=0x%x filter=0x%x count=%u\n",
+	       u4BandMask, u4IfaceMask, u4FilterMask, u4OutCount);
+
+	i4Ret = cfg80211_vendor_cmd_reply(skb);
+
+out_free:
+	if (aucChannelList)
+		kalMemFree(aucChannelList, VIR_MEM_TYPE,
+			   sizeof(struct RF_CHANNEL_INFO) * MAX_CHN_NUM);
+	if (prResp)
+		kalMemFree(prResp, VIR_MEM_TYPE, u4RespAllocLen);
+	return i4Ret;
 }
 
 int mtk_cfg80211_vendor_get_preferred_freq_list(struct wiphy

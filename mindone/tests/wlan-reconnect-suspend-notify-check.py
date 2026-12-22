@@ -95,6 +95,13 @@ def main():
             ('drop-action-bounds',
              'u2PktLen >= offsetof(struct WLAN_ACTION_FRAME,\n\t\t\t\t\t\t\tucActionDetails) &&',
              '1 &&'),
+            ('drop-low-latency-mdtim',
+             '|| prAdapter->fgEnLowLatencyMode ||\n'
+             '\t     prAdapter->fgHalLowLatencyMode',
+             '|| 0'),
+            ('drop-traffic-mdtim',
+             '(prAdapter->fgSuspendTrafficActive',
+             '(0'),
         )
         for name, before, after in mutants:
             if joined.count(before) != 1:

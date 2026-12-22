@@ -13964,13 +13964,44 @@ wlanoidNotifyFwSuspend(
 	IN void *pvSetBuffer,
 	IN uint32_t u4SetBufferLen,
 	OUT uint32_t *pu4SetInfoLen) {
-	struct CMD_SUSPEND_MODE_SETTING *prSuspendCmd;
+	struct CMD_SUSPEND_MODE_SETTING *prReq;
+	struct CMD_SUSPEND_MODE_SETTING rSuspendCmd;
+	u_int8_t fgSuspend;
 
-	if (!prAdapter || !pvSetBuffer)
+	if (!prAdapter || !pvSetBuffer ||
+	    u4SetBufferLen < sizeof(struct CMD_SUSPEND_MODE_SETTING))
 		return WLAN_STATUS_INVALID_DATA;
 
-	prSuspendCmd = (struct CMD_SUSPEND_MODE_SETTING *)
-		       pvSetBuffer;
+	prReq = (struct CMD_SUSPEND_MODE_SETTING *)pvSetBuffer;
+	fgSuspend = prReq->ucEnableSuspendMode;
+
+	if (!fgSuspend) {
+		prAdapter->fgSuspendTrafficActive = FALSE;
+		prAdapter->ucSuspendIdleTicks = 0;
+		atomic_set(&prAdapter->rPerMonitor.rSuspendBurstPkts, 0);
+	} else if (!prAdapter->fgSuspendTrafficActive) {
+		unsigned long ulTrxPkts = 0;
+		uint8_t i;
+
+		for (i = 0; i < BSS_DEFAULT_NUM; i++) {
+			struct BSS_INFO *prBssInfo =
+				GET_BSS_INFO_BY_INDEX(prAdapter, i);
+
+			if (IS_BSS_ALIVE(prAdapter, prBssInfo))
+				ulTrxPkts +=
+					prAdapter->rPerMonitor.ulTxPacketsDiffLastSec[i] +
+					prAdapter->rPerMonitor.ulRxPacketsDiffLastSec[i];
+		}
+		if (ulTrxPkts > SCAN_SPLIT_PACKETS_THRESHOLD) {
+			prAdapter->fgSuspendTrafficActive = TRUE;
+			prAdapter->ucSuspendIdleTicks = 0;
+			if (prAdapter->prGlueInfo)
+				kalPerMonStart(prAdapter->prGlueInfo);
+		}
+	}
+
+	wlanBuildSuspendModeCmd(prAdapter, prReq->ucBssIndex,
+				fgSuspend, &rSuspendCmd);
 
 	return wlanSendSetQueryCmd(prAdapter,
 				   CMD_ID_SET_SUSPEND_MODE,
@@ -13980,7 +14011,7 @@ wlanoidNotifyFwSuspend(
 				   nicCmdEventSetCommon,
 				   nicOidCmdTimeoutCommon,
 				   sizeof(struct CMD_SUSPEND_MODE_SETTING),
-				   (uint8_t *)prSuspendCmd,
+				   (uint8_t *)&rSuspendCmd,
 				   NULL,
 				   0);
 }
@@ -16909,6 +16940,31 @@ uint32_t wlanoidSetLowLatencyMode(
 
 	*pu4SetInfoLen = 0; /* We do not need to read */
 
+	return WLAN_STATUS_SUCCESS;
+}
+
+uint32_t
+wlanoidSetHalLatencyMode(IN struct ADAPTER *prAdapter,
+			 IN void *pvSetBuffer,
+			 IN uint32_t u4SetBufferLen,
+			 OUT uint32_t *pu4SetInfoLen)
+{
+	uint32_t u4LatencyMode;
+
+	if (!prAdapter || !pvSetBuffer || !pu4SetInfoLen)
+		return WLAN_STATUS_INVALID_DATA;
+	if (u4SetBufferLen < sizeof(uint32_t)) {
+		*pu4SetInfoLen = sizeof(uint32_t);
+		return WLAN_STATUS_INVALID_LENGTH;
+	}
+
+	kalMemCopy(&u4LatencyMode, pvSetBuffer, sizeof(u4LatencyMode));
+	if (u4LatencyMode > 1)
+		return WLAN_STATUS_INVALID_DATA;
+
+	prAdapter->fgHalLowLatencyMode = (u4LatencyMode == 1) ? TRUE : FALSE;
+	wlanApplyHalLatencyMode(prAdapter);
+	*pu4SetInfoLen = sizeof(u4LatencyMode);
 	return WLAN_STATUS_SUCCESS;
 }
 

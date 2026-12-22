@@ -1529,6 +1529,10 @@ struct WIFI_FEM_CFG {
  */
 struct PERF_MONITOR {
 	struct TIMER rPerfMonTimer;
+	spinlock_t rPerMonLock;
+	atomic_t rSuspendBurstPkts;
+	unsigned long ulSuspendBurstJiffies;
+	u_int8_t fgSampleFresh;
 	OS_SYSTIME rLastUpdateTime;
 	unsigned long ulPerfMonFlag;
 	unsigned long ulLastTxBytes[BSS_DEFAULT_NUM];
@@ -1970,9 +1974,12 @@ struct ADAPTER {
 
 	/* Support change QM RX BA entry miss timeout (unit: ms) dynamically */
 	uint32_t u4QmRxBaMissTimeout;
+	u_int8_t fgSuspendTrafficActive;
+	uint8_t ucSuspendIdleTicks;
 
 #if CFG_SUPPORT_LOWLATENCY_MODE
 	u_int8_t fgEnLowLatencyMode;
+	u_int8_t fgHalLowLatencyMode;
 	u_int8_t fgEnCfg80211Scan;
 	u_int8_t fgEnTxDupDetect;
 	u_int8_t fgTxDupCertificate;

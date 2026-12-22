@@ -10788,6 +10788,15 @@ wlanBuildSuspendModeCmd(struct ADAPTER *prAdapter,
 		prSuspendCmd->ucMdtim =
 			prAdapter->rWifiVar.ucHostMaxMdtim;
 
+	if (fgSuspend &&
+	    (prAdapter->fgSuspendTrafficActive
+#if CFG_SUPPORT_LOWLATENCY_MODE
+	     || prAdapter->fgEnLowLatencyMode ||
+	     prAdapter->fgHalLowLatencyMode
+#endif
+	    ))
+		prSuspendCmd->ucMdtim = 1;
+
 	prBssInfo = GET_BSS_INFO_BY_INDEX(prAdapter, ucBssIndex);
 	if (fgSuspend && prBssInfo &&
 	    prBssInfo->eConnectionState == MEDIA_STATE_CONNECTED &&
@@ -10828,9 +10837,9 @@ wlanNotifyFwSuspend(struct GLUE_INFO *prGlueInfo,
 		DBGLOG(REQ, WARN, "%s: unexpected prGlueInfo(0x%p)!\n",
 		       __func__, prNetDevPrivate->prGlueInfo);
 
-	wlanBuildSuspendModeCmd(prGlueInfo->prAdapter,
-				prNetDevPrivate->ucBssIdx,
-				fgSuspend, &rSuspendCmd);
+	kalMemZero(&rSuspendCmd, sizeof(rSuspendCmd));
+	rSuspendCmd.ucBssIndex = prNetDevPrivate->ucBssIdx;
+	rSuspendCmd.ucEnableSuspendMode = fgSuspend;
 
 	rStatus = kalIoctl(prGlueInfo,
 			   wlanoidNotifyFwSuspend,
@@ -10843,6 +10852,39 @@ wlanNotifyFwSuspend(struct GLUE_INFO *prGlueInfo,
 
 	if (rStatus != WLAN_STATUS_SUCCESS)
 		DBGLOG(REQ, INFO, "wlanNotifyFwSuspend fail\n");
+}
+
+void
+wlanRefreshSuspendMode(struct ADAPTER *prAdapter)
+{
+	uint8_t ucBssIndex;
+	struct BSS_INFO *prBssInfo;
+	struct CMD_SUSPEND_MODE_SETTING rSuspendCmd;
+
+	if (!prAdapter || !prAdapter->prGlueInfo ||
+	    !READ_ONCE(prAdapter->prGlueInfo->fgIsInSuspendMode))
+		return;
+
+	for (ucBssIndex = 0; ucBssIndex < BSS_DEFAULT_NUM; ucBssIndex++) {
+		prBssInfo = GET_BSS_INFO_BY_INDEX(prAdapter, ucBssIndex);
+		if (!prBssInfo || !IS_BSS_ALIVE(prAdapter, prBssInfo) ||
+		    prBssInfo->eConnectionState != MEDIA_STATE_CONNECTED)
+			continue;
+
+		wlanBuildSuspendModeCmd(prAdapter, ucBssIndex,
+					TRUE, &rSuspendCmd);
+		wlanSendSetQueryCmd(prAdapter,
+				    CMD_ID_SET_SUSPEND_MODE,
+				    TRUE,
+				    FALSE,
+				    FALSE,
+				    NULL,
+				    NULL,
+				    sizeof(rSuspendCmd),
+				    (uint8_t *)&rSuspendCmd,
+				    NULL,
+				    0);
+	}
 }
 
 uint32_t
@@ -11897,6 +11939,9 @@ wlanAdapterStartForLowLatency(IN struct ADAPTER *prAdapter)
 
 	/* Default disable low latency mode */
 	prAdapter->fgEnLowLatencyMode = FALSE;
+	prAdapter->fgHalLowLatencyMode = FALSE;
+	prAdapter->fgSuspendTrafficActive = FALSE;
+	prAdapter->ucSuspendIdleTicks = 0;
 
 	/* Default enable scan */
 	prAdapter->fgEnCfg80211Scan = TRUE;
@@ -11959,6 +12004,51 @@ wlanConnectedForLowLatency(IN struct ADAPTER *prAdapter)
 	wlanSetLowLatencyMode(prAdapter, u4Events);
 
 	return WLAN_STATUS_SUCCESS;
+}
+
+void wlanApplyHalLatencyMode(IN struct ADAPTER *prAdapter)
+{
+	struct BSS_INFO *prAisBssInfo;
+	uint8_t ucBssIdx;
+	u_int8_t fgConnected;
+	u_int8_t fgActive;
+	u_int8_t fgCurCam;
+	uint32_t u4PowerFlag;
+
+	if (!prAdapter || !prAdapter->prGlueInfo)
+		return;
+
+	prAisBssInfo = aisGetAisBssInfo(prAdapter, AIS_DEFAULT_INDEX);
+	if (!prAisBssInfo)
+		return;
+
+	ucBssIdx = prAisBssInfo->ucBssIndex;
+	fgConnected = (kalGetMediaStateIndicated(prAdapter->prGlueInfo,
+						 ucBssIdx) ==
+		       MEDIA_STATE_CONNECTED) ? TRUE : FALSE;
+	fgActive = (prAdapter->fgHalLowLatencyMode && fgConnected) ?
+		   TRUE : FALSE;
+
+	u4PowerFlag = prAdapter->rWlanInfo.u4PowerSaveFlag[ucBssIdx];
+	fgCurCam = (u4PowerFlag & BIT(PS_CALLER_HAL_LOW_LATENCY)) ?
+		   TRUE : FALSE;
+	if (fgCurCam != fgActive) {
+		nicConfigPowerSaveProfile(
+			prAdapter, ucBssIdx,
+			fgActive ? Param_PowerModeCAM : Param_PowerModeFast_PSP,
+			FALSE, PS_CALLER_HAL_LOW_LATENCY);
+	}
+
+	if (prAdapter->rWifiVar.ucLowLatencyModeReOrder == FEATURE_ENABLED) {
+		if (fgActive || prAdapter->fgEnLowLatencyMode)
+			prAdapter->u4QmRxBaMissTimeout =
+				QM_RX_BA_ENTRY_MISS_TIMEOUT_MS_SHORT;
+		else
+			prAdapter->u4QmRxBaMissTimeout =
+				QM_RX_BA_ENTRY_MISS_TIMEOUT_MS;
+	}
+
+	wlanRefreshSuspendMode(prAdapter);
 }
 
 /*----------------------------------------------------------------------------*/
@@ -12121,7 +12211,7 @@ uint32_t wlanSetLowLatencyMode(
 		 *
 		 * Change QM RX BA timeout if the gaming mode state changed
 		 */
-		if (fgEnMode) {
+		if (fgEnMode || prAdapter->fgHalLowLatencyMode) {
 			prAdapter->u4QmRxBaMissTimeout
 				= QM_RX_BA_ENTRY_MISS_TIMEOUT_MS_SHORT;
 		} else {
@@ -12497,6 +12587,10 @@ uint64_t wlanGetSupportedFeatureSet(IN struct GLUE_INFO *prGlueInfo)
 	if (!kalIsHalted() && prGlueInfo->prAdapter &&
 	    prGlueInfo->prAdapter->pucLinkStatsSrcBufferAddr)
 		u8FeatureSet |= WIFI_FEATURE_LINK_LAYER_STATS;
+#endif
+
+#if CFG_SUPPORT_LOWLATENCY_MODE
+	u8FeatureSet |= WIFI_FEATURE_SET_LATENCY_MODE;
 #endif
 
 	return u8FeatureSet;

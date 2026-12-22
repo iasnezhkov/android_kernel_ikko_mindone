@@ -35,7 +35,10 @@ typedef uint8_t u_int8_t;
 #define CFG_SUPPORT_WAPI 0
 #define CFG_SUPPORT_WAKEUP_STATISTICS 0
 #define CFG_ENABLE_WIFI_DIRECT 0
+#define CFG_SUPPORT_LOWLATENCY_MODE 1
 #define CFG_RX_MAX_PKT_SIZE 2048
+#define BSS_DEFAULT_NUM 4
+#define SCAN_SPLIT_PACKETS_THRESHOLD 30
 
 #define WLAN_STATUS_SUCCESS 0U
 #define WLAN_STATUS_PENDING 0x00000103U
@@ -230,6 +233,11 @@ struct GLUE_INFO {
 	u_int8_t fgIsInSuspendMode;
 };
 
+struct PERF_MONITOR {
+	unsigned long ulTxPacketsDiffLastSec[BSS_DEFAULT_NUM];
+	unsigned long ulRxPacketsDiffLastSec[BSS_DEFAULT_NUM];
+};
+
 struct ADAPTER {
 	uint8_t ucHwBssIdNum;
 	struct BSS_INFO *aprBssInfo[4];
@@ -237,6 +245,11 @@ struct ADAPTER {
 	struct mt66xx_chip_info *chip_info;
 	struct WIFI_VAR rWifiVar;
 	struct WOW_CTRL rWowCtrl;
+	struct PERF_MONITOR rPerMonitor;
+	u_int8_t fgSuspendTrafficActive;
+	uint8_t ucSuspendIdleTicks;
+	u_int8_t fgEnLowLatencyMode;
+	u_int8_t fgHalLowLatencyMode;
 };
 
 #define GET_BSS_INFO_BY_INDEX(a, idx) ((idx) < 4 ? (a)->aprBssInfo[(idx)] : NULL)

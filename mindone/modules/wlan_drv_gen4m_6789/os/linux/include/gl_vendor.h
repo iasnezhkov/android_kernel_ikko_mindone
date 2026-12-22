@@ -110,6 +110,7 @@
 #define NL80211_VENDOR_SUBCMD_GET_TRX_STATS 48
 #define MTK_NL80211_OP_MODE_CHANGE 14
 #define MTK_NL80211_TRIGGER_RESET 15
+#define MTK_SUBCMD_GET_USABLE_CHANNEL 82
 
 #define WIFI_VENDOR_ATTR_FEATURE_FLAGS 7
 #define WIFI_VENDOR_DATA_OP_MODE_CHANGE(bssIdx, channelBw, TxNss, RxNss) \
@@ -177,6 +178,7 @@ enum WIFI_SUB_COMMAND {
 	WIFI_SUBCMD_SET_MULTISTA_PRIMARY_CONNECTION,		/* 0x000d */
 	WIFI_SUBCMD_SET_MULTISTA_USE_CASE,			/* 0x000e */
 	WIFI_SUBCMD_SET_SCAN_PARAM,				/* 0x000f */
+	WIFI_SUBCMD_SET_LATENCY_MODE = 0x0011,
 	WIFI_SUBCMD_SET_DTIM_CONFIG = 0x101E,
 };
 
@@ -250,7 +252,51 @@ enum WIFI_ATTRIBUTE {
 	WIFI_ATTRIBUTE_ROAMING_WHITELIST_SSID,
 	WIFI_ATTRIBUTE_ROAMING_STATE,
 	WIFI_ATTRIBUTE_TX_POWER_SCENARIO,
+	WIFI_ATTRIBUTE_LATENCY_MODE = 17,
 	WIFI_ATTRIBUTE_MAX,
+};
+
+enum WIFI_USABLE_CHANNEL_ATTRIBUTE {
+	WIFI_ATTRIBUTE_USABLE_CHANNEL_INVALID = 0,
+	WIFI_ATTRIBUTE_USABLE_CHANNEL_BAND = 1,
+	WIFI_ATTRIBUTE_USABLE_CHANNEL_IFACE = 2,
+	WIFI_ATTRIBUTE_USABLE_CHANNEL_FILTER = 3,
+	WIFI_ATTRIBUTE_USABLE_CHANNEL_MAX_SIZE = 4,
+	WIFI_ATTRIBUTE_USABLE_CHANNEL_MAX =
+		WIFI_ATTRIBUTE_USABLE_CHANNEL_MAX_SIZE,
+};
+
+enum WIFI_USABLE_CHANNEL_RESP_ATTRIBUTE {
+	WIFI_ATTRIBUTE_USABLE_CHANNEL_RESP_INVALID = 0,
+	WIFI_ATTRIBUTE_USABLE_CHANNEL_RESP_ARRAY = 1,
+	WIFI_ATTRIBUTE_USABLE_CHANNEL_RESP_MAX,
+};
+
+#define WIFI_USABLE_BAND_2_4	BIT(0)
+#define WIFI_USABLE_BAND_5_0	BIT(1)
+#define WIFI_USABLE_BAND_6_0	BIT(2)
+
+#define WIFI_USABLE_CHAN_WIDTH_20	0
+#define WIFI_USABLE_CHAN_WIDTH_40	1
+#define WIFI_USABLE_CHAN_WIDTH_80	2
+
+#define WIFI_USABLE_IFACE_STA		0
+#define WIFI_USABLE_IFACE_SOFTAP	1
+#define WIFI_USABLE_IFACE_P2P_CLIENT	3
+#define WIFI_USABLE_IFACE_P2P_GO	4
+#define WIFI_USABLE_IFACE_TDLS		7
+#define WIFI_USABLE_FILTER_CONCURRENCY	BIT(1)
+
+struct wifi_usable_channel_entry {
+	int32_t freq;
+	int32_t width;
+	uint32_t iface_mode_mask;
+};
+
+struct wifi_usable_channel_resp {
+	uint16_t array_size;
+	uint16_t reserved;
+	struct wifi_usable_channel_entry channel_array[];
 };
 
 enum WIFI_STATS_ATTRIBUTE {
@@ -504,6 +550,8 @@ extern const struct nla_policy nla_parse_wifi_multista[
 		MULTISTA_ATTRIBUTE_MAX + 1];
 extern const struct nla_policy nla_parse_wifi_dtim[
 		WIFI_ATTRIBUTE_DTIM_MAX + 1];
+extern const struct nla_policy nla_parse_wifi_usable_channel[
+		WIFI_ATTRIBUTE_USABLE_CHANNEL_MAX + 1];
 extern const struct nla_policy nla_parse_wifi_rssi_monitor[
 		WIFI_ATTRIBUTE_RSSI_MONITOR_ATTRIBUTE_MAX + 1];
 extern const struct nla_policy nla_parse_wifi_attribute[
@@ -1199,6 +1247,14 @@ int mtk_cfg80211_vendor_set_multista_use_case(
 		const void *data, int data_len);
 
 int mtk_cfg80211_vendor_set_dtim_config(
+		struct wiphy *wiphy, struct wireless_dev *wdev,
+		const void *data, int data_len);
+
+int mtk_cfg80211_vendor_set_latency_mode(
+		struct wiphy *wiphy, struct wireless_dev *wdev,
+		const void *data, int data_len);
+
+int mtk_cfg80211_vendor_get_usable_channel(
 		struct wiphy *wiphy, struct wireless_dev *wdev,
 		const void *data, int data_len);
 

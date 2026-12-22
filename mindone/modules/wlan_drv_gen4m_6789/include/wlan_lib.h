@@ -142,6 +142,7 @@
 #define WIFI_FEATURE_SET_TX_POWER_LIMIT (0x4000000)
 /* Support Using Body/Head Proximity for SAR */
 #define WIFI_FEATURE_USE_BODY_HEAD_SAR  (0x8000000)
+#define WIFI_FEATURE_SET_LATENCY_MODE   (0x40000000)
 /* Support Random P2P MAC */
 #define WIFI_FEATURE_P2P_RAND_MAC  (0x80000000)
 
@@ -1807,6 +1808,8 @@ uint32_t wlanAccessRegisterStatus(IN struct ADAPTER
 
 uint32_t wlanSetChipEcoInfo(IN struct ADAPTER *prAdapter);
 
+#define WLAN_SUSPEND_IDLE_TICKS 3
+
 struct CMD_SUSPEND_MODE_SETTING;
 
 void wlanBuildSuspendModeCmd(struct ADAPTER *prAdapter,
@@ -1815,6 +1818,8 @@ void wlanBuildSuspendModeCmd(struct ADAPTER *prAdapter,
 
 void wlanNotifyFwSuspend(struct GLUE_INFO *prGlueInfo,
 			 struct net_device *prDev, u_int8_t fgSuspend);
+
+void wlanRefreshSuspendMode(struct ADAPTER *prAdapter);
 
 void wlanClearPendingInterrupt(IN struct ADAPTER *prAdapter);
 
@@ -1843,6 +1848,7 @@ uint32_t wlanSetLowLatencyCommand(IN struct ADAPTER *prAdapter,
 				     IN u_int8_t fgTxDupCertQuery);
 uint32_t wlanSetLowLatencyMode(IN struct ADAPTER *prAdapter,
 				IN uint32_t u4Events);
+void wlanApplyHalLatencyMode(IN struct ADAPTER *prAdapter);
 #endif /* CFG_SUPPORT_LOWLATENCY_MODE */
 int32_t wlanGetFileContent(struct ADAPTER *prAdapter,
 	const uint8_t *pcFileName, uint8_t *pucBuf,

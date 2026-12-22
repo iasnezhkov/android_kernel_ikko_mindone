@@ -79,6 +79,37 @@ int main(void)
 	assert(nicPmIndicateBssConnected(&a, 0) == WLAN_STATUS_FAILURE);
 	assert(g_cmd_count == 1);
 
+	{
+		struct CMD_SUSPEND_MODE_SETTING cmd;
+
+		setup_bss(&a, &g, &b, &ci);
+		a.fgHalLowLatencyMode = TRUE;
+		wlanBuildSuspendModeCmd(&a, 0, TRUE, &cmd);
+		assert(cmd.ucEnableSuspendMode == TRUE);
+		assert(cmd.ucMdtim == 1);
+
+		setup_bss(&a, &g, &b, &ci);
+		a.fgEnLowLatencyMode = TRUE;
+		wlanBuildSuspendModeCmd(&a, 0, TRUE, &cmd);
+		assert(cmd.ucMdtim == 1);
+
+		setup_bss(&a, &g, &b, &ci);
+		a.fgSuspendTrafficActive = TRUE;
+		wlanBuildSuspendModeCmd(&a, 0, TRUE, &cmd);
+		assert(cmd.ucMdtim == 1);
+		assert(a.fgSuspendTrafficActive == TRUE);
+
+		wlanBuildSuspendModeCmd(&a, 0, FALSE, &cmd);
+		assert(cmd.ucEnableSuspendMode == FALSE);
+		assert(cmd.ucMdtim == 1);
+		assert(a.fgSuspendTrafficActive == TRUE);
+
+		setup_bss(&a, &g, &b, &ci);
+		wlanBuildSuspendModeCmd(&a, 0, TRUE, &cmd);
+		assert(cmd.ucMdtim == 9);
+		assert(a.fgSuspendTrafficActive == FALSE);
+	}
+
 	setup_bss(&a, &g, &b, &ci);
 	for (body_len = 0; body_len <= 64; body_len++) {
 		size_t total = sizeof(struct HW_MAC_RX_DESC) + body_len;

@@ -120,6 +120,7 @@ struct ADAPTER {
 	u_int8_t fgIsFwOwn;
 	u_int8_t fgWiFiInSleepyState;
 	u_int8_t fgIsIntEnableWithLPOwnSet;
+	u_int8_t fgSuspendTrafficActive;
 	uint32_t u4PwrCtrlBlockCnt;
 	struct QUE rPendingCmdQueue;
 	struct QUE rTxCmdQueue;
@@ -182,6 +183,12 @@ static void kalSetSuspendFlagToEMI(struct ADAPTER *prAdapter, u_int8_t fgSuspend
 	(void)prAdapter;
 	g_emi_calls++;
 	g_emi_last = fgSuspend;
+}
+
+static int32_t kalPerMonStop(struct GLUE_INFO *prGlueInfo)
+{
+	(void)prGlueInfo;
+	return 0;
 }
 
 static uint32_t wlanoidIndicateBssInfo(struct ADAPTER *prAdapter, void *pvBuf,

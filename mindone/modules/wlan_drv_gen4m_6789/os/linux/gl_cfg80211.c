@@ -5606,6 +5606,8 @@ int mtk_cfg80211_suspend(struct wiphy *wiphy,
 			&prGlueInfo->prAdapter->ulSuspendFlag);
 		if (prGlueInfo->prAdapter->u4HostStatusEmiOffset)
 			kalSetSuspendFlagToEMI(prGlueInfo->prAdapter, TRUE);
+		if (!READ_ONCE(prGlueInfo->prAdapter->fgSuspendTrafficActive))
+			kalPerMonStop(prGlueInfo);
 #if CFG_SUPPORT_MULTITHREAD
 		kalReleaseIdleFwOwnOnSuspend(prGlueInfo);
 #endif
