@@ -639,7 +639,7 @@ unsigned int _layering_rule_get_hrt_idx(void)
 
 static void calc_clip_x(struct drm_mtk_layer_config *cfg)
 {
-	unsigned int tile_w = 16;
+	unsigned int tile_w = 32;
 	unsigned int src_x_s, src_x_e; /* aligned */
 	unsigned int clip_l = 0, clip_r = 0;
 

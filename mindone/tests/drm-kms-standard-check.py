@@ -10,7 +10,9 @@ DRIVER = "mtk_drm_drv.c"
 PLANE = "mtk_drm_plane.c"
 CRTC = "mtk_drm_crtc.c"
 LAYERING = "mtk_layering_rule_base.c"
+LAYERING_RULE = "mtk_layering_rule.c"
 FB = "mtk_drm_fb.c"
+GEM = "mtk_drm_gem.c"
 OVL = "mtk_disp_ovl.c"
 LOWPOWER = "mtk_drm_lowpower.c"
 DSI = "mtk_dsi.c"
@@ -18,7 +20,7 @@ PMQOS = "mtk_disp_pmqos.c"
 CRTC_H = "mtk_drm_crtc.h"
 DRIVER_H = "mtk_drm_drv.h"
 LOWPOWER_H = "mtk_drm_lowpower.h"
-SOURCES = (DRIVER, PLANE, CRTC, LAYERING, FB, OVL, LOWPOWER, DSI, PMQOS)
+SOURCES = (DRIVER, PLANE, CRTC, LAYERING, LAYERING_RULE, FB, GEM, OVL, LOWPOWER, DSI, PMQOS)
 HEADERS = (CRTC_H, DRIVER_H, LOWPOWER_H)
 
 LYE_GATE = "prop_val[CRTC_PROP_LYE_IDX] == 0"
@@ -281,9 +283,8 @@ REQUIRED = (
         "state->pending.prop_val[PLANE_PROP_ALPHA_CON] = 0x0;")),
     (PLANE, "mtk_plane_atomic_update", (
         "standard_kms = mtk_crtc_is_standard_kms(crtc);",
-        "if (standard_kms) {",
+        "if (!(state->pending.mml_mode == MML_MODE_RACING && mtk_crtc->is_mml)) {\n\t\tmtk_plane_apply_standard_blending(plane->state, state);",
         "state->pending.addr += fb->offsets[0];",
-        "mtk_plane_apply_standard_blending(plane->state, state);",
         "state->pending.prop_val[PLANE_PROP_COMPRESS] = 1;",
         "ALIGN(fb->height, 16);",
         "state->pending.prop_val[PLANE_PROP_COMPRESS] = 0;",
@@ -308,6 +309,22 @@ REQUIRED = (
         "mtk_plane_afbc_min_size(fb->width, fb->height,",
         "MTK_DRM_STD_KMS_RSZ_MIN_SCALE,",
         "return drm_atomic_helper_check_plane_state(\n\t\t\tnew_state, crtc_state, DRM_PLANE_NO_SCALING,")),
+    (OVL, "mtk_ovl_layer_config", (
+        "unsigned int const_bld = 0;",
+        "state->base.pixel_blend_mode == DRM_MODE_BLEND_PIXEL_NONE ||",
+        "!state->base.fb->format->has_alpha",
+        "const_bld = OVL_CONST_BLEND;",
+        "comp->regs_pa + DISP_REG_OVL_EL_PITCH(id),\n\t\t\t       const_bld, OVL_CONST_BLEND);",
+        "comp->regs_pa + DISP_REG_OVL_PITCH(lye_idx),\n\t\t\t       const_bld, OVL_CONST_BLEND);")),
+    (GEM, "mtk_drm_dmabuf_is_secure", (
+        "\"mtk_svp_page-uncached\"",
+        "\"mtk_prot_region\"",
+        "if (!dmabuf || !dmabuf->exp_name)",
+        "if (!strcmp(dmabuf->exp_name, sec_heaps[i]))")),
+    (GEM, "mtk_gem_prime_import_sg_table", (
+        "mtk_gem->sec = mtk_drm_dmabuf_is_secure(attach->dmabuf);",)),
+    (LAYERING_RULE, "calc_clip_x", (
+        "unsigned int tile_w = 32;",)),
     (FB, "mtk_drm_fb_afbc_size", (
         "tiles_y = (u64)ALIGN(height, 16U) / 8ULL;",
         "hdr_bytes = ALIGN(tiles * 16ULL, 1024ULL);",
@@ -644,6 +661,11 @@ ORDERED = (
       "drm_plane_create_zpos_immutable_property(&plane->base, zpos);",
       "drm_plane_create_alpha_property(&plane->base);",
       "drm_plane_create_blend_mode_property(&plane->base,")),
+    (PLANE, "mtk_plane_atomic_update",
+     ("for (i = 0; i < PLANE_PROP_MAX; i++)\n\t\tstate->pending.prop_val[i] = state->prop_val[i];",
+      "mtk_plane_apply_standard_blending(plane->state, state);",
+      "if (fb->modifier != MTK_AFBC_32X8_MOD && state->pending.addr)",
+      "mtk_plane_std_dataspace(plane->state->color_encoding,")),
     (CRTC, "mtk_drm_crtc_atomic_begin",
      ("vblank_ret = drm_crtc_vblank_get(crtc);",
       "spin_lock_irqsave(&crtc->dev->event_lock, event_flags);",
@@ -969,7 +991,22 @@ MUTATIONS = (
      "		state->pending.modifier |= (uint64_t)MTK_FMT_PREMULTIPLIED;\n", "		state->pending.modifier |= 0;\n"),
     ("drop-plane-alpha-mapping", PLANE,
      "	state->pending.prop_val[PLANE_PROP_PLANE_ALPHA] = base->alpha >> 8;\n", ""),
-    ("ungate-standard-blending", PLANE,
+    ("gate-standard-blending-on-std-kms", PLANE,
+     "	if (!(state->pending.mml_mode == MML_MODE_RACING && mtk_crtc->is_mml)) {\n		mtk_plane_apply_standard_blending(plane->state, state);",
+     "	if (standard_kms) {\n		mtk_plane_apply_standard_blending(plane->state, state);"),
+    ("drop-ovl-const-blend-phy", OVL,
+     "		cmdq_pkt_write(handle, comp->cmdq_base,\n			       comp->regs_pa + DISP_REG_OVL_PITCH(lye_idx),\n			       const_bld, OVL_CONST_BLEND);\n",
+     ""),
+    ("drop-ovl-const-blend-ext", OVL,
+     "		cmdq_pkt_write(handle, comp->cmdq_base,\n			       comp->regs_pa + DISP_REG_OVL_EL_PITCH(id),\n			       const_bld, OVL_CONST_BLEND);\n",
+     ""),
+    ("drop-sec-dmabuf-detection", GEM,
+     "	mtk_gem->sec = mtk_drm_dmabuf_is_secure(attach->dmabuf);\n",
+     "	mtk_gem->sec = false;\n"),
+    ("afbc-layering-clip-x-16", LAYERING_RULE,
+     "	unsigned int tile_w = 32;\n",
+     "	unsigned int tile_w = 16;\n"),
+    ("ungate-standard-kms-plane-update", PLANE,
      "	standard_kms = mtk_crtc_is_standard_kms(crtc);\n",
      "	standard_kms = true;\n"),
     ("blend-ignores-hwc-session", PLANE,
@@ -1593,7 +1630,7 @@ def check_invariants(sources):
         if prop in classified:
             raise ValueError("standard-KMS property misread as MTK HWC: " + prop)
     legacy = (
-        (PLANE, "mtk_plane_atomic_update", "mtk_plane_apply_standard_blending"),
+        (PLANE, "mtk_plane_atomic_update", "mtk_plane_std_dataspace"),
         (PLANE, "mtk_plane_atomic_check", "PRIMARY_OVL_PHY_LAYER_NR"),
         (PLANE, "mtk_plane_atomic_check", "DRM_MODE_BLEND_PIXEL_NONE"),
         (PLANE, "mtk_plane_duplicate_state", "memset(&state->comp_state"),

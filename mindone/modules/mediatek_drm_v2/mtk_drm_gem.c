@@ -458,6 +458,38 @@ struct sg_table *mtk_gem_prime_get_sg_table(struct drm_gem_object *obj)
 	return sgt;
 }
 
+static bool mtk_drm_dmabuf_is_secure(const struct dma_buf *dmabuf)
+{
+	static const char *const sec_heaps[] = {
+		"mtk_svp_page-uncached",
+		"mtk_prot_page-uncached",
+		"mtk_wfd_page-uncached",
+		"mtk_svp_region",
+		"mtk_svp_region-aligned",
+		"mtk_prot_region",
+		"mtk_prot_region-aligned",
+		"mtk_2d_fr_region",
+		"mtk_2d_fr_region-aligned",
+		"mtk_wfd_region",
+		"mtk_wfd_region-aligned",
+		"mtk_sapu_data_shm_region",
+		"mtk_sapu_data_shm_region-aligned",
+		"mtk_sapu_engine_shm_region",
+		"mtk_sapu_engine_shm_region-aligned",
+	};
+	unsigned int i;
+
+	if (!dmabuf || !dmabuf->exp_name)
+		return false;
+
+	for (i = 0; i < ARRAY_SIZE(sec_heaps); i++) {
+		if (!strcmp(dmabuf->exp_name, sec_heaps[i]))
+			return true;
+	}
+
+	return false;
+}
+
 struct drm_gem_object *
 mtk_gem_prime_import_sg_table(struct drm_device *dev,
 			      struct dma_buf_attachment *attach,
@@ -508,7 +540,7 @@ mtk_gem_prime_import_sg_table(struct drm_device *dev,
 	}
 #endif
 
-	mtk_gem->sec = false;
+	mtk_gem->sec = mtk_drm_dmabuf_is_secure(attach->dmabuf);
 	mtk_gem->dma_addr = sg_dma_address(sg->sgl);
 	mtk_gem->size = attach->dmabuf->size;
 	mtk_gem->sg = sg;

@@ -12,7 +12,9 @@
 #include <linux/platform_device.h>
 #include <linux/dma-mapping.h>
 #include <linux/ratelimit.h>
+#include <drm/drm_blend.h>
 #include <drm/drm_fourcc.h>
+#include <drm/drm_framebuffer.h>
 #ifndef DRM_CMDQ_DISABLE
 #include <linux/soc/mediatek/mtk-cmdq-ext.h>
 #else
@@ -339,6 +341,7 @@ int mtk_dprec_mmp_dump_ovl_layer(struct mtk_plane_state *plane_state);
 #define OVL_CON_CLRFMT_YUYV(module) ((module)->data->fmt_yuyv)
 #define OVL_CON_AEN BIT(8)
 #define OVL_CON_ALPHA 0xff
+#define OVL_CONST_BLEND BIT(28)
 
 #define M4U_PORT_DISP_OVL0_HDR 1
 #define M4U_PORT_DISP_OVL0 3
@@ -1830,6 +1833,7 @@ static void mtk_ovl_layer_config(struct mtk_ddp_comp *comp, unsigned int idx,
 	unsigned int lye_idx = 0, ext_lye_idx = 0;
 	unsigned int alpha;
 	unsigned int alpha_con;
+	unsigned int const_bld = 0;
 	unsigned int value = 0, mask = 0, fmt_ex = 0;
 	unsigned long long temp_bw;
 	unsigned int dim_color;
@@ -1893,6 +1897,11 @@ static void mtk_ovl_layer_config(struct mtk_ddp_comp *comp, unsigned int idx,
 	con = ovl_fmt_convert(ovl, fmt, state->pending.modifier,
 			pending->prop_val[PLANE_PROP_COMPRESS]);
 	con |= (alpha_con << 8) | alpha;
+
+	if (state->base.fb && state->base.fb->format &&
+	    (state->base.pixel_blend_mode == DRM_MODE_BLEND_PIXEL_NONE ||
+	     !state->base.fb->format->has_alpha))
+		const_bld = OVL_CONST_BLEND;
 
 	if (fmt == DRM_FORMAT_UYVY || fmt == DRM_FORMAT_YUYV) {
 		unsigned int prop = (unsigned int)pending->prop_val[PLANE_PROP_DATASPACE];
@@ -1961,6 +1970,9 @@ static void mtk_ovl_layer_config(struct mtk_ddp_comp *comp, unsigned int idx,
 			       comp->regs_pa + DISP_REG_OVL_EL_CON(id), con,
 			       ~0);
 		cmdq_pkt_write(handle, comp->cmdq_base,
+			       comp->regs_pa + DISP_REG_OVL_EL_PITCH(id),
+			       const_bld, OVL_CONST_BLEND);
+		cmdq_pkt_write(handle, comp->cmdq_base,
 			       comp->regs_pa + DISP_REG_OVL_EL_OFFSET(id),
 			       offset, ~0);
 		cmdq_pkt_write(handle, comp->cmdq_base,
@@ -1974,6 +1986,9 @@ static void mtk_ovl_layer_config(struct mtk_ddp_comp *comp, unsigned int idx,
 		cmdq_pkt_write(handle, comp->cmdq_base,
 			       comp->regs_pa + DISP_REG_OVL_CON(lye_idx), con,
 			       ~0);
+		cmdq_pkt_write(handle, comp->cmdq_base,
+			       comp->regs_pa + DISP_REG_OVL_PITCH(lye_idx),
+			       const_bld, OVL_CONST_BLEND);
 		cmdq_pkt_write(handle, comp->cmdq_base,
 			       comp->regs_pa + DISP_REG_OVL_OFFSET(lye_idx),
 			       offset, ~0);

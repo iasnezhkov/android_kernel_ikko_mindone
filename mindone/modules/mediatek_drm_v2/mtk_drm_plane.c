@@ -764,7 +764,6 @@ static void mtk_plane_atomic_update(struct drm_plane *plane,
 		state->pending.enable = plane->state->visible;
 		state->pending.pitch = fb->pitches[0];
 		state->pending.format = fb->format->format;
-		state->pending.modifier = fb->modifier;
 		state->pending.addr = mtk_fb_get_dma(fb);
 		state->pending.size = mtk_fb_get_size(fb);
 		state->pending.src_x = (plane->state->src.x1 >> 16);
@@ -782,10 +781,19 @@ static void mtk_plane_atomic_update(struct drm_plane *plane,
 	for (i = 0; i < PLANE_PROP_MAX; i++)
 		state->pending.prop_val[i] = state->prop_val[i];
 
+	if (!(state->pending.mml_mode == MML_MODE_RACING && mtk_crtc->is_mml)) {
+		mtk_plane_apply_standard_blending(plane->state, state);
+	} else {
+		state->pending.prop_val[PLANE_PROP_PLANE_ALPHA] =
+			plane->state->alpha >> 8;
+		state->pending.prop_val[PLANE_PROP_ALPHA_CON] =
+			(plane->state->pixel_blend_mode == DRM_MODE_BLEND_PIXEL_NONE &&
+			 plane->state->alpha == DRM_BLEND_ALPHA_OPAQUE) ? 0x0 : 0x1;
+	}
+
 	if (standard_kms) {
 		if (fb->modifier != MTK_AFBC_32X8_MOD && state->pending.addr)
 			state->pending.addr += fb->offsets[0];
-		mtk_plane_apply_standard_blending(plane->state, state);
 		if (fb->modifier == MTK_AFBC_32X8_MOD) {
 			state->pending.prop_val[PLANE_PROP_COMPRESS] = 1;
 			state->pending.prop_val[PLANE_PROP_VPITCH] =
