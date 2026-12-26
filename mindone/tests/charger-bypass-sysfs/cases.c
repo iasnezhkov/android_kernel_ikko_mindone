@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/types.h>
 
 #define POWER_SUPPLY_TYPE_UNKNOWN 0
 #define POWER_SUPPLY_TYPE_USB 4
