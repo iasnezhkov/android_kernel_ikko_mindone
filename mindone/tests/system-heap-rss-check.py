@@ -41,9 +41,11 @@ def main():
     tree = parser.parse_args().tree.resolve()
     src = (tree / SRC).read_text()
 
-    for dead in ('DO_DMA_BUFFER_COMMON_DIV', 'pid_name', 'tid_name'):
+    for dead in ('DO_DMA_BUFFER_COMMON_DIV', 'pid_name', 'tid_name', 'kmap_atomic', 'kunmap_atomic'):
         if dead in src:
             fail(f'stale symbol {dead} still present in {SRC}')
+    if 'kmap_local_page(' not in src or 'kunmap_local(' not in src:
+        fail('system_heap_zero_buffer must use kmap_local_page/kunmap_local')
     if 'system_heap_procfs_init()' not in src:
         fail('system_heap_create does not call system_heap_procfs_init()')
 

@@ -46,10 +46,20 @@ MFG_WRITES = (
 )
 
 ORDERED_BODIES = (
+    ('panfrost_gpu.c', 'panfrost_gpu_init_features',
+     ('bitmap_from_u64(pfdev->features.hw_features, hw_feat);',
+      'if (panfrost_has_hw_feature(pfdev, HW_FEATURE_COHERENCY_REG))',
+      'pfdev->features.selected_coherency = COHERENCY_NONE;',
+      'return -EOPNOTSUPP;')),
+    ('panfrost_gpu.c', 'panfrost_gpu_power_on',
+     ('panfrost_gpu_init_quirks(pfdev);',
+      'if (panfrost_has_hw_feature(pfdev, HW_FEATURE_COHERENCY_REG))',
+      'gpu_write(pfdev, GPU_COHERENCY_ENABLE,',
+      'gpu_write(pfdev, L2_PWRON_LO,')),
     ('panfrost_gpu.c', 'panfrost_gpu_init',
      ('pfdev->comp->pre_reset_quirk(pfdev);',
       'err = panfrost_gpu_soft_reset(pfdev);',
-      'panfrost_gpu_init_features(pfdev);',
+      'err = panfrost_gpu_init_features(pfdev);',
       'panfrost_gpu_power_on(pfdev);')),
     ('panfrost_device.c', 'panfrost_device_reset',
      ('pfdev->comp->pre_reset_quirk(pfdev);',
@@ -202,7 +212,9 @@ REQUIRED_EXPORTS = ('__pm_runtime_suspend', 'dev_pm_domain_detach', 'device_link
                     'drm_gem_map_dma_buf', 'drm_gem_unmap_dma_buf',
                     'drm_gem_dmabuf_release', 'drm_gem_dmabuf_mmap',
                     'drm_gem_dmabuf_vmap', 'drm_gem_dmabuf_vunmap',
-                    'drm_gem_dmabuf_export', 'drm_gem_prime_import')
+                    'drm_gem_dmabuf_export', 'drm_gem_prime_import',
+                    'shmem_read_folio_gfp', '__folio_put',
+                    'pid_task', 'drm_debugfs_create_files')
 
 SYMVERS_BUILD = 'ci-17093686'
 
@@ -250,6 +262,9 @@ SOURCE_INVARIANTS = (
         'PANFROST_IOCTL(JM_CTX_DESTROY,\tjm_ctx_destroy,\tDRM_RENDER_ALLOW),',
         'PANFROST_IOCTL(SYNC_BO,\t\tsync_bo,\tDRM_RENDER_ALLOW),',
         'PANFROST_IOCTL(QUERY_BO_INFO,\tquery_bo_info,\tDRM_RENDER_ALLOW),',
+        'panfrost_high_prio_allowed(file)',
+        'pfdev->features.selected_coherency',
+        'panfrost_sched_debugfs_init(minor);',
         '.minor\t\t\t= 6,',
         'static const struct panfrost_compatible mediatek_mt6789_data = {',
         '.num_supplies = ARRAY_SIZE(default_supplies) - 1,',
@@ -265,14 +280,25 @@ SOURCE_INVARIANTS = (
     ('panfrost_job.c', (
         '#define JOB_TIMEOUT_MS 2500',
         '#define MAX_JM_CTX_PER_FILE 64',
+        'ret = panfrost_mmu_as_get(pfdev, job->mmu);',
         'if (READ_ONCE(job->jm_ctx->killed))',
         'pfdev->js->queue[slot].emit_seqno--;',
         'drm_sched_entity_fini(&jm_ctx->sched_entity[i]);',
         'panfrost_jm_ctx_kill(',
+        'panfrost_jm_ctx_get(',
+        'panfrost_high_prio_allowed(file)',
         'panfrost_jm_ctx_create(',
         'panfrost_jm_ctx_destroy(',
         'panfrost_jm_ctx_from_handle(',
         'panfrost_mmu_ctx_put(job->mmu);')),
+    ('panfrost_mmu.c', (
+        'int panfrost_mmu_as_get(',
+        'as = -EBUSY;',
+        'static void mmu_unmap_range(',
+        'goto err_unmap_pages;',
+        'if (sgt->sgl)',
+        'shmem_read_folio(mapping, pg)',
+        'goto err_mmu_map_sg;')),
     ('../BUILD.bazel', (
         '"panfrost_mt6789/panfrost_uapi_ext.h",',)),
     ('panfrost_gem.c', (
@@ -283,7 +309,13 @@ SOURCE_INVARIANTS = (
         'dma_resv_wait_timeout(obj->resv,',
         'panfrost_gem_prime_import(')),
     ('panfrost_gpu.c', (
-        'GPU_MODEL(g57, 0x9093,\n\t\tGPU_REV(g57, 0, 0), GPU_REV(g57, 0, 1)),',)),
+        'GPU_MODEL(g57, 0x9093,\n\t\tGPU_REV(g57, 0, 0), GPU_REV(g57, 0, 1)),',
+        'BUILD_BUG_ON(COHERENCY_ACE_LITE != DRM_PANFROST_GPU_COHERENCY_ACE_LITE);',
+        'if (!model->name) {')),
+    ('panfrost_regs.h', (
+        '#define   COHERENCY_ACE_LITE\t\t0',
+        '#define   COHERENCY_ACE\t\t\t1',
+        '#define   COHERENCY_NONE\t\t31')),
     ('panfrost_issues.h', (
         '#define hw_issues_g57_r0p1 0',
         'BIT_ULL(HW_ISSUE_TTRX_3485))')),

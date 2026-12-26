@@ -52,6 +52,7 @@ int panfrost_jm_ctx_create(struct drm_file *file,
 int panfrost_jm_ctx_destroy(struct drm_file *file, u32 handle);
 struct panfrost_jm_ctx *panfrost_jm_ctx_from_handle(struct drm_file *file,
 						    u32 handle);
+struct panfrost_jm_ctx *panfrost_jm_ctx_get(struct panfrost_jm_ctx *jm_ctx);
 void panfrost_jm_ctx_put(struct panfrost_jm_ctx *jm_ctx);
 int panfrost_job_get_slot(struct panfrost_job *job);
 int panfrost_job_push(struct panfrost_job *job);

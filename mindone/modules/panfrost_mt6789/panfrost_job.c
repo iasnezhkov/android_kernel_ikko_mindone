@@ -199,23 +199,27 @@ static int panfrost_job_hw_submit(struct panfrost_job *job, int js)
 	u64 jc_head = job->jc;
 	int ret;
 
-	panfrost_devfreq_record_busy(&pfdev->pfdevfreq);
-
 	ret = pm_runtime_get_sync(pfdev->dev);
 	if (ret < 0) {
 		pm_runtime_put_noidle(pfdev->dev);
-		panfrost_devfreq_record_idle(&pfdev->pfdevfreq);
 		return ret;
 	}
 
 	if (WARN_ON(job_read(pfdev, JS_COMMAND_NEXT(js)))) {
-		panfrost_devfreq_record_idle(&pfdev->pfdevfreq);
 		pm_runtime_mark_last_busy(pfdev->dev);
 		pm_runtime_put_autosuspend(pfdev->dev);
 		return -EINVAL;
 	}
 
-	cfg = panfrost_mmu_as_get(pfdev, job->mmu);
+	ret = panfrost_mmu_as_get(pfdev, job->mmu);
+	if (ret < 0) {
+		pm_runtime_mark_last_busy(pfdev->dev);
+		pm_runtime_put_autosuspend(pfdev->dev);
+		return ret;
+	}
+
+	cfg = ret;
+	panfrost_devfreq_record_busy(&pfdev->pfdevfreq);
 
 	job_write(pfdev, JS_HEAD_NEXT_LO(js), lower_32_bits(jc_head));
 	job_write(pfdev, JS_HEAD_NEXT_HI(js), upper_32_bits(jc_head));
@@ -917,6 +921,14 @@ static void panfrost_jm_ctx_release(struct kref *kref)
 	kfree(jm_ctx);
 }
 
+struct panfrost_jm_ctx *panfrost_jm_ctx_get(struct panfrost_jm_ctx *jm_ctx)
+{
+	if (jm_ctx && !kref_get_unless_zero(&jm_ctx->refcount))
+		return NULL;
+
+	return jm_ctx;
+}
+
 void panfrost_jm_ctx_put(struct panfrost_jm_ctx *jm_ctx)
 {
 	if (jm_ctx)
@@ -977,7 +989,7 @@ int panfrost_jm_ctx_create(struct drm_file *file,
 		prio = DRM_SCHED_PRIORITY_NORMAL;
 		break;
 	case PANFROST_JM_CTX_PRIORITY_HIGH:
-		if (!capable(CAP_SYS_NICE) && !drm_is_current_master(file))
+		if (!panfrost_high_prio_allowed(file))
 			return -EACCES;
 		prio = DRM_SCHED_PRIORITY_HIGH;
 		break;

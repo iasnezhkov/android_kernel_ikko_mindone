@@ -32,6 +32,11 @@ on:
         required: false
         type: boolean
         default: true
+      use_gcs_cache:
+        description: Restore GKI/Kleaf cache from GCS (incurs GCP internet egress; leave false to fetch free from Google CI/AOSP)
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -133,7 +138,8 @@ jobs:
         if: >-
           vars.GCP_WIF_PROVIDER != '' &&
           vars.GCP_UPLOADER_SA != '' &&
-          vars.GCP_ASSETS_BUCKET != ''
+          vars.GCP_ASSETS_BUCKET != '' &&
+          (github.event_name == 'release' || inputs.use_gcs_cache == true || inputs.upload_to_gcs == true)
         uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093
         with:
           workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
@@ -143,19 +149,21 @@ jobs:
         if: >-
           vars.GCP_WIF_PROVIDER != '' &&
           vars.GCP_UPLOADER_SA != '' &&
-          vars.GCP_ASSETS_BUCKET != ''
+          vars.GCP_ASSETS_BUCKET != '' &&
+          (github.event_name == 'release' || inputs.use_gcs_cache == true || inputs.upload_to_gcs == true)
         uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db
 
       - name: Fetch pinned Google GKI prebuilts
         env:
           GCP_ASSETS_BUCKET: ${{ vars.GCP_ASSETS_BUCKET }}
+          USE_GCS_CACHE: ${{ inputs.use_gcs_cache == true }}
           GKI_BUILD_ID: ${{ steps.gki.outputs.build_id }}
           ACK_COMMIT: ${{ steps.gki.outputs.ack_commit }}
         run: |
           set -euo pipefail
           GKI_DIR="$RUNNER_TEMP/gki-prebuilt"
           CACHE_OBJ=""
-          if [ -n "$GCP_ASSETS_BUCKET" ] && command -v gcloud >/dev/null 2>&1; then
+          if [ "$USE_GCS_CACHE" = "true" ] && [ -n "$GCP_ASSETS_BUCKET" ] && command -v gcloud >/dev/null 2>&1; then
             CACHE_OBJ="gs://${GCP_ASSETS_BUCKET}/kernel-cache/gki-prebuilt-${GKI_BUILD_ID}.tar.zst"
           fi
           mkdir -p "$GKI_DIR"
@@ -197,6 +205,7 @@ jobs:
       - name: Sync pinned ACK Kleaf DDK workspace
         env:
           GCP_ASSETS_BUCKET: ${{ vars.GCP_ASSETS_BUCKET }}
+          USE_GCS_CACHE: ${{ inputs.use_gcs_cache == true }}
           GKI_BUILD_ID: ${{ steps.gki.outputs.build_id }}
           ACK_COMMIT: ${{ steps.gki.outputs.ack_commit }}
         run: |
@@ -204,7 +213,7 @@ jobs:
           GKI_DIR="$RUNNER_TEMP/gki-prebuilt"
           ACK_SHORT="${ACK_COMMIT:0:12}"
           DDK_CACHE=""
-          if [ -n "$GCP_ASSETS_BUCKET" ] && command -v gcloud >/dev/null 2>&1; then
+          if [ "$USE_GCS_CACHE" = "true" ] && [ -n "$GCP_ASSETS_BUCKET" ] && command -v gcloud >/dev/null 2>&1; then
             DDK_CACHE="gs://${GCP_ASSETS_BUCKET}/kernel-cache/kleaf-ddk-${GKI_BUILD_ID}-${ACK_SHORT}.tar.zst"
           fi
           mkdir -p ws && cd ws

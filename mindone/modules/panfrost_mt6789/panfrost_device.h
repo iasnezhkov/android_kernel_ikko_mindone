@@ -8,12 +8,14 @@
 #define __PANFROST_DEVICE_H__
 
 #include <linux/atomic.h>
+#include <linux/capability.h>
 #include <linux/io-pgtable.h>
 #include <linux/pm.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 #include <linux/spinlock.h>
 #include <linux/xarray.h>
+#include <drm/drm_auth.h>
 #include <drm/drm_device.h>
 #include <drm/drm_mm.h>
 #include <drm/gpu_scheduler.h>
@@ -68,6 +70,7 @@ struct panfrost_features {
 	u32 thread_max_workgroup_sz;
 	u32 thread_max_barrier_sz;
 	u32 coherency_features;
+	u32 selected_coherency;
 	u32 afbc_features;
 	u32 texture_features[4];
 	u32 js_features[16];
@@ -135,7 +138,6 @@ struct panfrost_device {
 	DECLARE_BITMAP(is_suspended, PANFROST_COMP_BIT_MAX);
 
 	spinlock_t as_lock;
-	unsigned long as_in_use_mask;
 	unsigned long as_alloc_mask;
 	unsigned long as_faulty_mask;
 	struct list_head as_lru_list;
@@ -211,6 +213,11 @@ struct panfrost_file_priv {
 
 	struct panfrost_engine_usage engine_usage;
 };
+
+static inline bool panfrost_high_prio_allowed(struct drm_file *file)
+{
+	return capable(CAP_SYS_NICE) || drm_is_current_master(file);
+}
 
 static inline struct panfrost_device *to_panfrost_device(struct drm_device *ddev)
 {

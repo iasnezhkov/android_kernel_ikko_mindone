@@ -16,8 +16,11 @@
 #include <linux/of.h>
 #include <linux/overflow.h>
 #include <linux/pagemap.h>
+#include <linux/pid.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/rcupdate.h>
+#include <linux/sched.h>
 #include <drm/drm_auth.h>
 #include <drm/panfrost_drm.h>
 #include <drm/drm_debugfs.h>
@@ -122,14 +125,12 @@ static int panfrost_ioctl_get_param(struct drm_device *ddev, void *data, struct 
 	case DRM_PANFROST_PARAM_ALLOWED_JM_CTX_PRIORITIES_EXT:
 		param->value = BIT(PANFROST_JM_CTX_PRIORITY_LOW) |
 			       BIT(PANFROST_JM_CTX_PRIORITY_MEDIUM);
-		if (capable(CAP_SYS_NICE) || drm_is_current_master(file))
+		if (panfrost_high_prio_allowed(file))
 			param->value |= BIT(PANFROST_JM_CTX_PRIORITY_HIGH);
 		break;
 
 	case DRM_PANFROST_PARAM_SELECTED_COHERENCY_EXT:
-		param->value = pfdev->coherent ?
-			       DRM_PANFROST_GPU_COHERENCY_ACE_LITE :
-			       DRM_PANFROST_GPU_COHERENCY_NONE;
+		param->value = pfdev->features.selected_coherency;
 		break;
 
 	default:
@@ -856,9 +857,108 @@ static int panthor_gems_debugfs_init(struct drm_minor *minor)
 	return 0;
 }
 
+static void show_panfrost_jm_ctx(struct panfrost_jm_ctx *jm_ctx, u32 handle,
+				 struct seq_file *m)
+{
+	struct drm_device *ddev = jm_ctx->pfdev->ddev;
+	const char *prio = "INVALID";
+	static const char * const prios[] = {
+		[DRM_SCHED_PRIORITY_HIGH] = "HIGH",
+		[DRM_SCHED_PRIORITY_NORMAL] = "NORMAL",
+		[DRM_SCHED_PRIORITY_LOW] = "LOW",
+	};
+
+	if (jm_ctx->sched_entity[0].priority !=
+	    jm_ctx->sched_entity[1].priority)
+		drm_warn(ddev, "Slot priorities should be the same in a single context");
+
+	if (jm_ctx->sched_entity[0].priority < ARRAY_SIZE(prios))
+		prio = prios[jm_ctx->sched_entity[0].priority];
+
+	seq_printf(m, " JM context %u: priority %s\n", handle, prio);
+}
+
+static int show_file_jm_ctxs(struct panfrost_file_priv *pfile,
+			     struct seq_file *m)
+{
+	struct panfrost_jm_ctx *jm_ctx;
+	unsigned long i;
+
+	if (pfile->default_jm_ctx) {
+		jm_ctx = panfrost_jm_ctx_get(pfile->default_jm_ctx);
+		if (jm_ctx) {
+			show_panfrost_jm_ctx(jm_ctx, 0, m);
+			panfrost_jm_ctx_put(jm_ctx);
+		}
+	}
+
+	xa_lock(&pfile->jm_ctxs);
+	xa_for_each(&pfile->jm_ctxs, i, jm_ctx) {
+		jm_ctx = panfrost_jm_ctx_get(jm_ctx);
+		xa_unlock(&pfile->jm_ctxs);
+		if (jm_ctx) {
+			show_panfrost_jm_ctx(jm_ctx, i, m);
+			panfrost_jm_ctx_put(jm_ctx);
+		}
+		xa_lock(&pfile->jm_ctxs);
+	}
+	xa_unlock(&pfile->jm_ctxs);
+
+	return 0;
+}
+
+static int show_each_file(struct seq_file *m, void *arg)
+{
+	struct drm_info_node *node = m->private;
+	struct drm_device *ddev = node->minor->dev;
+	int (*show)(struct panfrost_file_priv *, struct seq_file *) =
+		node->info_ent->data;
+	struct drm_file *file;
+	int ret;
+
+	ret = mutex_lock_interruptible(&ddev->filelist_mutex);
+	if (ret)
+		return ret;
+
+	list_for_each_entry(file, &ddev->filelist, lhead) {
+		struct task_struct *task;
+		struct panfrost_file_priv *pfile = file->driver_priv;
+		struct pid *pid;
+
+		rcu_read_lock();
+		pid = rcu_dereference(file->pid);
+		task = pid_task(pid, PIDTYPE_TGID);
+		seq_printf(m, "client_id %8llu pid %8d command %s:\n",
+			   file->client_id, pid_nr(pid),
+			   task ? task->comm : "<unknown>");
+		rcu_read_unlock();
+
+		ret = show(pfile, m);
+		if (ret < 0)
+			break;
+
+		seq_puts(m, "\n");
+	}
+
+	mutex_unlock(&ddev->filelist_mutex);
+	return ret;
+}
+
+static struct drm_info_list panfrost_sched_debugfs_list[] = {
+	{ "sched_ctxs", show_each_file, 0, show_file_jm_ctxs },
+};
+
+static void panfrost_sched_debugfs_init(struct drm_minor *minor)
+{
+	drm_debugfs_create_files(panfrost_sched_debugfs_list,
+				 ARRAY_SIZE(panfrost_sched_debugfs_list),
+				 minor->debugfs_root, minor);
+}
+
 static void panfrost_debugfs_init(struct drm_minor *minor)
 {
 	panthor_gems_debugfs_init(minor);
+	panfrost_sched_debugfs_init(minor);
 }
 #endif
 
