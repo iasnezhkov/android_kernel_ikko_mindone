@@ -28,7 +28,11 @@ struct mt_leds_disp {
 static int __maybe_unused led_disp_get_conn_id(struct mt_led_data *mdev,
 		       int flag)
 {
-	mdev->conf.connector_id = mtk_drm_get_conn_obj_id_from_idx(mdev->desp.index, flag);
+	int conn_id = mtk_drm_get_conn_obj_id_from_idx(mdev->desp.index, flag);
+
+	if (conn_id < 0)
+		return conn_id;
+	mdev->conf.connector_id = conn_id;
 	pr_debug("disp_id: %d, get connector id %d", mdev->desp.index, mdev->conf.connector_id);
 	return 0;
 }
@@ -69,6 +73,12 @@ static int led_disp_probe(struct platform_device *pdev)
 	struct mt_leds_disp *priv;
 	int ret = 0;
 	int count;
+
+	if (of_device_is_compatible(pdev->dev.of_node, "mediatek,disp-leds") ||
+	    of_device_is_compatible(pdev->dev.of_node, "mediatek,disp-conn-leds")) {
+		if (mtk_drm_get_conn_obj_id_from_idx(0, 1) == -EPROBE_DEFER)
+			return -EPROBE_DEFER;
+	}
 
 	pr_info("probe begain +++");
 

@@ -1250,7 +1250,11 @@ static INT32 wmt_plat_soc_gps_lna_ctrl(ENUM_PIN_STATE state)
 
 	gps_lna_init = pinctrl_lookup_state(consys_pinctrl, "gps_lna_state_init");
 	if (IS_ERR(gps_lna_init)) {
-		WMT_PLAT_PR_ERR("Cannot find gps lna pin init state!\n");
+		if (PTR_ERR(gps_lna_init) == -ENODEV)
+			WMT_PLAT_PR_DBG("gps lna pin init state not defined\n");
+		else
+			WMT_PLAT_PR_ERR("Cannot find gps lna pin init state (%ld)!\n",
+					PTR_ERR(gps_lna_init));
 		return 0;
 	}
 

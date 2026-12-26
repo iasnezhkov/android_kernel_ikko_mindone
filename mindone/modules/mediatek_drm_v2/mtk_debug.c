@@ -6,6 +6,7 @@
 #include <drm/drm_framebuffer.h>
 #include <linux/vmalloc.h>
 #include <drm/drm_fourcc.h>
+#include <linux/errno.h>
 #include <linux/string.h>
 #include <linux/time.h>
 #include <linux/delay.h>
@@ -561,8 +562,8 @@ int mtk_drm_get_conn_obj_id_from_idx(unsigned int disp_idx, int flag)
 	int conn_obj_id = 0;
 
 	if (IS_ERR_OR_NULL(drm_dev)) {
-		DDPPR_ERR("%s, invalid drm dev\n", __func__);
-		return -EINVAL;
+		DDPINFO("%s, drm dev not ready\n", __func__);
+		return -EPROBE_DEFER;
 	}
 
 	drm_for_each_encoder(encoder, drm_dev) {

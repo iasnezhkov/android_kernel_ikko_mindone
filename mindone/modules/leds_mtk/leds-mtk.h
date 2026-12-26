@@ -43,6 +43,6 @@ int mt_leds_call_notifier(unsigned long action, void *data);
 
 extern int mtkfb_set_backlight_level(unsigned int level);
 extern int mtk_drm_set_conn_backlight_level(unsigned int conn_id, unsigned int level);
-extern unsigned int mtk_drm_get_conn_obj_id_from_idx(unsigned int disp_idx, int flag);
+extern int mtk_drm_get_conn_obj_id_from_idx(unsigned int disp_idx, int flag);
 
 

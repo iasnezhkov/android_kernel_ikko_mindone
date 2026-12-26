@@ -64,8 +64,12 @@ int mt6789_afe_gpio_init(struct mtk_base_afe *afe)
 							     aud_gpios[i].name);
 		if (IS_ERR(aud_gpios[i].gpioctrl)) {
 			ret = PTR_ERR(aud_gpios[i].gpioctrl);
-			dev_err(afe->dev, "%s(), pinctrl_lookup_state %s fail, ret %d\n",
-				__func__, aud_gpios[i].name, ret);
+			if (ret == -ENODEV)
+				dev_dbg(afe->dev, "%s(), optional pinctrl state %s absent\n",
+					__func__, aud_gpios[i].name);
+			else
+				dev_err(afe->dev, "%s(), pinctrl_lookup_state %s fail, ret %d\n",
+					__func__, aud_gpios[i].name, ret);
 		} else {
 			aud_gpios[i].gpio_prepare = true;
 		}
