@@ -20,6 +20,7 @@ CHECKS = {
     'ccci-mutt': ('ccci-mutt-check.py', [TREE]),
     'ccmni-private': ('ccmni-private-check.py', [TREE]),
     'charger-acceptance': ('charger-acceptance-check.py', [TREE]),
+    'charger-bypass-sysfs': ('charger-bypass-sysfs-check.py', [TREE]),
     'charger-eoc-guard': ('charger-eoc-guard-check.py', [TREE]),
     'charger-lifecycle': ('charger-lifecycle-check.py', [TREE]),
     'charger-pd-sdp': ('charger-pd-sdp-check.py', [TREE]),

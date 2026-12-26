@@ -1921,99 +1921,78 @@ static ssize_t sc_ibat_limit_store(
 }
 static DEVICE_ATTR_RW(sc_ibat_limit);
 
-//prize begin
-static ssize_t show_cmd_charge_disable(const struct class *class, const struct class_attribute *attr, char *buf)
+static ssize_t show_cmd_charge_disable(const struct class *class,
+				       const struct class_attribute *attr,
+				       char *buf)
 {
-	struct mtk_charger *info = NULL;
-	struct power_supply *chg_psy = NULL;
+	struct mtk_charger *info;
+	struct power_supply *chg_psy;
+	ssize_t ret;
+
 	chg_psy = power_supply_get_by_name("mtk-master-charger");
-	if(chg_psy == NULL){
-		pr_err("get chg_psy err\n");
-		return 0;
-	}
-	
-	info = (struct mtk_charger *)power_supply_get_drvdata(chg_psy);
-	
-	if(info == NULL){
-		return 0;
+	if (!chg_psy)
+		return -ENODEV;
+
+	info = power_supply_get_drvdata(chg_psy);
+	if (!info) {
+		power_supply_put(chg_psy);
+		return -ENODEV;
 	}
 
-	pr_info("[charge] %s : %d\n",__func__, info->cmd_discharging);
-	return sprintf(buf, "%d\n",info->cmd_discharging);
+	ret = sysfs_emit(buf, "%d\n", info->cmd_discharging ? 1 : 0);
+	power_supply_put(chg_psy);
+	return ret;
 }
 
-static ssize_t store_cmd_charge_disable(const struct class *class, const struct class_attribute *attr, const char *buf, size_t count)
+static ssize_t store_cmd_charge_disable(const struct class *class,
+					const struct class_attribute *attr,
+					const char *buf, size_t count)
 {
-	
-	struct mtk_charger *info = NULL;
-	struct power_supply *chg_psy = NULL;
-	unsigned int reg = 0;
+	struct mtk_charger *info;
+	struct power_supply *chg_psy;
+	unsigned int reg;
 	int ret;
-	
+
+	if (!buf || !count)
+		return -EINVAL;
+
+	ret = kstrtouint(buf, 10, &reg);
+	if (ret)
+		return ret;
+	if (reg > 1)
+		return -EINVAL;
+
 	chg_psy = power_supply_get_by_name("mtk-master-charger");
-	if(chg_psy == NULL){
-		pr_err("get chg_psy err\n");
-		return 0;
-	}
-	
-	info = (struct mtk_charger *)power_supply_get_drvdata(chg_psy);
-	
-	if(info == NULL){
-		return 0;
-	}
-	
-	
-	if (buf != NULL && count != 0) {
-		pr_info("[store_cmd_charge_disable] buf is %s and count is %zu\n", buf, count);
-		ret = kstrtouint(buf, 16, &reg);
-		if(reg == 1){
-		   info->cmd_discharging = true;
-#if IS_ENABLED(CONFIG_PRIZE_MT5725_SUPPORT_15W)
-			/* Turn wireless charge off if support */
-			//turn_off_5725(1);
-			//set_otg_en_t(1);
-			test_gpio_t(1);
-			//set_wireless_disable_flag(true);
-#endif /*CONFIG_PRIZE_MT5725_SUPPORT_15W*/
-		}else if(reg == 0){
-#if IS_ENABLED(CONFIG_PRIZE_MT5725_SUPPORT_15W)
-			/* Resume wireless charge on if support */
-			//set_wireless_disable_flag(false);
-			//turn_off_5725(0);
-			//set_otg_en_t(0);
-			test_gpio_t(0);
-#endif /*CONFIG_PRIZE_MT5725_SUPPORT_15W*/
-		   info->cmd_discharging = false;
-		}else{
-		  pr_info("[store_cmd_charge_disable] input err please 0 or 1\n");
-		}
+	if (!chg_psy)
+		return -ENODEV;
 
-		if((info->chr_type != POWER_SUPPLY_TYPE_UNKNOWN) && (reg == 1)){
-		   charger_dev_enable(info->chg1_dev, false);
-		   if (info->chg2_dev) {
-			   charger_dev_enable(info->chg2_dev, false);
-			   charger_dev_enable_chip(info->chg2_dev, false);
-		   }
-		   charger_dev_do_event(info->chg1_dev,EVENT_DISCHARGE, 0);
-		   pr_info("[store_cmd_charge_disable] disable charge\n");
-		}else if((info->chr_type != POWER_SUPPLY_TYPE_UNKNOWN) && (reg == 0)){
-		   charger_dev_enable(info->chg1_dev, true);
-		   //FIXME:prize-Solve 90% of the problems not as of charging-pengzhipeng-20220725-start
-		   //charger_dev_enable(info->dvchg1_dev, true);
-		   //mtk_pe50_set_is_enable(info, true);
-		   //FIXME:prize-Solve 90% of the problems not as of charging-pengzhipeng-20220725-end
-		   //charger_manager_notifier(info,CHARGER_NOTIFY_START_CHARGING);
-		   	charger_dev_do_event(info->chg1_dev,EVENT_RECHARGE, 0);
-		   pr_info("[store_cmd_charge_disable]  enable charge \n");
-		}else {
-		   pr_info("[store_cmd_charge_disable]  No USB connection \n");
+	info = power_supply_get_drvdata(chg_psy);
+	if (!info) {
+		power_supply_put(chg_psy);
+		return -ENODEV;
+	}
+
+	info->cmd_discharging = (reg == 1);
+
+	if (info->chr_type != POWER_SUPPLY_TYPE_UNKNOWN) {
+		if (reg == 1) {
+			charger_dev_enable(info->chg1_dev, false);
+			if (info->chg2_dev) {
+				charger_dev_enable(info->chg2_dev, false);
+				charger_dev_enable_chip(info->chg2_dev, false);
+			}
+			charger_dev_do_event(info->chg1_dev, EVENT_DISCHARGE, 0);
+		} else {
+			charger_dev_enable(info->chg1_dev, true);
+			charger_dev_do_event(info->chg1_dev, EVENT_RECHARGE, 0);
 		}
 	}
-	
 
+	_wake_up_charger(info);
+	power_supply_changed(chg_psy);
+	power_supply_put(chg_psy);
 	return count;
 }
-//prize end
 
 int mtk_chg_enable_vbus_ovp(bool enable)
 {

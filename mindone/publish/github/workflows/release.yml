@@ -561,45 +561,6 @@ jobs:
             ${{ runner.temp }}/release-assets/build-manifest.json
             ${{ runner.temp }}/release-assets/SHA256SUMS
 
-      - name: Refresh Google Cloud OIDC token for GCS upload
-        if: >-
-          vars.GCP_WIF_PROVIDER != '' &&
-          vars.GCP_UPLOADER_SA != '' &&
-          vars.GCP_ASSETS_BUCKET != '' &&
-          (github.event_name == 'release' || inputs.upload_to_gcs == true)
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093
-        with:
-          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
-          service_account: ${{ vars.GCP_UPLOADER_SA }}
-
-      - name: Upload verified kernel bundle to GCS
-        if: >-
-          vars.GCP_WIF_PROVIDER != '' &&
-          vars.GCP_UPLOADER_SA != '' &&
-          vars.GCP_ASSETS_BUCKET != '' &&
-          (github.event_name == 'release' || inputs.upload_to_gcs == true)
-        env:
-          GCP_ASSETS_BUCKET: ${{ vars.GCP_ASSETS_BUCKET }}
-          TAG: ${{ steps.meta.outputs.tag }}
-          KIT_NAME: ${{ steps.bundle.outputs.kit_name }}
-          ZST_SHA: ${{ steps.bundle.outputs.zst_sha256 }}
-          PROMOTE_LATEST: ${{ github.event_name == 'release' || inputs.promote_gcs_latest == true }}
-        run: |
-          set -euo pipefail
-          cd "$RUNNER_TEMP/release-assets"
-          sha256sum -c SHA256SUMS
-          DEST="gs://${GCP_ASSETS_BUCKET}/kernel/releases/${TAG}"
-          gcloud storage cp "${KIT_NAME}.tar.zst" "${DEST}/${KIT_NAME}.tar.zst"
-          gcloud storage cp build-manifest.json "${DEST}/build-manifest.json"
-          gcloud storage cp SHA256SUMS "${DEST}/SHA256SUMS"
-          if [ "$PROMOTE_LATEST" = "true" ]; then
-            printf '%s  mindone-kernel-6.18.tar.zst\n' "$ZST_SHA" > mindone-kernel-6.18.tar.zst.sha256
-            gcloud storage cp "${KIT_NAME}.tar.zst" "gs://${GCP_ASSETS_BUCKET}/kernel/mindone-kernel-6.18.tar.zst"
-            gcloud storage cp mindone-kernel-6.18.tar.zst.sha256 "gs://${GCP_ASSETS_BUCKET}/kernel/mindone-kernel-6.18.tar.zst.sha256"
-            gcloud storage cp build-manifest.json "gs://${GCP_ASSETS_BUCKET}/kernel/latest-manifest.json"
-          fi
-          gcloud storage ls -l "${DEST}/" "gs://${GCP_ASSETS_BUCKET}/kernel/"
-
       - name: Upload workflow artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -688,3 +649,42 @@ jobs:
               --title "MindOne kernel ${TAG}" \
               --notes-file "$NOTES_FILE"
           fi
+
+      - name: Refresh Google Cloud OIDC token for GCS upload
+        if: >-
+          vars.GCP_WIF_PROVIDER != '' &&
+          vars.GCP_UPLOADER_SA != '' &&
+          vars.GCP_ASSETS_BUCKET != '' &&
+          (github.event_name == 'release' || inputs.upload_to_gcs == true)
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_UPLOADER_SA }}
+
+      - name: Upload verified kernel bundle to GCS
+        if: >-
+          vars.GCP_WIF_PROVIDER != '' &&
+          vars.GCP_UPLOADER_SA != '' &&
+          vars.GCP_ASSETS_BUCKET != '' &&
+          (github.event_name == 'release' || inputs.upload_to_gcs == true)
+        env:
+          GCP_ASSETS_BUCKET: ${{ vars.GCP_ASSETS_BUCKET }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          KIT_NAME: ${{ steps.bundle.outputs.kit_name }}
+          ZST_SHA: ${{ steps.bundle.outputs.zst_sha256 }}
+          PROMOTE_LATEST: ${{ github.event_name == 'release' || inputs.promote_gcs_latest == true }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/release-assets"
+          sha256sum -c SHA256SUMS
+          DEST="gs://${GCP_ASSETS_BUCKET}/kernel/releases/${TAG}"
+          gcloud storage cp "${KIT_NAME}.tar.zst" "${DEST}/${KIT_NAME}.tar.zst"
+          gcloud storage cp build-manifest.json "${DEST}/build-manifest.json"
+          gcloud storage cp SHA256SUMS "${DEST}/SHA256SUMS"
+          if [ "$PROMOTE_LATEST" = "true" ]; then
+            printf '%s  mindone-kernel-6.18.tar.zst\n' "$ZST_SHA" > mindone-kernel-6.18.tar.zst.sha256
+            gcloud storage cp "${KIT_NAME}.tar.zst" "gs://${GCP_ASSETS_BUCKET}/kernel/mindone-kernel-6.18.tar.zst"
+            gcloud storage cp mindone-kernel-6.18.tar.zst.sha256 "gs://${GCP_ASSETS_BUCKET}/kernel/mindone-kernel-6.18.tar.zst.sha256"
+            gcloud storage cp build-manifest.json "gs://${GCP_ASSETS_BUCKET}/kernel/latest-manifest.json"
+          fi
+          gcloud storage ls -l "${DEST}/"
