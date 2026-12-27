@@ -10855,6 +10855,106 @@ wlanNotifyFwSuspend(struct GLUE_INFO *prGlueInfo,
 }
 
 void
+wlanResetRssiMonitorState(struct ADAPTER *prAdapter)
+{
+	if (!prAdapter)
+		return;
+
+	prAdapter->fgRssiMonitorEnabled = FALSE;
+	prAdapter->cRssiMonitorMin = 0;
+	prAdapter->cRssiMonitorMax = 0;
+	prAdapter->fgRssiMonitorApplied = FALSE;
+	prAdapter->cRssiMonitorAppliedMin = 0;
+	prAdapter->cRssiMonitorAppliedMax = 0;
+}
+
+void
+wlanBuildRssiMonitorCmd(struct ADAPTER *prAdapter,
+			u_int8_t fgSuspend,
+			struct PARAM_RSSI_MONITOR_T *prOut)
+{
+	int32_t i4Min;
+	int32_t i4Max;
+	int32_t i4Rssi;
+	u_int8_t fgApplyHyst;
+
+	kalMemZero(prOut, sizeof(*prOut));
+	if (!prAdapter || !prAdapter->fgRssiMonitorEnabled)
+		return;
+
+	prOut->enable = TRUE;
+	i4Min = prAdapter->cRssiMonitorMin;
+	i4Max = prAdapter->cRssiMonitorMax;
+
+	fgApplyHyst = fgSuspend &&
+		!prAdapter->fgSuspendTrafficActive
+#if CFG_SUPPORT_LOWLATENCY_MODE
+		&& !prAdapter->fgEnLowLatencyMode &&
+		!prAdapter->fgHalLowLatencyMode
+#endif
+		;
+
+	if (fgApplyHyst) {
+		i4Rssi = prAdapter->rLinkQuality.rLq[AIS_DEFAULT_INDEX].cRssi;
+		if (i4Rssi >= WLAN_RSSI_VALID_MIN &&
+		    i4Rssi <= WLAN_RSSI_VALID_MAX) {
+			if (i4Max < 0 &&
+			    i4Max < i4Rssi + WLAN_SUSPEND_RSSI_HYST_DB) {
+				i4Max = i4Rssi + WLAN_SUSPEND_RSSI_HYST_DB;
+				if (i4Max > WLAN_RSSI_VALID_MAX)
+					i4Max = WLAN_RSSI_VALID_MAX;
+			}
+			if (i4Min > WLAN_RSSI_VALID_MIN &&
+			    i4Min > i4Rssi - WLAN_SUSPEND_RSSI_HYST_DB) {
+				i4Min = i4Rssi - WLAN_SUSPEND_RSSI_HYST_DB;
+				if (i4Min < WLAN_RSSI_VALID_MIN)
+					i4Min = WLAN_RSSI_VALID_MIN;
+			}
+		}
+	}
+
+	prOut->min_rssi_value = (int8_t)i4Min;
+	prOut->max_rssi_value = (int8_t)i4Max;
+}
+
+void
+wlanSyncRssiMonitor(struct ADAPTER *prAdapter, u_int8_t fgSuspend)
+{
+	struct PARAM_RSSI_MONITOR_T rRssi;
+
+	if (!prAdapter || !prAdapter->prGlueInfo)
+		return;
+	if (!prAdapter->fgRssiMonitorEnabled)
+		return;
+	if (kalGetMediaStateIndicated(prAdapter->prGlueInfo,
+				      AIS_DEFAULT_INDEX) !=
+	    MEDIA_STATE_CONNECTED)
+		return;
+
+	wlanBuildRssiMonitorCmd(prAdapter, fgSuspend, &rRssi);
+	if (prAdapter->fgRssiMonitorApplied == rRssi.enable &&
+	    prAdapter->cRssiMonitorAppliedMin == rRssi.min_rssi_value &&
+	    prAdapter->cRssiMonitorAppliedMax == rRssi.max_rssi_value)
+		return;
+
+	if (wlanSendSetQueryCmd(prAdapter,
+				CMD_ID_RSSI_MONITOR,
+				TRUE,
+				FALSE,
+				FALSE,
+				NULL,
+				NULL,
+				sizeof(rRssi),
+				(uint8_t *)&rRssi,
+				NULL,
+				0) != WLAN_STATUS_FAILURE) {
+		prAdapter->fgRssiMonitorApplied = rRssi.enable;
+		prAdapter->cRssiMonitorAppliedMin = rRssi.min_rssi_value;
+		prAdapter->cRssiMonitorAppliedMax = rRssi.max_rssi_value;
+	}
+}
+
+void
 wlanRefreshSuspendMode(struct ADAPTER *prAdapter)
 {
 	uint8_t ucBssIndex;
@@ -10884,6 +10984,8 @@ wlanRefreshSuspendMode(struct ADAPTER *prAdapter)
 				    (uint8_t *)&rSuspendCmd,
 				    NULL,
 				    0);
+		if (ucBssIndex == AIS_DEFAULT_INDEX)
+			wlanSyncRssiMonitor(prAdapter, TRUE);
 	}
 }
 
@@ -11942,6 +12044,7 @@ wlanAdapterStartForLowLatency(IN struct ADAPTER *prAdapter)
 	prAdapter->fgHalLowLatencyMode = FALSE;
 	prAdapter->fgSuspendTrafficActive = FALSE;
 	prAdapter->ucSuspendIdleTicks = 0;
+	wlanResetRssiMonitorState(prAdapter);
 
 	/* Default enable scan */
 	prAdapter->fgEnCfg80211Scan = TRUE;

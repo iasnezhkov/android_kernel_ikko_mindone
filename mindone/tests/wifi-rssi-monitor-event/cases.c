@@ -74,9 +74,14 @@ int main(void)
 		assert(ev != NULL);
 		ev->u2PacketLength = (uint16_t)pkt_len;
 		memcpy(ev->aucBuffer, &raw, sizeof(raw));
+		adapter.rLinkQuality.rLq[0].cRssi = -66;
 		reset_state();
 		nicEventRssiMonitor(&adapter, ev);
 		verify_hal_wire_format((int8_t)samples[i][1], mac);
+		if (raw >= WLAN_RSSI_VALID_MIN && raw <= WLAN_RSSI_VALID_MAX)
+			assert(adapter.rLinkQuality.rLq[0].cRssi == (int8_t)raw);
+		else
+			assert(adapter.rLinkQuality.rLq[0].cRssi == -66);
 		free(ev);
 	}
 

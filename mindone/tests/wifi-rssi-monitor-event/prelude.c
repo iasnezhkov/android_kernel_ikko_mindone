@@ -16,6 +16,8 @@
 #define MAC_ADDR_LEN 6
 #define PARAM_MAC_ADDR_LEN 6
 #define PARAM_WHQL_RSSI_MAX_DBM (-10)
+#define WLAN_RSSI_VALID_MIN (-120)
+#define WLAN_RSSI_VALID_MAX (-1)
 #define WIFI_EVENT_RSSI_MONITOR 7
 #define MACSTR "%02x:%02x:%02x:%02x:%02x:%02x"
 #define MAC2STR(a) (a)[0], (a)[1], (a)[2], (a)[3], (a)[4], (a)[5]
@@ -48,9 +50,18 @@ struct BSS_INFO {
 	uint8_t aucBSSID[MAC_ADDR_LEN];
 };
 
+struct LINK_QUALITY_ENTRY {
+	int8_t cRssi;
+};
+
+struct LINK_QUALITY_WRAP {
+	struct LINK_QUALITY_ENTRY rLq[4];
+};
+
 struct GLUE_INFO;
 struct ADAPTER {
 	struct GLUE_INFO *prGlueInfo;
+	struct LINK_QUALITY_WRAP rLinkQuality;
 };
 
 struct GLUE_INFO {

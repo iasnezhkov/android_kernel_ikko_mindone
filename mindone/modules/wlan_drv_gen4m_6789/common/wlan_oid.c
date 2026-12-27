@@ -8289,11 +8289,11 @@ wlanoidRssiMonitor(IN struct ADAPTER *prAdapter,
 		   OUT void *pvQueryBuffer, IN uint32_t u4QueryBufferLen,
 		   OUT uint32_t *pu4QueryInfoLen) {
 	struct PARAM_RSSI_MONITOR_T rRssi;
-	int8_t orig_max_rssi_value;
-	int8_t orig_min_rssi_value;
+	struct PARAM_RSSI_MONITOR_T rEff;
 	uint32_t rStatus1 = WLAN_STATUS_SUCCESS;
 	uint32_t rStatus2;
 	uint8_t ucBssIndex = AIS_DEFAULT_INDEX;
+	u_int8_t fgSuspend = FALSE;
 
 	ASSERT(prAdapter);
 	ASSERT(pu4QueryInfoLen);
@@ -8302,7 +8302,6 @@ wlanoidRssiMonitor(IN struct ADAPTER *prAdapter,
 
 	*pu4QueryInfoLen = sizeof(struct PARAM_RSSI_MONITOR_T);
 
-	/* Check for query buffer length */
 	if (u4QueryBufferLen < *pu4QueryInfoLen) {
 		DBGLOG(OID, WARN, "Too short length %u\n",
 		       u4QueryBufferLen);
@@ -8310,10 +8309,6 @@ wlanoidRssiMonitor(IN struct ADAPTER *prAdapter,
 	}
 
 	kalMemZero(&rRssi, sizeof(struct PARAM_RSSI_MONITOR_T));
-
-	orig_max_rssi_value = rRssi.max_rssi_value;
-	orig_min_rssi_value = rRssi.min_rssi_value;
-
 	kalMemCopy(&rRssi, pvQueryBuffer,
 		   sizeof(struct PARAM_RSSI_MONITOR_T));
 
@@ -8323,6 +8318,7 @@ wlanoidRssiMonitor(IN struct ADAPTER *prAdapter,
 		DBGLOG(OID, TRACE,
 			"Set RSSI monitor when disconnected, enable=%d\n",
 			rRssi.enable);
+		wlanResetRssiMonitorState(prAdapter);
 		if (rRssi.enable)
 			return WLAN_STATUS_ADAPTER_NOT_READY;
 		rStatus1 = WLAN_STATUS_ADAPTER_NOT_READY;
@@ -8333,16 +8329,23 @@ wlanoidRssiMonitor(IN struct ADAPTER *prAdapter,
 		rRssi.min_rssi_value = 0;
 	}
 
-	DBGLOG(OID, TRACE,
-	       "enable=%d, max_rssi_value=%d, min_rssi_value=%d, orig_max_rssi_value=%d, orig_min_rssi_value=%d\n",
-	       rRssi.enable, rRssi.max_rssi_value, rRssi.min_rssi_value,
-	       orig_max_rssi_value, orig_min_rssi_value);
+	if (rStatus1 == WLAN_STATUS_SUCCESS) {
+		prAdapter->fgRssiMonitorEnabled = rRssi.enable ? TRUE : FALSE;
+		prAdapter->cRssiMonitorMin = rRssi.min_rssi_value;
+		prAdapter->cRssiMonitorMax = rRssi.max_rssi_value;
+		if (prAdapter->prGlueInfo)
+			fgSuspend = READ_ONCE(
+				prAdapter->prGlueInfo->fgIsInSuspendMode);
+		wlanBuildRssiMonitorCmd(prAdapter, fgSuspend, &rEff);
+	} else {
+		kalMemZero(&rEff, sizeof(rEff));
+	}
 
-	/*
-	 * If status == WLAN_STATUS_ADAPTER_NOT_READY
-	 * driver needs to info FW to stop mointor but set oid flag to false
-	 * to prevent from multiple complete
-	 */
+	DBGLOG(OID, TRACE,
+	       "enable=%d, req=[%d,%d], eff=[%d,%d], suspend=%u\n",
+	       rEff.enable, rRssi.min_rssi_value, rRssi.max_rssi_value,
+	       rEff.min_rssi_value, rEff.max_rssi_value, fgSuspend);
+
 	rStatus2 = wlanSendSetQueryCmd(prAdapter,
 				   CMD_ID_RSSI_MONITOR,
 				   TRUE,
@@ -8351,7 +8354,14 @@ wlanoidRssiMonitor(IN struct ADAPTER *prAdapter,
 				   nicCmdEventSetCommon,
 				   nicOidCmdTimeoutCommon,
 				   sizeof(struct PARAM_RSSI_MONITOR_T),
-				   (uint8_t *)&rRssi, NULL, 0);
+				   (uint8_t *)&rEff, NULL, 0);
+
+	if (rStatus1 == WLAN_STATUS_SUCCESS &&
+	    rStatus2 != WLAN_STATUS_FAILURE) {
+		prAdapter->fgRssiMonitorApplied = rEff.enable;
+		prAdapter->cRssiMonitorAppliedMin = rEff.min_rssi_value;
+		prAdapter->cRssiMonitorAppliedMax = rEff.max_rssi_value;
+	}
 
 	return (rStatus1 == WLAN_STATUS_ADAPTER_NOT_READY) ?
 		rStatus1 : rStatus2;
@@ -13999,6 +14009,9 @@ wlanoidNotifyFwSuspend(
 				kalPerMonStart(prAdapter->prGlueInfo);
 		}
 	}
+
+	if (prReq->ucBssIndex == AIS_DEFAULT_INDEX)
+		wlanSyncRssiMonitor(prAdapter, fgSuspend);
 
 	wlanBuildSuspendModeCmd(prAdapter, prReq->ucBssIndex,
 				fgSuspend, &rSuspendCmd);

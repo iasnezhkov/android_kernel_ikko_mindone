@@ -1976,6 +1976,12 @@ struct ADAPTER {
 	uint32_t u4QmRxBaMissTimeout;
 	u_int8_t fgSuspendTrafficActive;
 	uint8_t ucSuspendIdleTicks;
+	u_int8_t fgRssiMonitorEnabled;
+	int8_t cRssiMonitorMin;
+	int8_t cRssiMonitorMax;
+	u_int8_t fgRssiMonitorApplied;
+	int8_t cRssiMonitorAppliedMin;
+	int8_t cRssiMonitorAppliedMax;
 
 #if CFG_SUPPORT_LOWLATENCY_MODE
 	u_int8_t fgEnLowLatencyMode;

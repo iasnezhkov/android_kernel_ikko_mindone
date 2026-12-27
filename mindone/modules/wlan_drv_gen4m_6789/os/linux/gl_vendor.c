@@ -1679,17 +1679,27 @@ int mtk_cfg80211_vendor_set_rssi_monitoring(
 	for (i = WIFI_ATTRIBUTE_RSSI_MONITOR_INVALID + 1;
 	     i < WIFI_ATTRIBUTE_RSSI_MONITOR_ATTRIBUTE_MAX; i++) {
 		if (attr[i]) {
+			int32_t i4Val;
+
 			switch (i) {
 			case WIFI_ATTRIBUTE_RSSI_MONITOR_MAX_RSSI:
-				rRSSIMonitor.max_rssi_value =
-					nla_get_u32(attr[i]);
+				i4Val = (int32_t)nla_get_u32(attr[i]);
+				if (i4Val > 127)
+					i4Val = 127;
+				else if (i4Val < -128)
+					i4Val = -128;
+				rRSSIMonitor.max_rssi_value = (int8_t)i4Val;
 				break;
 			case WIFI_ATTRIBUTE_RSSI_MONITOR_MIN_RSSI:
-				rRSSIMonitor.min_rssi_value
-					= nla_get_u32(attr[i]);
+				i4Val = (int32_t)nla_get_u32(attr[i]);
+				if (i4Val > 127)
+					i4Val = 127;
+				else if (i4Val < -128)
+					i4Val = -128;
+				rRSSIMonitor.min_rssi_value = (int8_t)i4Val;
 				break;
 			case WIFI_ATTRIBUTE_RSSI_MONITOR_START:
-				rRSSIMonitor.enable = nla_get_u32(attr[i]);
+				rRSSIMonitor.enable = nla_get_u32(attr[i]) != 0;
 				break;
 			}
 		}

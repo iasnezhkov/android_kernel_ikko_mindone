@@ -4718,6 +4718,8 @@ void aisFsmDisconnect(IN struct ADAPTER *prAdapter,
 	/* 4 <4> Change Media State immediately. */
 	if (prAisBssInfo->ucReasonOfDisconnect !=
 	    DISCONNECT_REASON_CODE_REASSOCIATION) {
+		if (prAisBssInfo->ucBssIndex == AIS_DEFAULT_INDEX)
+			wlanResetRssiMonitorState(prAdapter);
 		aisChangeMediaState(prAisBssInfo,
 			MEDIA_STATE_DISCONNECTED);
 

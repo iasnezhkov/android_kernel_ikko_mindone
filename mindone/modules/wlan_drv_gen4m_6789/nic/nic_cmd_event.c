@@ -4374,6 +4374,9 @@ void nicEventRssiMonitor(IN struct ADAPTER *prAdapter,
 		return;
 
 	kalMemCopy(&rssi, prEvent->aucBuffer, sizeof(int32_t));
+	if (rssi >= WLAN_RSSI_VALID_MIN && rssi <= WLAN_RSSI_VALID_MAX)
+		prAdapter->rLinkQuality.rLq[AIS_DEFAULT_INDEX].cRssi =
+			(int8_t)rssi;
 	DBGLOG(RX, TRACE, "EVENT_ID_RSSI_MONITOR value=%d\n", rssi);
 	dev = wlanGetNetDev(prAdapter->prGlueInfo,
 			AIS_DEFAULT_INDEX);

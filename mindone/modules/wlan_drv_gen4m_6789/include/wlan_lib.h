@@ -1809,12 +1809,25 @@ uint32_t wlanAccessRegisterStatus(IN struct ADAPTER
 uint32_t wlanSetChipEcoInfo(IN struct ADAPTER *prAdapter);
 
 #define WLAN_SUSPEND_IDLE_TICKS 3
+#define WLAN_SUSPEND_RSSI_HYST_DB 4
+#define WLAN_RSSI_VALID_MIN (-120)
+#define WLAN_RSSI_VALID_MAX (-1)
 
 struct CMD_SUSPEND_MODE_SETTING;
 
 void wlanBuildSuspendModeCmd(struct ADAPTER *prAdapter,
 			     uint8_t ucBssIndex, u_int8_t fgSuspend,
 			     struct CMD_SUSPEND_MODE_SETTING *prSuspendCmd);
+
+struct PARAM_RSSI_MONITOR_T;
+
+void wlanBuildRssiMonitorCmd(struct ADAPTER *prAdapter,
+			     u_int8_t fgSuspend,
+			     struct PARAM_RSSI_MONITOR_T *prOut);
+
+void wlanSyncRssiMonitor(struct ADAPTER *prAdapter, u_int8_t fgSuspend);
+
+void wlanResetRssiMonitorState(struct ADAPTER *prAdapter);
 
 void wlanNotifyFwSuspend(struct GLUE_INFO *prGlueInfo,
 			 struct net_device *prDev, u_int8_t fgSuspend);
