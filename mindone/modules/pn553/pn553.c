@@ -308,6 +308,7 @@ static int nfc_power(struct nfc_dev *nfc, unsigned long arg)
 	case NFC_FW_DWL_HIGH:
 		nfc_set_dwl(nfc, true);
 		break;
+	case NFC_ISO_RESET:
 	case NFC_VEN_FORCED_HARD_RESET:
 		nfc_disable_irq(nfc);
 		nfc_set_ven(nfc, false);

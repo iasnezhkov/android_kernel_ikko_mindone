@@ -110,7 +110,9 @@ struct bt_dbg_st {
 
 struct pm_qos_ctrl {
 	struct semaphore sem;
+	spinlock_t lock;
 	struct workqueue_struct *task;
+	struct work_struct hold_work;
 	struct delayed_work work;
 	u_int8_t is_hold;
 };

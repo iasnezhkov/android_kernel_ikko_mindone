@@ -236,16 +236,22 @@ ssize_t tee_supp_write(struct file *filp, const char __user *buffer,
 		} else {
 			struct tee_shm *shm;
 			struct vm_area_struct *vma;
+			unsigned long addr = (unsigned long)buffer;
+			phys_addr_t paddr = 0;
+			bool valid = false;
 
 			mmap_read_lock(current->mm);
-			vma = find_vma(current->mm, (unsigned long) buffer);
-			shm = vma ? vma->vm_private_data : NULL;
+			vma = find_vma(current->mm, addr);
+			if (vma && vma->vm_start <= addr &&
+			    vma->vm_ops == &tee_static_shm_vm_ops &&
+			    vma->vm_private_data) {
+				shm = vma->vm_private_data;
+				paddr = shm->resv.paddr;
+				valid = true;
+			}
 			mmap_read_unlock(current->mm);
 
-			if (vma == NULL)
-				continue;
-
-			if (shm == NULL) {
+			if (!valid) {
 				pr_err(
 						"Invalid vma->vm_private_data [%s:%d:%d]\n",
 						current->comm,
@@ -261,8 +267,7 @@ ssize_t tee_supp_write(struct file *filp, const char __user *buffer,
 			}
 
 			rpc->commFromUser.cmds[i].buffer =
-				(void *) (unsigned long)
-				shm->resv.paddr;
+				(void *) (unsigned long) paddr;
 		}
 	}
 

@@ -271,14 +271,12 @@ int tee_log_open(struct inode *inode, struct file *file)
 	static const char ulog_flag_begin[] =
 		"------ beginning of tee\n";
 
-	ulog = kmalloc(
-			sizeof(struct ulog),
-			GFP_KERNEL);
-	if (ulog == NULL)
-		return -ENOMEM;
-
 	if (klog.log_ctl == NULL)
 		return -EIO;
+
+	ulog = kzalloc(sizeof(struct ulog), GFP_KERNEL);
+	if (ulog == NULL)
+		return -ENOMEM;
 
 	ulog->tmpbuf = ulog_flag_begin;
 	ulog->klog = &klog;

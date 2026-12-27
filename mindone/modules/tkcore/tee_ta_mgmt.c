@@ -25,6 +25,10 @@
 #include "tee_shm.h"
 #include "tee_supp_com.h"
 
+#include <linux/overflow.h>
+
+#define TEE_TA_MAX_SIZE (16U * 1024U * 1024U)
+
 struct completion event_inst_ta;
 static struct mutex mutex_inst_ta;
 
@@ -57,7 +61,7 @@ int tee_install_sp_ta(struct tee_context *ctx,
 		return -EINVAL;
 	}
 
-	if (ta.ta_size < 4)
+	if (ta.ta_size < 8 || ta.ta_size > TEE_TA_MAX_SIZE)
 		return -EINVAL;
 
 	shm_in = tee_shm_alloc_from_rpc(tee, ta.ta_size, 0);
@@ -100,6 +104,7 @@ int tee_install_sp_ta(struct tee_context *ctx,
 		ret = request.res;
 
 	if (ret) {
+		mutex_unlock(&mutex_inst_ta);
 		pr_err(
 			"TA install command failed to start with %d\n", ret);
 		goto exit;
@@ -122,7 +127,7 @@ int tee_install_sp_ta(struct tee_context *ctx,
 	}
 
 	memcpy(&response_msg_len, (uint8_t *) shm_out->resv.kaddr + 4, 4);
-	if (ta.ta_size - 4 < response_msg_len) {
+	if (response_msg_len > ta.ta_size - 8) {
 		pr_err(
 			"unexpected response msg len: %u total_size: %u\n",
 			ta.ta_size, response_msg_len);
@@ -130,8 +135,7 @@ int tee_install_sp_ta(struct tee_context *ctx,
 		goto exit;
 	}
 
-	/* response_msg_len + sizeof(response_msg_len) + sizeof(TEE_Result */
-	response_len = response_msg_len + 4 + 4;
+	response_len = response_msg_len + 8;
 
 	ret = copy_to_user((void __user *) ta.ta_binary,
 			(void *) shm_out->resv.kaddr, response_len);
@@ -225,19 +229,21 @@ int tee_install_sys_ta(struct tee *tee, void __user *u_arg)
 	if (copy_from_user(&uuid, ta_inst_desc.uuid, sizeof(struct TEEC_UUID)))
 		return -EFAULT;
 
-	if (ta_inst_desc.ta_buf_size == 0)
+	if (ta_inst_desc.ta_buf_size == 0 ||
+	    ta_inst_desc.ta_buf_size > TEE_TA_MAX_SIZE)
 		return -EINVAL;
 
-	/* check for integer overflow */
-	if (sizeof(struct TEEC_UUID) + sizeof(uint32_t) >
-			sizeof(struct TEEC_UUID) + sizeof(uint32_t) +
-			ta_inst_desc.ta_buf_size) {
-		return -ENOMEM;
-	}
+	{
+		size_t total_size;
 
-	shm = tee_shm_alloc_from_rpc(tee, sizeof(struct TEEC_UUID) +
-		sizeof(uint32_t) + ta_inst_desc.ta_buf_size,
-		TEEC_MEM_NONSECURE);
+		if (check_add_overflow(sizeof(struct TEEC_UUID) + sizeof(uint32_t),
+				       (size_t)ta_inst_desc.ta_buf_size,
+				       &total_size))
+			return -ENOMEM;
+
+		shm = tee_shm_alloc_from_rpc(tee, total_size,
+			TEEC_MEM_NONSECURE);
+	}
 
 	if (shm == NULL)
 		return -ENOMEM;

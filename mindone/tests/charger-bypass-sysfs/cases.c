@@ -19,7 +19,12 @@ struct class {};
 struct class_attribute {};
 struct charger_device { int id; };
 struct power_supply { void *drvdata; };
+struct mutex { int locked; };
+static void mutex_lock(struct mutex *m) { assert(!m->locked); m->locked = 1; }
+static void mutex_unlock(struct mutex *m) { assert(m->locked); m->locked = 0; }
+
 struct mtk_charger {
+	struct mutex charger_lock;
 	bool cmd_discharging;
 	int chr_type;
 	struct charger_device *chg1_dev;
@@ -186,6 +191,7 @@ int main(void)
 	assert(g_chg1_en_calls == 2);
 	assert(g_wake_calls == 3 && g_changed_calls == 3);
 	assert(g_refcount == 0);
+	assert(!info.charger_lock.locked);
 
 	return 0;
 }

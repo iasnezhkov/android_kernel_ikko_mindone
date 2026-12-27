@@ -499,15 +499,18 @@ static void mddp_f_out_nf_ipv6(struct sk_buff *skb, struct mddp_f_cb *cb)
 		}
 		break;
 	case IPPROTO_UDP:
+		if (mddp_connection_base_activated_s)
+			break;
 		udp = (struct udpheader *) (skb_network_header(skb) + sizeof(struct ip6header));
 
 		ipv6_addr_copy(&(t.saddr), (struct in6_addr *)&(ip6->saddr));
 		ipv6_addr_copy(&(t.daddr), (struct in6_addr *)&(ip6->daddr));
 		t.proto = ip6->nexthdr;
 		t.in.udp.port = udp->uh_sport;
-		t.out.udp.port = udp->uh_sport;
+		t.out.udp.port = udp->uh_dport;
 
-		if (udp->uh_sport != 67 && udp->uh_sport != 68) {
+		if (udp->uh_sport != htons(546) && udp->uh_sport != htons(547) &&
+		    udp->uh_dport != htons(546) && udp->uh_dport != htons(547)) {
 
 			MDDP_F_ROUTER_TUPLE_LOCK(&mddp_f_router_tuple_lock, flag);
 			found_router_tuple =

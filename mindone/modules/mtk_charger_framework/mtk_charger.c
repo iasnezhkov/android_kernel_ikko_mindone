@@ -1972,6 +1972,7 @@ static ssize_t store_cmd_charge_disable(const struct class *class,
 		return -ENODEV;
 	}
 
+	mutex_lock(&info->charger_lock);
 	info->cmd_discharging = (reg == 1);
 
 	if (info->chr_type != POWER_SUPPLY_TYPE_UNKNOWN) {
@@ -1987,6 +1988,7 @@ static ssize_t store_cmd_charge_disable(const struct class *class,
 			charger_dev_do_event(info->chg1_dev, EVENT_RECHARGE, 0);
 		}
 	}
+	mutex_unlock(&info->charger_lock);
 
 	_wake_up_charger(info);
 	power_supply_changed(chg_psy);

@@ -377,7 +377,7 @@ static void kpd_double_key_enable(void __iomem *kp_base, int en)
 {
 	u16 tmp;
 
-	tmp = *(u16*)KP_SEL;
+	tmp = readw(kp_base + KP_SEL);
 	if (en)
 		writew((u16)(tmp | KPD_DOUBLE_KEY_MASK), kp_base + KP_SEL);
 	else
@@ -564,6 +564,10 @@ static int kpd_pdrv_probe(struct platform_device *pdev)
 			__set_bit(keypad->hw_init_map[i],
 				keypad->input_dev->keybit);
 	}
+	__set_bit(KEY_F2, keypad->input_dev->keybit);
+	__set_bit(KEY_F3, keypad->input_dev->keybit);
+	if (touch_key_enable)
+		__set_bit(KEY_F4, keypad->input_dev->keybit);
 
 	if (keypad->use_extend_type)
 		kpd_double_key_enable(keypad->base, 1);

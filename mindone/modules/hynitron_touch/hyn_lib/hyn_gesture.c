@@ -35,17 +35,26 @@ static ssize_t hyn_gesture_show(struct device *dev, struct device_attribute *att
 
 static ssize_t hyn_gesture_store(struct device *dev, struct device_attribute *attr, const char *buf, size_t count)
 {
+	unsigned int val;
+
 	HYN_ENTER();
+	if (!count)
+		return -EINVAL;
+	if (count == 1 && (buf[0] == 0 || buf[0] == 1)) {
+		val = buf[0];
+	} else if (kstrtouint(buf, 10, &val) || val > 1) {
+		return -EINVAL;
+	}
 	mutex_lock(&gesture_data->mutex_fs);
-    if (buf[0]==1){
-        HYN_INFO("[GESTURE]enable gesture");
-        gesture_data->gesture_is_enable = ENABLE;
-    }else if (buf[0]==0){
-        HYN_INFO("[GESTURE]disable gesture");
-        gesture_data->gesture_is_enable = DISABLE;
-    }
-    mutex_unlock(&gesture_data->mutex_fs);
-    return count;
+	if (val) {
+		HYN_INFO("[GESTURE]enable gesture");
+		gesture_data->gesture_is_enable = ENABLE;
+	} else {
+		HYN_INFO("[GESTURE]disable gesture");
+		gesture_data->gesture_is_enable = DISABLE;
+	}
+	mutex_unlock(&gesture_data->mutex_fs);
+	return count;
 }
 
 static DEVICE_ATTR (hyn_gesture_mode, S_IRUGO|S_IWUSR, hyn_gesture_show, hyn_gesture_store);

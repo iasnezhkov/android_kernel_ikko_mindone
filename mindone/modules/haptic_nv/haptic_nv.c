@@ -1502,8 +1502,10 @@ static ssize_t duration_store(struct device *dev, struct device_attribute *attr,
 	if (val <= 0)
 		return count;
 
+	mutex_lock(&aw_haptic->lock);
 	aw_haptic->duration = val;
-	aw_info("duration=%d", aw_haptic->duration);
+	mutex_unlock(&aw_haptic->lock);
+	aw_info("duration=%d", val);
 
 	return count;
 }

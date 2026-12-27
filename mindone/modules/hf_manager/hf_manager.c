@@ -1568,31 +1568,6 @@ static unsigned int hf_manager_poll(struct file *filp,
 	return mask;
 }
 
-/*awinic bob add start*/
-void *aw_memdup_user(const void __user *src, size_t len)
-{
-	void *p = NULL;
-
-	/*
-	 * Always use GFP_KERNEL, since copy_from_user() can sleep and
-	 * cause pagefault, which makes it pointless to use GFP_NOFS
-	 * or GFP_ATOMIC.
-	 */
-	p = vzalloc(len);
-	if (!p) {
-		pr_err("sar vzalloc err!");
-		return p;
-	}
-
-	if (copy_from_user(p, src, len)) {
-		pr_err("sar copy_from_user src err!");
-		vfree(p);
-	}
-
-	return p;
-}
-/*awinic bob add end*/
-
 static long hf_manager_ioctl(struct file *filp,
 			unsigned int cmd, unsigned long arg)
 {
@@ -1605,40 +1580,16 @@ static long hf_manager_ioctl(struct file *filp,
 	struct custom_cmd *cust_cmd = NULL;
 	struct hf_device *device = NULL;
 
-	/*awinic bob add start*/
-	struct SAR_SENSOR_DATA aw_sar_sensor_data;
-	struct aw_i2c_data *i2c_data;
-	unsigned char __user **data_ptrs;
-	int i = 0;
-//	int err = 0;
-	int j = 0;
-	uint8_t buf[50] = { 0 };
-	//uint32_t *awinic_data = NULL;
-	
-	//if (awinic_debug_g_val() != NULL) {
-	//	awinic_data = awinic_debug_g_val();
-	//}
-	
-	/*awinic bob add end*/
-
 	memset(&packet, 0, sizeof(packet));
 
-	/*awinic bob add start*/
-	if (cmd != HF_AW_MANAGER_REQUEST_READ_STATUS) {
-		if (size != sizeof(struct ioctl_packet))
-			return -EINVAL;
+	if (cmd == HF_AW_MANAGER_REQUEST_READ_STATUS)
+		return -EOPNOTSUPP;
 
-		if (copy_from_user(&packet, ubuf, sizeof(packet)))
-			return -EFAULT;
-	}
-	/*
 	if (size != sizeof(struct ioctl_packet))
 		return -EINVAL;
 
 	if (copy_from_user(&packet, ubuf, sizeof(packet)))
 		return -EFAULT;
-	*/
-	/*awinic bob add end*/
 	sensor_type = packet.sensor_type;
 	if (unlikely(sensor_type >= SENSOR_TYPE_SENSOR_MAX))
 		return -EINVAL;
@@ -1699,123 +1650,6 @@ static long hf_manager_ioctl(struct file *filp,
 		if (copy_to_user(ubuf, &packet, sizeof(packet)))
 			return -EFAULT;
 		break;
-	/*awinic bob add start*/
-	case HF_AW_MANAGER_REQUEST_READ_STATUS:
-		pr_info("sar HF_AW_MANAGER_REQUEST_READ_STATUS enter\n");
-		if (copy_from_user(&aw_sar_sensor_data,
-				(struct SAR_SENSOR_DATA __user *)arg,
-				sizeof(aw_sar_sensor_data))) {
-			pr_err("sar copy_from_user err!\n");
-			return -EFAULT;
-		}
-		pr_debug("sar data num: %d\n", aw_sar_sensor_data.num);
-
-		i2c_data = (struct aw_i2c_data *)aw_memdup_user(aw_sar_sensor_data.data,
-				aw_sar_sensor_data.num * sizeof(struct aw_i2c_data));
-		if (i2c_data == NULL) {
-			pr_err("sar aw_memdup_user err!\n");
-			return -1;
-		}
-
-		data_ptrs = vzalloc(aw_sar_sensor_data.num * sizeof(u8 __user *));
-		if (data_ptrs == NULL) {
-			pr_err("sar vzalloc err\n");
-			vfree(i2c_data);
-			return -1;
-		}
-
-		for (i = 0; i < aw_sar_sensor_data.num; i++) {
-			if (i2c_data[i].len > 256) {
-				pr_err("sar i2c_data[i].len > 256 err!\n");
-				goto free_cfg_data_hanld;
-			}
-
-			data_ptrs[i] = (unsigned char __user *)i2c_data[i].buf;
-			i2c_data[i].buf = aw_memdup_user(data_ptrs[i], i2c_data[i].len);
-			if (i2c_data[i].buf == NULL) {
-				goto free_cfg_data_hanld;
-				break;
-			}
-		}
-
-		if (aw_sar_sensor_data.num == 1) {
-			/*struct hf_manager *manager = NULL;
-			struct hf_core *core = client->core;
-			mutex_lock(&core->manager_lock);
-			manager = hf_manager_find_manager(core, SENSOR_TYPE_SAR);
-			if (!manager) {
-				mutex_unlock(&core->manager_lock);
-				goto free_cfg_data_hanld;
-			}
-			device = manager->hf_dev;
-			err = hf_manager_device_config_cali(device,
-				SENSOR_TYPE_SAR, &i2c_data[0].buf[0], i2c_data[0].len);
-			mutex_unlock(&core->manager_lock);*/
-			struct hf_manager_cmd manager_cmd;
-
-			manager_cmd.sensor_type = SENSOR_TYPE_SAR;
-			manager_cmd.action = HF_MANAGER_SENSOR_CONFIG_CALI;
-			manager_cmd.length = i2c_data[0].len;
-			memcpy(manager_cmd.data, &i2c_data[0].buf[0], i2c_data[0].len);
-			
-			hf_manager_drive_device(client, &manager_cmd);
-		} else if (aw_sar_sensor_data.num == 2) {
-			/*struct hf_manager *manager = NULL;
-			struct hf_core *core = client->core;
-			mutex_lock(&core->manager_lock);
-			manager = hf_manager_find_manager(core, SENSOR_TYPE_SAR);
-			if (!manager) {
-				mutex_unlock(&core->manager_lock);
-				goto free_cfg_data_hanld;
-			}
-			device = manager->hf_dev;
-			err = hf_manager_device_config_cali(device,
-				SENSOR_TYPE_SAR, &i2c_data[0].buf[0], i2c_data[0].len);
-			pr_debug("sar error:%d\n", err);
-			
-			hf_manager_drive_device(struct hf_client *client,
-					struct hf_manager_cmd *cmd)
-			mutex_unlock(&core->manager_lock);*/
-			struct hf_manager_cmd manager_cmd;
-			int32_t ret = 0;
-
-			manager_cmd.sensor_type = SENSOR_TYPE_SAR;
-			manager_cmd.action = HF_MANAGER_SENSOR_CONFIG_CALI;
-			manager_cmd.length = i2c_data[0].len;
-			memcpy(manager_cmd.data, &i2c_data[0].buf[0], i2c_data[0].len);
-			
-			ret = hf_manager_drive_device(client, &manager_cmd);
-			pr_info("sar ret = %d, len = %d\n", ret, i2c_data[0].len);
-
-			for (i = 0; i < 1000; i++) {
-				if (awinic_debug_data[0] == 0xff) {
-					awinic_debug_data[0] = 0;
-					break;
-				}
-				usleep_range(1000, 2000);
-			}
-			pr_err("sar awinic_debug_data[0]:0x%x awinic_debug_data[1]:0x%x awinic_debug_data[2]:0x%x",
-				awinic_debug_data[0], awinic_debug_data[1], awinic_debug_data[2]);
-			snprintf(buf, 50, "0x%02x 0x%02x 0x%02x 0x%02x ",
-								(awinic_debug_data[1] >> 8) & 0xff,
-								(awinic_debug_data[1] >> 0) & 0xff,
-								(awinic_debug_data[2] >> 8) & 0xff,
-								(awinic_debug_data[2] >> 0) & 0xff);
-			pr_debug("sar %s", buf);
-			if (copy_to_user(data_ptrs[1], buf, strlen(buf) + 1)) {
-				pr_err("sar copy_to_user err");
-			}
-		}
-free_cfg_data_hanld:
-		for (j = 0; j < aw_sar_sensor_data.num; j++) {
-			if (i2c_data[j].buf != NULL) {
-				vfree(i2c_data[j].buf);
-			}
-		}
-		vfree(data_ptrs);
-		vfree(i2c_data);
-		return 0;
-/*awinic bob add end*/
 	default:
 		pr_err("Unknown command %u\n", cmd);
 		return -EINVAL;

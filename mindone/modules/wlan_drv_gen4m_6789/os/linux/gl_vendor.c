@@ -304,25 +304,57 @@ int mtk_cfg80211_vendor_get_channel_list(struct wiphy *wiphy,
 	kalMemZero(aucChannelList,
 		sizeof(struct RF_CHANNEL_INFO)*MAX_CHN_NUM);
 
+	ucNumOfChannel = 0;
 	switch (band) {
-	case 1: /* 2.4G band */
+	case 1:
 		rlmDomainGetChnlList(prGlueInfo->prAdapter, BAND_2G4, TRUE,
 			MAX_CHN_NUM, &ucNumOfChannel, aucChannelList);
 		break;
-	case 2: /* 5G band without DFS channels */
+	case 2:
 		rlmDomainGetChnlList(prGlueInfo->prAdapter, BAND_5G, TRUE,
 			MAX_CHN_NUM, &ucNumOfChannel, aucChannelList);
 		break;
 #if (CFG_SUPPORT_WIFI_6G == 1)
-	case 3: /* 6G band */
+	case 3:
 		rlmDomainGetChnlList(prGlueInfo->prAdapter, BAND_6G, TRUE,
 			MAX_CHN_NUM, &ucNumOfChannel, aucChannelList);
-	break;
+		break;
+#else
+	case 3: {
+		uint8_t ucNum5G = 0;
+
+		rlmDomainGetChnlList(prGlueInfo->prAdapter, BAND_2G4, TRUE,
+			MAX_CHN_NUM, &ucNumOfChannel, aucChannelList);
+		if (ucNumOfChannel < MAX_CHN_NUM) {
+			rlmDomainGetChnlList(prGlueInfo->prAdapter, BAND_5G, TRUE,
+				MAX_CHN_NUM - ucNumOfChannel, &ucNum5G,
+				&aucChannelList[ucNumOfChannel]);
+			ucNumOfChannel += ucNum5G;
+		}
+		break;
+	}
 #endif
-	case 4: /* 5G band DFS channels only */
+	case 4:
 		rlmDomainGetDfsChnls(prGlueInfo->prAdapter, MAX_CHN_NUM,
 			&ucNumOfChannel, aucChannelList);
 		break;
+	case 6:
+		rlmDomainGetChnlList(prGlueInfo->prAdapter, BAND_5G, FALSE,
+			MAX_CHN_NUM, &ucNumOfChannel, aucChannelList);
+		break;
+	case 7: {
+		uint8_t ucNum5G = 0;
+
+		rlmDomainGetChnlList(prGlueInfo->prAdapter, BAND_2G4, TRUE,
+			MAX_CHN_NUM, &ucNumOfChannel, aucChannelList);
+		if (ucNumOfChannel < MAX_CHN_NUM) {
+			rlmDomainGetChnlList(prGlueInfo->prAdapter, BAND_5G, FALSE,
+				MAX_CHN_NUM - ucNumOfChannel, &ucNum5G,
+				&aucChannelList[ucNumOfChannel]);
+			ucNumOfChannel += ucNum5G;
+		}
+		break;
+	}
 	default:
 		ucNumOfChannel = 0;
 		break;

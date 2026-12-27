@@ -307,12 +307,41 @@ static int priv_driver_set_p2p_ps(struct net_device *prNetDev,
 	prAdapter = prGlueInfo->prAdapter;
 
 	wlanCfgParseArgument(pcCommand, &i4Argc, apcArgv);
-	if (i4Argc <= 2)
+	if (i4Argc == 4) {
+		uint8_t ucNetRoleIdx = 0;
+		int32_t i4LegacyPs = -1;
+		int32_t i4OppPs = -1;
+		int32_t i4CtWindow = -1;
+
+		if (mtk_Netdev_To_RoleIdx(prGlueInfo, prNetDev, &ucNetRoleIdx) != 0)
+			return -EINVAL;
+		if (kalkStrtos32(apcArgv[1], 0, &i4LegacyPs))
+			return -EINVAL;
+		if (kalkStrtos32(apcArgv[2], 0, &i4OppPs))
+			return -EINVAL;
+		if (kalkStrtos32(apcArgv[3], 0, &i4CtWindow))
+			return -EINVAL;
+		(void)i4LegacyPs;
+		ucRoleIdx = ucNetRoleIdx;
+		if (i4OppPs == 0) {
+			u4CTwindowMs = 0;
+		} else if (i4OppPs < 0 && i4CtWindow < 0) {
+			return 0;
+		} else if (i4CtWindow <= 0 || i4CtWindow > 127) {
+			return -EINVAL;
+		} else {
+			u4CTwindowMs = (uint32_t)i4CtWindow;
+		}
+	} else if (i4Argc == 3) {
+		if (kalkStrtou32(apcArgv[1], 0, &ucRoleIdx))
+			return -EINVAL;
+		if (kalkStrtou32(apcArgv[2], 0, &u4CTwindowMs))
+			return -EINVAL;
+		if (u4CTwindowMs > 127)
+			return -EINVAL;
+	} else {
 		return -EINVAL;
-	if (kalkStrtou32(apcArgv[1], 0, &ucRoleIdx))
-		return -EINVAL;
-	if (kalkStrtou32(apcArgv[2], 0, &u4CTwindowMs))
-		return -EINVAL;
+	}
 	if (ucRoleIdx >= BSS_P2P_NUM)
 		return -EINVAL;
 	if (p2pFuncRoleToBssIdx(prAdapter, ucRoleIdx, &ucBssIdx) != WLAN_STATUS_SUCCESS)
@@ -358,6 +387,7 @@ static int priv_driver_set_p2p_noa(struct net_device *prNetDev,
 	uint32_t u4NoaCount = 0;
 	uint32_t u4NoaIntervalMs = 0;
 	uint32_t u4NoaDurationMs = 0;
+	bool fgWpaNoaFmt = false;
 
 	(void)i4TotalLen;
 	if (GLUE_CHK_PR2(prNetDev, pcCommand) == FALSE)
@@ -368,16 +398,33 @@ static int priv_driver_set_p2p_noa(struct net_device *prNetDev,
 	prAdapter = prGlueInfo->prAdapter;
 
 	wlanCfgParseArgument(pcCommand, &i4Argc, apcArgv);
-	if (i4Argc <= 4)
+	if (i4Argc == 4) {
+		uint8_t ucNetRoleIdx = 0;
+		uint32_t u4NoaStartMs = 0;
+
+		if (mtk_Netdev_To_RoleIdx(prGlueInfo, prNetDev, &ucNetRoleIdx) != 0)
+			return -EINVAL;
+		if (kalkStrtou32(apcArgv[1], 0, &u4NoaCount))
+			return -EINVAL;
+		if (kalkStrtou32(apcArgv[2], 0, &u4NoaStartMs))
+			return -EINVAL;
+		if (kalkStrtou32(apcArgv[3], 0, &u4NoaDurationMs))
+			return -EINVAL;
+		(void)u4NoaStartMs;
+		ucRoleIdx = ucNetRoleIdx;
+		fgWpaNoaFmt = true;
+	} else if (i4Argc >= 5) {
+		if (kalkStrtou32(apcArgv[1], 0, &ucRoleIdx))
+			return -EINVAL;
+		if (kalkStrtou32(apcArgv[2], 0, &u4NoaCount))
+			return -EINVAL;
+		if (kalkStrtou32(apcArgv[3], 0, &u4NoaIntervalMs))
+			return -EINVAL;
+		if (kalkStrtou32(apcArgv[4], 0, &u4NoaDurationMs))
+			return -EINVAL;
+	} else {
 		return -EINVAL;
-	if (kalkStrtou32(apcArgv[1], 0, &ucRoleIdx))
-		return -EINVAL;
-	if (kalkStrtou32(apcArgv[2], 0, &u4NoaCount))
-		return -EINVAL;
-	if (kalkStrtou32(apcArgv[3], 0, &u4NoaIntervalMs))
-		return -EINVAL;
-	if (kalkStrtou32(apcArgv[4], 0, &u4NoaDurationMs))
-		return -EINVAL;
+	}
 	if (ucRoleIdx >= BSS_P2P_NUM)
 		return -EINVAL;
 	if (p2pFuncRoleToBssIdx(prAdapter, ucRoleIdx, &ucBssIdx) != WLAN_STATUS_SUCCESS)
@@ -388,6 +435,18 @@ static int priv_driver_set_p2p_noa(struct net_device *prNetDev,
 	prBssInfo = prAdapter->aprBssInfo[ucBssIdx];
 	if (!prBssInfo || !prBssInfo->fgIsInUse || prBssInfo->eIftype != IFTYPE_P2P_GO)
 		return -EINVAL;
+
+	if (fgWpaNoaFmt) {
+		if (u4NoaCount == 0) {
+			u4NoaIntervalMs = 0;
+			u4NoaDurationMs = 0;
+		} else {
+			u4NoaIntervalMs = prBssInfo->u2BeaconInterval ?
+					  prBssInfo->u2BeaconInterval : 100;
+			if (u4NoaDurationMs == 0 || u4NoaDurationMs >= u4NoaIntervalMs)
+				return -EINVAL;
+		}
+	}
 
 	prP2pSpecBssInfo = prAdapter->rWifiVar.prP2pSpecificBssInfo[ucRoleIdx];
 	if (!prP2pSpecBssInfo)

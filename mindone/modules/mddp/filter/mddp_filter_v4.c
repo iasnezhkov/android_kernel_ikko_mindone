@@ -556,7 +556,9 @@ static void mddp_f_out_nf_ipv4(struct sk_buff *skb, struct mddp_f_cb *cb)
 	}
 	fill_cb_info(nat_ip_conntrack, ip, cb, &t, tcp, udp);
 
-	if (ip->ip_p == IPPROTO_UDP && (cb->sport == 67 || cb->sport == 68)) {
+	if (ip->ip_p == IPPROTO_UDP &&
+	    (cb->sport == htons(67) || cb->sport == htons(68) ||
+	     cb->dport == htons(67) || cb->dport == htons(68))) {
 		MDDP_F_LOG(MDDP_LL_DEBUG,
 				"%s: Don't track DHCP packet, s_port[%d], skb[%p] is filtered out.\n",
 				__func__, cb->sport, skb);

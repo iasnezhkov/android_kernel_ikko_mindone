@@ -259,13 +259,12 @@ static int hyn_input_dev_init(struct hyn_ts_data *ts_data)
 			input_set_capability(input_dev, EV_KEY, dt->key_code[key_num]);
 #if HYN_MT_PROTOCOL_B_EN
     set_bit(BTN_TOOL_FINGER,input_dev->keybit);
-    //input_mt_init_slots(input_dev, dt->max_touch_num);
     input_mt_init_slots(input_dev, dt->max_touch_num, INPUT_MT_DIRECT);
 #else
     input_dev->keybit[BIT_WORD(BTN_TOUCH)] = BIT_MASK(BTN_TOUCH);
+	input_set_abs_params(input_dev, ABS_MT_TRACKING_ID, 0,  dt->max_touch_num, 0, 0);
 #endif
 
-	input_set_abs_params(input_dev, ABS_MT_TRACKING_ID, 0,  dt->max_touch_num, 0, 0); 
 	input_set_abs_params(input_dev, ABS_MT_POSITION_X, 0, dt->x_resolution,0, 0);
 	input_set_abs_params(input_dev, ABS_MT_POSITION_Y, 0, dt->y_resolution,0, 0);
 	input_set_abs_params(input_dev, ABS_MT_TOUCH_MAJOR, 0, 255, 0, 0);
@@ -283,9 +282,8 @@ static void release_all_finger(struct hyn_ts_data *ts_data)
 #if HYN_MT_PROTOCOL_B_EN
     {
     u8 i;
-	for(i=0; i< ts_data->plat_data.max_touch_num; i++) {	
+	for(i=0; i< ts_data->plat_data.max_touch_num; i++) {
 		input_mt_slot(ts_data->input_dev, i);
-		input_report_abs(ts_data->input_dev, ABS_MT_TRACKING_ID, -1);
 		input_mt_report_slot_state(ts_data->input_dev, MT_TOOL_FINGER, false);
 	}
 	input_report_key(ts_data->input_dev, BTN_TOUCH, 0);
@@ -310,7 +308,6 @@ static void touch_updata(u8 idx,u8 event)
         input_report_key(dev, BTN_TOUCH, 1);
         input_mt_slot(dev, rep_frame->pos_info[idx].pos_id);
         input_mt_report_slot_state(dev, MT_TOOL_FINGER, 1);
-        input_report_abs(dev, ABS_MT_TRACKING_ID, rep_frame->pos_info[idx].pos_id);
         input_report_abs(dev, ABS_MT_POSITION_X, rep_frame->pos_info[idx].pos_x);
         input_report_abs(dev, ABS_MT_POSITION_Y, rep_frame->pos_info[idx].pos_y);
         input_report_abs(dev, ABS_MT_TOUCH_MAJOR, zpress>>3);
@@ -319,7 +316,6 @@ static void touch_updata(u8 idx,u8 event)
     }
     else{
         input_mt_slot(dev, rep_frame->pos_info[idx].pos_id);
-        input_report_abs(dev, ABS_MT_TRACKING_ID, -1);
         input_mt_report_slot_state(dev, MT_TOOL_FINGER, 0);
     }
 #else
@@ -456,6 +452,12 @@ static void hyn_esdcheck_work(struct work_struct *work)
             mdelay(1);
             hyn_power_source_ctrl(1);
             hyn_fun->tp_rest();
+            if (hyn_data->prox_is_enable && hyn_fun->tp_prox_handle)
+                hyn_fun->tp_prox_handle(1);
+            mutex_lock(&hyn_data->mutex_report);
+            release_all_finger(hyn_data);
+            input_sync(hyn_data->input_dev);
+            mutex_unlock(&hyn_data->mutex_report);
         }
     }
     hyn_protocol_end(hyn_data);
@@ -727,13 +729,13 @@ static void hyn_suspend(struct device *dev)
     wake_lock(&hyn_data->tp_wakelock);
 #endif
     hyn_data->display_blanked = true;
+    mutex_lock(&hyn_data->mutex_report);
+    release_all_finger(hyn_data);
+    input_sync(hyn_data->input_dev);
+    mutex_unlock(&hyn_data->mutex_report);
     if (hyn_data->prox_is_enable == 1) {
         hyn_data->ic_kept_awake_for_prox = true;
         hyn_prox_set_irq_wake(hyn_data, true);
-        mutex_lock(&hyn_data->mutex_report);
-        release_all_finger(hyn_data);
-        input_sync(hyn_data->input_dev);
-        mutex_unlock(&hyn_data->mutex_report);
     } else {
         hyn_suspend_enter_sleep_locked(hyn_data);
     }
@@ -1012,6 +1014,14 @@ static int hyn_ts_probe_locked(struct spi_device *client)
         HYN_ERROR("hyn_input_dev_init failed");
         goto FREE_RESOURCE;
     }
+#if (HYN_GESTURE_EN)
+    ret = hyn_gesture_init(ts_data);
+    if(ret){
+        HYN_ERROR("gesture_init failed");
+        goto FREE_RESOURCE;
+    }
+    ts_data->gesture_registered = true;
+#endif
     ret = input_register_device(ts_data->input_dev);
     if(ret){
         HYN_ERROR("input_register_device failed");
@@ -1021,15 +1031,6 @@ static int hyn_ts_probe_locked(struct spi_device *client)
     ts_data->input_registered = true;
 #if (HYN_WAKE_LOCK_EN==1)
     wake_lock_init(&ts_data->tp_wakelock, WAKE_LOCK_SUSPEND, "suspend_tp_lock");
-#endif
-
-#if (HYN_GESTURE_EN)
-    ret = hyn_gesture_init(ts_data);
-    if(ret){
-        HYN_ERROR("gesture_init failed");
-        goto FREE_RESOURCE;
-    }
-    ts_data->gesture_registered = true;
 #endif
 
     ts_data->gpio_irq =  gpio_to_irq(ts_data->plat_data.irq_gpio);

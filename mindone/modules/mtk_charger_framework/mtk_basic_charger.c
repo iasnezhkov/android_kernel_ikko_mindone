@@ -507,26 +507,28 @@ static bool select_charging_current_limit(struct mtk_charger *info,
 	if (alg_pe != NULL) {
 		if (chg_alg_is_algo_ready(alg_pe) == ALG_RUNNING ||
 		    skip_legacy_algorithm(info, alg_pe)) {
-			if (battery_ntc >= 400) {
-				if (info->pre_battery_ntc >= 400 && battery_ntc >= 390)
-					battery_ntc = 430;
-				else if (pdata->charging_current_limit > 1500000 ||
-					pdata->charging_current_limit == -1)
-					info->setting.charging_current_limit1 = 1500000;
-			}
-			if (battery_ntc >= 430) {
-				if (info->pre_battery_ntc >= 430 && battery_ntc >= 420)
-					battery_ntc = 450;
-				else if (pdata->charging_current_limit > 1200000 ||
-					pdata->charging_current_limit == -1)
-					info->setting.charging_current_limit1 = 1200000;
-			}
-			if (battery_ntc >= 450) {
+			int eff_ntc = battery_ntc;
+
+			if (battery_ntc >= 450 ||
+			    (info->pre_battery_ntc >= 450 && battery_ntc >= 440)) {
+				eff_ntc = 450;
 				if (pdata->charging_current_limit > 1000000 ||
 					pdata->charging_current_limit == -1)
 					info->setting.charging_current_limit1 = 1000000;
+			} else if (battery_ntc >= 430 ||
+				   (info->pre_battery_ntc >= 430 && battery_ntc >= 420)) {
+				eff_ntc = 430;
+				if (pdata->charging_current_limit > 1200000 ||
+					pdata->charging_current_limit == -1)
+					info->setting.charging_current_limit1 = 1200000;
+			} else if (battery_ntc >= 400 ||
+				   (info->pre_battery_ntc >= 400 && battery_ntc >= 390)) {
+				eff_ntc = 400;
+				if (pdata->charging_current_limit > 1500000 ||
+					pdata->charging_current_limit == -1)
+					info->setting.charging_current_limit1 = 1500000;
 			}
-			info->pre_battery_ntc = battery_ntc;
+			info->pre_battery_ntc = eff_ntc;
 		}
 		pr_debug("%s:battery ntc: %d,limit input current:%d\n", __func__,battery_ntc,info->setting.input_current_limit1);
 	}

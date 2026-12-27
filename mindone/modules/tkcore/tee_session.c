@@ -21,15 +21,17 @@
 #include <linux/uaccess.h>
 #include <linux/anon_inodes.h>
 #include <linux/fs.h>
+#include <linux/overflow.h>
 
 #include "tee_shm.h"
 #include "tee_core_priv.h"
 
 static int _init_tee_cmd(struct tee_session *sess, struct tee_cmd_io *cmd_io,
-			 struct tee_cmd *cmd);
+			 struct tee_cmd *cmd, struct TEEC_Operation *op_out);
 static void _update_client_tee_cmd(struct tee_session *sess,
 				   struct tee_cmd_io *cmd_io,
-				   struct tee_cmd *cmd);
+				   struct tee_cmd *cmd,
+				   const struct TEEC_Operation *tmp_op);
 static void _release_tee_cmd(struct tee_session *sess, struct tee_cmd *cmd);
 
 /******************************************************************************/
@@ -93,6 +95,7 @@ static int tee_session_open_be(struct tee_session *sess,
 	int ret = -EINVAL;
 	struct tee *tee;
 	struct tee_cmd cmd;
+	struct TEEC_Operation op;
 
 	if (WARN_ON(!sess || !sess->ctx || !sess->ctx->tee))
 		return -EINVAL;
@@ -100,7 +103,7 @@ static int tee_session_open_be(struct tee_session *sess,
 	tee = sess->ctx->tee;
 
 	sess->sessid = 0;
-	ret = _init_tee_cmd(sess, cmd_io, &cmd);
+	ret = _init_tee_cmd(sess, cmd_io, &cmd, &op);
 	if (ret) {
 		pr_err_ratelimited(
 			"init tee command failed with 0x%08x\n",
@@ -110,7 +113,7 @@ static int tee_session_open_be(struct tee_session *sess,
 
 	ret = tee->ops->open(sess, &cmd);
 	if (ret == 0)
-		_update_client_tee_cmd(sess, cmd_io, &cmd);
+		_update_client_tee_cmd(sess, cmd_io, &cmd, &op);
 	else {
 		/* propagate the reason of the error */
 		cmd_io->origin = cmd.origin;
@@ -127,18 +130,19 @@ int tee_session_invoke_be(struct tee_session *sess, struct tee_cmd_io *cmd_io)
 	int ret = -EINVAL;
 	struct tee *tee;
 	struct tee_cmd cmd;
+	struct TEEC_Operation op;
 
 	WARN_ON(!sess || !sess->ctx || !sess->ctx->tee);
 
 	tee = sess->ctx->tee;
 
-	ret = _init_tee_cmd(sess, cmd_io, &cmd);
+	ret = _init_tee_cmd(sess, cmd_io, &cmd, &op);
 	if (ret)
 		goto out;
 
 	ret = tee->ops->invoke(sess, &cmd);
 	if (!ret)
-		_update_client_tee_cmd(sess, cmd_io, &cmd);
+		_update_client_tee_cmd(sess, cmd_io, &cmd, &op);
 	else {
 		/* propagate the reason of the error */
 		cmd_io->origin = cmd.origin;
@@ -173,13 +177,14 @@ static int tee_session_cancel_be(struct tee_session *sess,
 	int ret = -EINVAL;
 	struct tee *tee;
 	struct tee_cmd cmd;
+	struct TEEC_Operation op;
 
 	WARN_ON(!sess || !sess->ctx || !sess->ctx->tee);
 
 	tee = sess->ctx->tee;
 
 
-	ret = _init_tee_cmd(sess, cmd_io, &cmd);
+	ret = _init_tee_cmd(sess, cmd_io, &cmd, &op);
 	if (ret)
 		goto out;
 
@@ -504,7 +509,7 @@ static int to_memref_type(int flags)
 }
 
 static int _init_tee_cmd(struct tee_session *sess, struct tee_cmd_io *cmd_io,
-			 struct tee_cmd *cmd)
+			 struct tee_cmd *cmd, struct TEEC_Operation *op_out)
 {
 	int ret = -EINVAL;
 	int idx;
@@ -520,6 +525,7 @@ static int _init_tee_cmd(struct tee_session *sess, struct tee_cmd_io *cmd_io,
 
 
 	memset(cmd, 0, sizeof(struct tee_cmd));
+	memset(&op, 0, sizeof(op));
 
 	cmd->cmd = cmd_io->cmd;
 	cmd->origin = TEEC_ORIGIN_TEE;
@@ -529,12 +535,14 @@ static int _init_tee_cmd(struct tee_session *sess, struct tee_cmd_io *cmd_io,
 
 	if (tee_context_copy_from_client(ctx, &op, cmd_io->op, sizeof(op)))
 		goto out;
+	if (op_out)
+		*op_out = op;
 
 	cmd->param.type_original = op.paramTypes;
 
 	for (idx = 0; idx < TEEC_CONFIG_PAYLOAD_REF_COUNT; ++idx) {
-		uint32_t offset = 0;
-		uint32_t size = 0;
+		size_t offset = 0;
+		size_t size = 0;
 		int type = TEEC_PARAM_TYPE_GET(op.paramTypes, idx);
 
 		switch (type) {
@@ -572,12 +580,15 @@ static int _init_tee_cmd(struct tee_session *sess, struct tee_cmd_io *cmd_io,
 			if (type == TEEC_MEMREF_WHOLE) {
 				offset = 0;
 				size = param->c_shm[idx].size;
-			} else { /* for PARTIAL, check the size */
+			} else {
+				size_t end;
+
 				offset = op.params[idx].memref.offset;
 				size = op.params[idx].memref.size;
-				if (param->c_shm[idx].size < size + offset) {
+				if (check_add_overflow(size, offset, &end) ||
+				    param->c_shm[idx].size < end) {
 					pr_err(
-						"A PARTIAL parameter is bigger than the parent %zd < %d + %d\n",
+						"A PARTIAL parameter is bigger than the parent %zu < %zu + %zu\n",
 						param->c_shm[idx].size, size,
 						offset);
 					goto out;
@@ -630,15 +641,16 @@ out:
 
 static void _update_client_tee_cmd(struct tee_session *sess,
 				   struct tee_cmd_io *cmd_io,
-				   struct tee_cmd *cmd)
+				   struct tee_cmd *cmd,
+				   const struct TEEC_Operation *tmp_op)
 {
 	int idx;
 	struct tee_context *ctx;
-	struct TEEC_Operation tmp_op;
 
 	WARN_ON(!cmd_io);
 	WARN_ON(!cmd_io->op);
 	WARN_ON(!cmd);
+	WARN_ON(!tmp_op);
 	WARN_ON(!sess->ctx);
 	ctx = sess->ctx;
 
@@ -646,21 +658,15 @@ static void _update_client_tee_cmd(struct tee_session *sess,
 	cmd_io->origin = cmd->origin;
 	cmd_io->err = cmd->err;
 
-	if (tee_context_copy_from_client(ctx,
-			&tmp_op, cmd_io->op, sizeof(tmp_op))) {
-		pr_err("Failed to copy op from client\n");
-		return;
-	}
-
 	if (cmd->param.type_original == TEEC_PARAM_TYPES(TEEC_NONE,
 			TEEC_NONE, TEEC_NONE, TEEC_NONE))
 		return;
 
 	for (idx = 0; idx < TEEC_CONFIG_PAYLOAD_REF_COUNT; ++idx) {
 		int type = TEEC_PARAM_TYPE_GET(cmd->param.type_original, idx);
-		int offset = 0;
-		size_t size;
+		size_t offset = 0;
 		size_t size_new;
+		size_t end;
 		struct TEEC_SharedMemory *parent;
 
 		WARN_ON(!tee_session_is_supported_type(sess, type));
@@ -675,7 +681,7 @@ static void _update_client_tee_cmd(struct tee_session *sess,
 			if (tee_copy_to_user
 				(ctx, &cmd_io->op->params[idx].value,
 				&cmd->param.params[idx].value,
-				sizeof(tmp_op.params[idx].value))) {
+				sizeof(tmp_op->params[idx].value))) {
 
 				pr_err(
 					"can't update %d result to user\n",
@@ -684,25 +690,25 @@ static void _update_client_tee_cmd(struct tee_session *sess,
 			break;
 		case TEEC_MEMREF_TEMP_OUTPUT:
 		case TEEC_MEMREF_TEMP_INOUT:
-			/* Returned updated size */
 			size_new = cmd->param.params[idx].shm->size_req;
-			if (size_new > tmp_op.params[idx].tmpref.size) {
+			if (size_new > tmp_op->params[idx].tmpref.size) {
 				pr_warn(
 					"  *** Wrong returned size from %d:%zd > %zd\n",
 					idx, size_new,
-					tmp_op.params[idx].tmpref.size);
-				size_new = tmp_op.params[idx].tmpref.size;
+					tmp_op->params[idx].tmpref.size);
+				size_new = tmp_op->params[idx].tmpref.size;
 			}
+			if (size_new > cmd->param.params[idx].shm->size_alloc)
+				size_new = cmd->param.params[idx].shm->size_alloc;
 
-			if (size_new != tmp_op.params[idx].tmpref.size) {
+			if (size_new != tmp_op->params[idx].tmpref.size) {
 				tee_put_user(ctx, size_new,
 					&cmd_io->op->params[idx].tmpref.size);
 			}
 
-			/* ensure we do not exceed the shared buffer length */
 			if (tee_copy_to_user(
 					ctx,
-					tmp_op.params[idx].tmpref.buffer,
+					tmp_op->params[idx].tmpref.buffer,
 					cmd->param.params[idx].shm->resv.kaddr,
 					size_new)) {
 				pr_err(
@@ -715,26 +721,22 @@ static void _update_client_tee_cmd(struct tee_session *sess,
 		case TEEC_MEMREF_PARTIAL_INOUT:
 		case TEEC_MEMREF_WHOLE:
 			parent = &cmd->param.c_shm[idx];
-			if (type == TEEC_MEMREF_WHOLE) {
+			if (type == TEEC_MEMREF_WHOLE)
 				offset = 0;
-				size = parent->size;
-			} else {
-				offset = tmp_op.params[idx].memref.offset;
-				size = tmp_op.params[idx].memref.size;
-			}
+			else
+				offset = tmp_op->params[idx].memref.offset;
 
-			/* Returned updated size */
 			size_new = cmd->param.params[idx].shm->size_req;
+			if (is_mapped_temp(cmd->param.params[idx].shm->flags) &&
+			    size_new > cmd->param.params[idx].shm->size_alloc)
+				size_new = cmd->param.params[idx].shm->size_alloc;
 			tee_put_user(ctx, size_new,
 					&cmd_io->op->params[idx].memref.size);
 
-			/*
-			 * If we allocated a tmpref buffer,
-			 * copy back data to the user buffer
-			 */
 			if (is_mapped_temp(cmd->param.params[idx].shm->flags)) {
 				if (parent->buffer &&
-					offset + size_new <= parent->size) {
+				    !check_add_overflow(offset, size_new, &end) &&
+				    end <= parent->size) {
 					if (tee_copy_to_user(ctx,
 						parent->buffer + offset,
 						cmd->param.params[idx].shm

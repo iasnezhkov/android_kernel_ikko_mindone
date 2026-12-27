@@ -22,6 +22,7 @@
 
 #include <linux/sched.h>
 #include <linux/mm.h>
+#include <linux/overflow.h>
 #include <linux/moduleparam.h>
 
 #include "tee_core_priv.h"
@@ -333,14 +334,15 @@ static void __tee_shm_dma_buf_unmap_dma_buf(struct dma_buf_attachment *attach,
 {
 }
 
+const struct vm_operations_struct tee_static_shm_vm_ops = {
+};
+
 static void __tee_shm_dma_buf_release(struct dma_buf *dmabuf)
 {
 	struct tee_shm *shm = dmabuf->priv;
-	struct tee_context *ctx;
-	struct tee *tee;
 
-	tee = shm->ctx->tee;
-	ctx = shm->ctx;
+	if (!shm)
+		return;
 
 	tee_shm_free_io(shm);
 }
@@ -350,14 +352,15 @@ static int __tee_shm_dma_buf_mmap(struct dma_buf *dmabuf,
 {
 	struct tee_shm *shm = dmabuf->priv;
 	size_t size = vma->vm_end - vma->vm_start;
-	struct tee *tee;
 	int ret;
 	pgprot_t prot;
 	unsigned long pfn;
 
-	tee = shm->ctx->tee;
+	if (!shm || vma->vm_pgoff > (shm->size_alloc >> PAGE_SHIFT) ||
+	    size > shm->size_alloc - (vma->vm_pgoff << PAGE_SHIFT))
+		return -EINVAL;
 
-	pfn = shm->resv.paddr >> PAGE_SHIFT;
+	pfn = (shm->resv.paddr >> PAGE_SHIFT) + vma->vm_pgoff;
 
 
 	if (shm->flags & TEE_SHM_CACHED)
@@ -367,8 +370,10 @@ static int __tee_shm_dma_buf_mmap(struct dma_buf *dmabuf,
 
 	ret =
 		remap_pfn_range(vma, vma->vm_start, pfn, size, prot);
-	if (!ret)
+	if (!ret) {
+		vma->vm_ops = &tee_static_shm_vm_ops;
 		vma->vm_private_data = (void *)shm;
+	}
 
 	return ret;
 }
@@ -419,7 +424,17 @@ static int tee_static_shm_export(struct tee *tee, struct tee_shm *shm,
 		goto out;
 	}
 
-	*export = dma_buf_fd(dmabuf, O_CLOEXEC);
+	{
+		int fd = dma_buf_fd(dmabuf, O_CLOEXEC);
+
+		if (fd < 0) {
+			dmabuf->priv = NULL;
+			dma_buf_put(dmabuf);
+			ret = fd;
+			goto out;
+		}
+		*export = fd;
+	}
 out:
 	return ret;
 }
@@ -813,7 +828,7 @@ void tee_shm_free_io(struct tee_shm *shm)
 }
 
 static int tee_shm_db_get(struct tee *tee, struct tee_shm *shm, int fd,
-			  unsigned int flags, size_t size, int offset)
+			  unsigned int flags, size_t size, size_t offset)
 {
 	struct tee_shm_dma_buf *sdb;
 	struct dma_buf *dma_buf;
@@ -833,11 +848,16 @@ static int tee_shm_db_get(struct tee *tee, struct tee_shm *shm, int fd,
 	}
 	shm->resv.sdb = sdb;
 
-	if (dma_buf->size < size + offset) {
-		pr_err("dma_buf too small %zd < %zd + %d\n",
-			dma_buf->size, size, offset);
-		ret = -EINVAL;
-		goto free_sdb;
+	{
+		size_t end;
+
+		if (check_add_overflow(size, offset, &end) ||
+		    dma_buf->size < end) {
+			pr_err("dma_buf too small %zu < %zu + %zu\n",
+				dma_buf->size, size, offset);
+			ret = -EINVAL;
+			goto free_sdb;
+		}
 	}
 
 	sdb->attach = dma_buf_attach(dma_buf, _DEV(tee));
@@ -882,7 +902,7 @@ exit:
 
 struct tee_shm *tkcore_shm_get(struct tee_context *ctx,
 				struct TEEC_SharedMemory *c_shm,
-				size_t size, int offset)
+				size_t size, size_t offset)
 {
 	struct tee_shm *shm;
 	struct tee *tee = ctx->tee;
@@ -919,11 +939,16 @@ struct tee_shm *tkcore_shm_get(struct tee_context *ctx,
 		}
 		shm->resv.paddr = kc_shm->resv.paddr;
 
-		if (kc_shm->size_alloc < size + offset) {
-			pr_err("kapi buff too small %zd < %zd + %d\n",
-				kc_shm->size_alloc, size, offset);
-			ret = -EINVAL;
-			goto err;
+		{
+			size_t end;
+
+			if (check_add_overflow(size, offset, &end) ||
+			    kc_shm->size_alloc < end) {
+				pr_err("kapi buff too small %zu < %zu + %zu\n",
+					kc_shm->size_alloc, size, offset);
+				ret = -EINVAL;
+				goto err;
+			}
 		}
 
 	} else if (c_shm->d.fd) {

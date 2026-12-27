@@ -24,6 +24,7 @@ CHECKS = {
     'charger-eoc-guard': ('charger-eoc-guard-check.py', [TREE]),
     'charger-lifecycle': ('charger-lifecycle-check.py', [TREE]),
     'charger-pd-sdp': ('charger-pd-sdp-check.py', [TREE]),
+    'charger-thermal-hysteresis': ('charger-thermal-hysteresis-check.py', [TREE]),
     'chg-det-suspend': ('chg-det-suspend-check.py', [TREE]),
     'clk-upstream': ('clk-upstream-check.py', [TREE]),
     'codec-volume': ('codec-volume-check.py', [TREE]),
@@ -62,6 +63,7 @@ CHECKS = {
     'gpu-cooling': ('gpu-cooling-check.py', [TREE]),
     'gpu-qos-bw': ('gpu-qos-bw-check.py', [TREE]),
     'gpufreq-mtcmos': ('gpufreq-mtcmos-check.py', [TREE]),
+    'hynitron-touch-protocol': ('hynitron-touch-protocol-check.py', [TREE]),
     'i2c-slow-target': ('i2c-slow-target-check.py', [TREE]),
     'iavg-dwa': ('iavg-dwa-check.py', [TREE]),
     'imgsensor-warm-handoff': ('imgsensor-warm-handoff-check.py', [TREE]),
@@ -132,7 +134,7 @@ INPUTS = {
     'thermal-dt-check.py': 'reads a built base DTB and overlay',
 }
 REFERENCE_CHECKS = {'wsys-header'}
-CLANG_CHECKS = {'charger-lifecycle', 'dsi-panel-select', 'iavg-dwa', 'mindone-cam-v4l2', 'panfrost-mt6789', 'ptim-sample', 'wlan-apf'}
+CLANG_CHECKS = {'charger-lifecycle', 'dsi-panel-select', 'hynitron-touch-protocol', 'iavg-dwa', 'mindone-cam-v4l2', 'panfrost-mt6789', 'ptim-sample', 'wlan-apf'}
 
 
 def usage():

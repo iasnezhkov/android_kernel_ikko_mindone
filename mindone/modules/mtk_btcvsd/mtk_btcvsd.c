@@ -650,8 +650,10 @@ static irqreturn_t mtk_btcvsd_snd_irq_handler(int irq_id, void *dev)
 
 	return IRQ_HANDLED;
 irq_handler_exit:
-	*bt->bt_reg_ctl |= BT_CVSD_TX_UNDERFLOW;
-	*bt->bt_reg_ctl &= ~BT_CVSD_CLEAR;
+	if (!bt->bypass_bt_access) {
+		*bt->bt_reg_ctl |= BT_CVSD_TX_UNDERFLOW;
+		*bt->bt_reg_ctl &= ~BT_CVSD_CLEAR;
+	}
 	return IRQ_HANDLED;
 }
 
@@ -735,7 +737,7 @@ static ssize_t mtk_btcvsd_snd_read(struct mtk_btcvsd_snd *bt,
 			int ret = wait_for_bt_irq(bt, bt->rx);
 
 			if (ret)
-				return read_count;
+				return ret;
 
 			continue;
 		}
@@ -814,7 +816,7 @@ static ssize_t mtk_btcvsd_snd_write(struct mtk_btcvsd_snd *bt,
 			int ret = wait_for_bt_irq(bt, bt->tx);
 
 			if (ret)
-				return written_size;
+				return ret;
 
 			continue;
 		}

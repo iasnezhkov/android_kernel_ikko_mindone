@@ -385,6 +385,7 @@ enum ENUM_CMD_TX_RESULT {
  */
 #define KAL_RRF_NO_OFDM (0)
 #define KAL_RRF_DFS     (1)
+#define KAL_RRF_NO_IR   (0)
 #define KAL_RRF_AUTO_BW 0
 
 /**

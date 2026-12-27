@@ -704,27 +704,26 @@ static int usbpd_pm_get_thermal_curr(struct usbpd_pm *pdpm)
 	else{
 		pdpm->thermal_curr = TEMP_T2_T3_CURR;
 	}
-	if (pdpm->batt_temp >= 380) {
-		if (info->pre_battery_ntc >= 400 && pdpm->batt_temp >= 390)
-			pdpm->batt_temp = 400;
-        else
-			pdpm->thermal_curr = IBUS_2P5;
-    }
-    if (pdpm->batt_temp >= 400) {
-		if (info->pre_battery_ntc >= 430 && pdpm->batt_temp >= 420)
-			pdpm->batt_temp = 450;
-		else
-			pdpm->thermal_curr = IBUS_2P3;
-    }
-	if (pdpm->batt_temp >= 430) {
-		if (info->pre_battery_ntc >= 45 && pdpm->batt_temp >= 440)
-			pdpm->batt_temp = 450;
-		else
+	{
+		int eff_temp = pdpm->batt_temp;
+
+		if (pdpm->batt_temp >= 450 ||
+		    (info->pre_battery_ntc >= 450 && pdpm->batt_temp >= 440)) {
+			eff_temp = 450;
+			pdpm->thermal_curr = IBUS_1;
+		} else if (pdpm->batt_temp >= 430 ||
+			   (info->pre_battery_ntc >= 430 && pdpm->batt_temp >= 420)) {
+			eff_temp = 430;
 			pdpm->thermal_curr = IBUS_1P5;
+		} else if (pdpm->batt_temp >= 400 ||
+			   (info->pre_battery_ntc >= 400 && pdpm->batt_temp >= 390)) {
+			eff_temp = 400;
+			pdpm->thermal_curr = IBUS_2P3;
+		} else if (pdpm->batt_temp >= 380) {
+			pdpm->thermal_curr = IBUS_2P5;
+		}
+		info->pre_battery_ntc = eff_temp;
 	}
-	if (pdpm->batt_temp >= 450)
-		pdpm->thermal_curr = IBUS_1;
-	info->pre_battery_ntc = pdpm->batt_temp ;
 #if IS_ENABLED(CONFIG_PRIZE_CHARGE_CTRL_POLICY)
 	if (g_charge_is_screen_on) {
 		if (pdpm->thermal_curr > IBUS_1P5)

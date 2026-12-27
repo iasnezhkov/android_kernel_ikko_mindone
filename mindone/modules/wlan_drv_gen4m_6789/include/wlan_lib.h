@@ -151,8 +151,11 @@
 			      (WIFI_FEATURE_SOFT_AP) |\
 			      (WIFI_FEATURE_PNO) |\
 			      (WIFI_FEATURE_TDLS) |\
+			      (WIFI_FEATURE_AP_STA) |\
 			      (WIFI_FEATURE_RSSI_MONITOR) |\
+			      (WIFI_FEATURE_MKEEP_ALIVE) |\
 			      (WIFI_FEATURE_CONTROL_ROAMING) |\
+			      (WIFI_FEATURE_SCAN_RAND) |\
 			      (WIFI_FEATURE_SET_TX_POWER_LIMIT) |\
 			      (WIFI_FEATURE_P2P_RAND_MAC)\
 			      )

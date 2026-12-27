@@ -273,8 +273,10 @@ static int tee_ctx_open(struct inode *inode, struct file *filp)
 		return ret;
 
 	ctx = tee_context_create(tee);
-	if (IS_ERR_OR_NULL(ctx))
-		return PTR_ERR(ctx);
+	if (IS_ERR_OR_NULL(ctx)) {
+		tee_supp_release(tee);
+		return ctx ? PTR_ERR(ctx) : -ENOMEM;
+	}
 
 	ctx->usr_client = 1;
 	filp->private_data = ctx;
@@ -747,15 +749,20 @@ int tee_core_alloc_uuid(void *ptr)
 
 void *tee_core_uuid2ptr(int id)
 {
-	return idr_find(&tee_idr, id);
+	void *ptr;
+
+	spin_lock(&tee_idr_lock);
+	ptr = idr_find(&tee_idr, id);
+	spin_unlock(&tee_idr_lock);
+
+	return ptr;
 }
 
-/* let caller to guarantee tee
- *and id are not NULL
- */
 void tee_core_free_uuid(int id)
 {
+	spin_lock(&tee_idr_lock);
 	idr_remove(&tee_idr, id);
+	spin_unlock(&tee_idr_lock);
 }
 
 struct tee *tee_core_alloc(struct device *dev, char *name, int id,

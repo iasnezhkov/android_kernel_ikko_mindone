@@ -25,6 +25,7 @@ CASES = (
     'suspend-stuck-irq-no-abort',
     's2idle-frozen-reader-wake',
     'suspend-irq-race',
+    'iso-reset',
 )
 FLAGS = ['cc', '-std=gnu11', '-g', '-Wall', '-Wextra', '-Werror',
          '-Wno-unused-function', '-Wno-unused-parameter',

@@ -441,25 +441,13 @@ static VOID BT_event_cb(VOID)
 	}
 	spin_unlock_irqrestore(&bt_wakelock_lock, wl_flags);
 
-	if(pm_qos_support) {
-		/* pm qos control:
-		 *   Set pm_qos to higher level for mass data transfer.
-		 *   When rx packet reveived, schedule a work to restore pm_qos setting after 500ms.
-		 *   If next packet is receiving before 500ms, this work will be cancel & re-schedule.
-		 *   (500ms: better power performance after experiment)
-		 */
-		down(&qos_ctrl.sem);
-		if(qos_ctrl.task != NULL ) {
-			cancel_delayed_work(&qos_ctrl.work);
+	if (pm_qos_support) {
+		unsigned long qos_flags;
 
-			if(qos_ctrl.is_hold == FALSE) {
-				cpu_latency_qos_update_request(&qos_req, 1000);
-				qos_ctrl.is_hold = TRUE;
-				BT_LOG_PRT_INFO("[qos] is_hold[%d]\n", qos_ctrl.is_hold);
-			}
-			queue_delayed_work(qos_ctrl.task, &qos_ctrl.work, (500 * HZ) >> 10);
-		}
-		up(&qos_ctrl.sem);
+		spin_lock_irqsave(&qos_ctrl.lock, qos_flags);
+		if (qos_ctrl.task != NULL)
+			queue_work(qos_ctrl.task, &qos_ctrl.hold_work);
+		spin_unlock_irqrestore(&qos_ctrl.lock, qos_flags);
 	}
 	/*
 	 * Finally, wake up any reader blocked in poll or read
@@ -811,19 +799,42 @@ static void pm_qos_set_feature(void)
 	node = of_find_compatible_node(NULL, NULL, "mediatek,bt");
 	if (node) {
 		rc = of_property_read_u32(node, DTS_QOS_KEY, &pm_qos_support);
-		if (!rc)
+		if (rc)
 			BT_LOG_PRT_ERR("get property[%s] fail!\n", DTS_QOS_KEY);
+		of_node_put(node);
 	} else
 		BT_LOG_PRT_ERR("get dts[mediatek,bt] fail!\n");
 
 	BT_LOG_PRT_INFO("property[%s] = %d\n", DTS_QOS_KEY, pm_qos_support);
 }
 
+static void pm_qos_hold(struct work_struct *pwork)
+{
+	struct workqueue_struct *wq;
+	unsigned long qos_flags;
+
+	down(&qos_ctrl.sem);
+	spin_lock_irqsave(&qos_ctrl.lock, qos_flags);
+	wq = qos_ctrl.task;
+	spin_unlock_irqrestore(&qos_ctrl.lock, qos_flags);
+	if (wq) {
+		if (qos_ctrl.is_hold == FALSE) {
+			cpu_latency_qos_update_request(&qos_req, 1000);
+			qos_ctrl.is_hold = TRUE;
+			BT_LOG_PRT_INFO("[qos] is_hold[%d]\n", qos_ctrl.is_hold);
+		}
+		mod_delayed_work(wq, &qos_ctrl.work, (500 * HZ) >> 10);
+	}
+	up(&qos_ctrl.sem);
+}
+
 static void pm_qos_release(struct work_struct *pwork)
 {
+	down(&qos_ctrl.sem);
 	cpu_latency_qos_update_request(&qos_req, PM_QOS_DEFAULT_VALUE);
 	qos_ctrl.is_hold = FALSE;
 	BT_LOG_PRT_INFO("[qos] is_hold[%d]\n", qos_ctrl.is_hold);
+	up(&qos_ctrl.sem);
 }
 
 static int BT_open(struct inode *inode, struct file *file)
@@ -904,14 +915,22 @@ static int BT_open(struct inode *inode, struct file *file)
 #endif
 	bt_dev_dbg_set_state(TRUE);
 	if (pm_qos_support) {
+		struct workqueue_struct *wq;
+		unsigned long qos_flags;
+
 		down(&qos_ctrl.sem);
 		cpu_latency_qos_update_request(&qos_req, PM_QOS_DEFAULT_VALUE);
 		qos_ctrl.is_hold = FALSE;
-		qos_ctrl.task = create_singlethread_workqueue("pm_qos_task");
-		if (qos_ctrl.task)
+		wq = create_singlethread_workqueue("pm_qos_task");
+		if (wq) {
+			INIT_WORK(&qos_ctrl.hold_work, pm_qos_hold);
 			INIT_DELAYED_WORK(&qos_ctrl.work, pm_qos_release);
-		else
+		} else {
 			BT_LOG_PRT_ERR("fail to create pm_qos_task");
+		}
+		spin_lock_irqsave(&qos_ctrl.lock, qos_flags);
+		qos_ctrl.task = wq;
+		spin_unlock_irqrestore(&qos_ctrl.lock, qos_flags);
 		up(&qos_ctrl.sem);
 	}
 	bt_pm_notify_register();
@@ -955,15 +974,22 @@ static int BT_close(struct inode *inode, struct file *file)
 	wake_up(&BT_wq);
 
 	if (pm_qos_support) {
-		down(&qos_ctrl.sem);
-		if (qos_ctrl.task != NULL) {
+		struct workqueue_struct *wq;
+		unsigned long qos_flags;
+
+		spin_lock_irqsave(&qos_ctrl.lock, qos_flags);
+		wq = qos_ctrl.task;
+		qos_ctrl.task = NULL;
+		spin_unlock_irqrestore(&qos_ctrl.lock, qos_flags);
+
+		if (wq != NULL) {
 			BT_LOG_PRT_INFO("[qos] cancel delayed work\n");
-			cancel_delayed_work(&qos_ctrl.work);
-			flush_workqueue(qos_ctrl.task);
-			destroy_workqueue(qos_ctrl.task);
-			qos_ctrl.task = NULL;
+			cancel_work_sync(&qos_ctrl.hold_work);
+			cancel_delayed_work_sync(&qos_ctrl.work);
+			destroy_workqueue(wq);
 		}
 
+		down(&qos_ctrl.sem);
 		cpu_latency_qos_update_request(&qos_req, PM_QOS_DEFAULT_VALUE);
 		qos_ctrl.is_hold = FALSE;
 		up(&qos_ctrl.sem);
@@ -1042,9 +1068,10 @@ static int BT_init(void)
 	sema_init(&rd_mtx, 1);
 
 	pm_qos_set_feature();
-	if(pm_qos_support) {
+	if (pm_qos_support) {
 		cpu_latency_qos_add_request(&qos_req, PM_QOS_DEFAULT_VALUE);
 		sema_init(&qos_ctrl.sem, 1);
+		spin_lock_init(&qos_ctrl.lock);
 	}
 
 	return 0;

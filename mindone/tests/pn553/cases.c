@@ -348,6 +348,21 @@ static void case_write_nack_retry(void)
 	assert(sim.i2c_send_calls == 2);
 }
 
+static void case_iso_reset_toggles_ven(void)
+{
+	int highs_before;
+
+	setup_device();
+	assert(nfc_ioctl(&g_filp, NFC_SET_PWR, NFC_POWER_ON) == 0);
+	highs_before = sim.ven_high_calls;
+	assert(nfc_ioctl(&g_filp, NFC_SET_PWR, NFC_ISO_RESET) == 0);
+	assert(g_nfc->ven_high);
+	assert(g_nfc->ven_on_by_nfc);
+	assert(!g_nfc->irq_enabled);
+	assert(sim.ven_high_calls == highs_before + 1);
+	assert(sim.wake_all_calls >= 1);
+}
+
 int main(int argc, char **argv)
 {
 	assert(argc == 2);
@@ -379,6 +394,8 @@ int main(int argc, char **argv)
 		case_s2idle_frozen_reader_wake();
 	else if (!strcmp(argv[1], "suspend-irq-race"))
 		case_suspend_irq_race();
+	else if (!strcmp(argv[1], "iso-reset"))
+		case_iso_reset_toggles_ven();
 	else
 		return 2;
 	sim_reset();

@@ -94,6 +94,7 @@ static const unsigned char silfp_config[48] = {
 #define SILFP_POCKET_BACKOFF_MAX	2U
 #define SILFP_POCKET_BACKOFF_RESET_NS	(60ULL * NSEC_PER_SEC)
 #define SILFP_POWEROFF_GRACE_MS		600U
+#define SILFP_EVENT_QUEUE_MAX		64U
 
 struct silfp_event {
 	struct list_head list;
@@ -142,6 +143,7 @@ struct silead_fp_dev {
 	wait_queue_head_t read_queue;
 	spinlock_t event_lock;
 	struct list_head event_list;
+	unsigned int event_count;
 	bool event_readable;
 
 	struct notifier_block disp_notif;
@@ -282,6 +284,7 @@ do_reset:
 void silfp_netlink_send(struct silead_fp_dev *fp_dev, u8 event)
 {
 	struct silfp_event *node;
+	struct silfp_event *dropped = NULL;
 	unsigned long flags;
 
 	if (!fp_dev)
@@ -294,9 +297,18 @@ void silfp_netlink_send(struct silead_fp_dev *fp_dev, u8 event)
 	node->data = event;
 
 	spin_lock_irqsave(&fp_dev->event_lock, flags);
+	if (fp_dev->event_count >= SILFP_EVENT_QUEUE_MAX &&
+	    !list_empty(&fp_dev->event_list)) {
+		dropped = list_first_entry(&fp_dev->event_list,
+					   struct silfp_event, list);
+		list_del(&dropped->list);
+		fp_dev->event_count--;
+	}
 	list_add_tail(&node->list, &fp_dev->event_list);
+	fp_dev->event_count++;
 	spin_unlock_irqrestore(&fp_dev->event_lock, flags);
 
+	kfree(dropped);
 	wake_up_interruptible(&fp_dev->read_queue);
 }
 
@@ -552,6 +564,8 @@ static ssize_t silfp_read(struct file *filp, char __user *buf, size_t count,
 			node = list_first_entry(&fp_dev->event_list,
 						 struct silfp_event, list);
 			list_del(&node->list);
+			if (fp_dev->event_count > 0)
+				fp_dev->event_count--;
 		}
 		spin_unlock_irqrestore(&fp_dev->event_lock, flags);
 
@@ -685,11 +699,9 @@ static long silfp_ioctl(struct file *filp, unsigned int cmd,
 		if (get_user(val, (int __user *)arg))
 			return -EFAULT;
 		if (val)
-			pinctrl_select_state(fp_dev->pinctrl,
-					      fp_dev->pins_rst_high);
+			silfp_pin_select(fp_dev, fp_dev->pins_rst_high, "rst-high");
 		else
-			pinctrl_select_state(fp_dev->pinctrl,
-					      fp_dev->pins_rst_low);
+			silfp_pin_select(fp_dev, fp_dev->pins_rst_low, "rst-low");
 		break;
 
 	case SILFP_IOC_WAIT_IRQ:
@@ -1057,6 +1069,19 @@ static void silfp_remove(struct platform_device *pdev)
 	device_destroy(silfp_class, fp_dev->devt);
 	unregister_chrdev_region(fp_dev->devt, 1);
 	mutex_unlock(&device_list_lock);
+
+	{
+		struct silfp_event *ev, *tmp;
+		unsigned long flags;
+
+		spin_lock_irqsave(&fp_dev->event_lock, flags);
+		list_for_each_entry_safe(ev, tmp, &fp_dev->event_list, list) {
+			list_del(&ev->list);
+			kfree(ev);
+		}
+		fp_dev->event_count = 0;
+		spin_unlock_irqrestore(&fp_dev->event_lock, flags);
+	}
 
 	g_fp_dev = NULL;
 	kfree(fp_dev);

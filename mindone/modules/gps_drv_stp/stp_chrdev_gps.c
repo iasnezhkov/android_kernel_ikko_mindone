@@ -911,14 +911,14 @@ long GPS_unlocked_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 	case COMBO_IOC_GPS_GET_MD_STATUS:
 		if (md_status_addr != 0) {
 			do {
-				char *addr = ioremap((phys_addr_t)md_status_addr, 0x4);
+				void __iomem *addr = ioremap((phys_addr_t)md_status_addr, 0x4);
 
 				if (!addr) {
 					retval = -ENOMEM;
 					GPS_ERR_FUNC("ioremap failed\n");
 					break;
 				}
-				md2gps_status = *(unsigned int *)addr;
+				md2gps_status = readl(addr);
 				GPS_INFO_FUNC("MD2GPS_REG (0x%x), md2gps_status=0x%x\n",
 					md_status_addr, md2gps_status);
 				if (copy_to_user((int __user *)arg, &md2gps_status, sizeof(md2gps_status)))
@@ -1094,6 +1094,14 @@ static int GPS_open(struct inode *inode, struct file *file)
 #endif
 	if (mtk_wcn_wmt_func_on(WMTDRV_TYPE_GPS) == MTK_WCN_BOOL_FALSE) {
 		GPS_WARN_FUNC("WMT turn on GPS fail!\n");
+#ifdef MTK_GENERIC_HAL
+		if (!IS_ERR(g_gps_lna_pinctrl_ptr))
+			gps_lna_pin_ctrl(GPS_DATA_LINK_ID0, false, false);
+#else
+#ifdef CONFIG_GPS_CTRL_LNA_SUPPORT
+		gps_lna_pin_ctrl(GPS_DATA_LINK_ID0, false, false);
+#endif
+#endif
 		return -ENODEV;
 	}
 
@@ -1104,18 +1112,19 @@ static int GPS_open(struct inode *inode, struct file *file)
 #endif
 
 	if (mtk_wcn_stp_is_ready()) {
-#if 0
-		if (mtk_wcn_wmt_func_on(WMTDRV_TYPE_GPS) == MTK_WCN_BOOL_FALSE) {
-			GPS_WARN_FUNC("WMT turn on GPS fail!\n");
-			return -ENODEV;
-		}
-		GPS_DBG_FUNC("WMT turn on GPS OK!\n");
-#endif
 		mtk_wcn_stp_register_event_cb(GPS_TASK_INDX, GPS_event_cb);
 	} else {
 		GPS_ERR_FUNC("STP is not ready, Cannot open GPS Devices\n\r");
-
-		/*return error code */
+		mtk_wcn_wmt_msgcb_unreg(WMTDRV_TYPE_GPS);
+		mtk_wcn_wmt_func_off(WMTDRV_TYPE_GPS);
+#ifdef MTK_GENERIC_HAL
+		if (!IS_ERR(g_gps_lna_pinctrl_ptr))
+			gps_lna_pin_ctrl(GPS_DATA_LINK_ID0, false, false);
+#else
+#ifdef CONFIG_GPS_CTRL_LNA_SUPPORT
+		gps_lna_pin_ctrl(GPS_DATA_LINK_ID0, false, false);
+#endif
+#endif
 		return -ENODEV;
 	}
 	gps_hold_wake_lock(1);

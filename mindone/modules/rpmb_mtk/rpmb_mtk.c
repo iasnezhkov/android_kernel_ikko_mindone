@@ -422,7 +422,7 @@ static int rpmb_cal_hmac(struct rpmb_frame *frame, int blk_cnt,
 	int i;
 	u8 *buf, *buf_start;
 
-	buf = buf_start = kcalloc(blk_cnt, RPMB_SZ_CAL_HMAC, 0);
+	buf = buf_start = kcalloc(blk_cnt, RPMB_SZ_CAL_HMAC, GFP_KERNEL);
 	if (!buf_start)
 		return -ENOMEM;
 
@@ -467,7 +467,7 @@ static void rpmb_dump_frame(u8 *data_frame)
 
 static struct rpmb_frame *rpmb_alloc_frames(unsigned int cnt)
 {
-	return kcalloc(cnt, sizeof(struct rpmb_frame), 0);
+	return kcalloc(cnt, sizeof(struct rpmb_frame), GFP_KERNEL);
 }
 
 
@@ -570,7 +570,7 @@ static int rpmb_req_get_wc_ufs(u8 *keybytes, u32 *wc, u8 *frame)
 	struct rpmb_dev *rawdev_ufs_rpmb;
 	u8 nonce[RPMB_SZ_NONCE] = {0};
 	u8 hmac[RPMB_SZ_MAC];
-	int ret, i;
+	int ret;
 
 	MSG(INFO, "%s start!!!\n", __func__);
 
@@ -659,29 +659,7 @@ static int rpmb_req_get_wc_ufs(u8 *keybytes, u32 *wc, u8 *frame)
 				MSG(ERR, "%s, hmac compare error!!!\n",
 					__func__);
 				ret = RPMB_HMAC_ERROR;
-			}
-
-			/*
-			 * DEVICE ISSUE:
-			 * We found some devices will return hmac vale with
-			 * all zeros.
-			 * For this kind of device, bypass hmac comparison.
-			 */
-			if (ret == RPMB_HMAC_ERROR) {
-				for (i = 0; i < RPMB_SZ_MAC; i++) {
-					if (rpmbdata.ocmd.frames->key_mac[i] !=
-					    0U) {
-						MSG(ERR,
-						    "%s, dev hmac not NULL!\n",
-						    __func__);
-						break;
-					}
-				}
-
-				MSG(ERR,
-				    "%s, device hmac has all zero, bypassed!\n",
-				    __func__);
-				ret = RPMB_SUCCESS;
+				break;
 			}
 		}
 
@@ -988,7 +966,7 @@ static int rpmb_req_ioctl_write_data_ufs(struct rpmb_ioc_param *param)
 		 */
 
 		dataBuf_start = dataBuf =
-			kcalloc(tran_blkcnt, RPMB_SZ_CAL_HMAC, 0);
+			kcalloc(tran_blkcnt, RPMB_SZ_CAL_HMAC, GFP_KERNEL);
 		if (!dataBuf_start) {
 			kfree(rpmbdata.icmd.frames);
 			kfree(rpmbdata.ocmd.frames);
@@ -1217,7 +1195,7 @@ static int rpmb_req_ioctl_read_data_ufs(struct rpmb_ioc_param *param)
 		 */
 
 		dataBuf_start = dataBuf =
-			kcalloc(tran_blkcnt, RPMB_SZ_CAL_HMAC, 0);
+			kcalloc(tran_blkcnt, RPMB_SZ_CAL_HMAC, GFP_KERNEL);
 		if (!dataBuf_start) {
 			kfree(rpmbdata.icmd.frames);
 			kfree(rpmbdata.ocmd.frames);

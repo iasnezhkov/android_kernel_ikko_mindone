@@ -18,6 +18,9 @@
 
 #include <linux/tee_client_api.h>
 
+struct vm_operations_struct;
+extern const struct vm_operations_struct tee_static_shm_vm_ops;
+
 struct tee_context;
 struct tee_shm;
 struct tee_shm_io;
@@ -41,7 +44,7 @@ void tkcore_shm_free(struct tee_shm *shm);
 
 struct tee_shm *tkcore_shm_get(struct tee_context *ctx,
 		struct TEEC_SharedMemory *c_shm,
-		size_t size, int offset);
+		size_t size, size_t offset);
 void tkcore_shm_put(struct tee_context *ctx, struct tee_shm *shm);
 
 #endif /* __TEE_SHM_H__ */

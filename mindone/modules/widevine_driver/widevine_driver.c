@@ -140,36 +140,43 @@ static int wv_probe(struct platform_device *pdev)
 	wv_cdev->owner = THIS_MODULE;
 	wv_cdev->ops = &wv_fops;
 
-	// Add to system
 	ret = cdev_add(wv_cdev, wv_devt, 1);
 	if (ret < 0) {
 		WV_LOG(0, "cdev_add failed, %d\n", ret);
-		goto out;
+		goto err_cdev_add;
 	}
 
 	wv_class = class_create(WV_DEVNAME);
-	if (!wv_class) {
-		ret = -1;
-		WV_LOG(0, "class_create error\n");
-		goto out;
+	if (IS_ERR(wv_class)) {
+		ret = PTR_ERR(wv_class);
+		wv_class = NULL;
+		WV_LOG(0, "class_create error %d\n", ret);
+		goto err_class;
 	}
 
 	wv_device = device_create(wv_class, NULL, wv_devt, NULL, WV_DEVNAME);
-	if (!wv_device) {
-		ret = -1;
-		WV_LOG(0, "device_create error\n");
-		goto out;
+	if (IS_ERR(wv_device)) {
+		ret = PTR_ERR(wv_device);
+		wv_device = NULL;
+		WV_LOG(0, "device_create error %d\n", ret);
+		goto err_device;
 	}
 
 	WV_LOG(0, "probe done\n");
 	return 0;
 
+err_device:
+	class_destroy(wv_class);
+	wv_class = NULL;
+err_class:
+	cdev_del(wv_cdev);
+	wv_cdev = NULL;
+	unregister_chrdev_region(wv_devt, 1);
+	return ret;
+err_cdev_add:
+	kobject_put(&wv_cdev->kobj);
+	wv_cdev = NULL;
 out:
-	// Release char driver
-	if (wv_cdev != NULL) {
-		cdev_del(wv_cdev);
-		wv_cdev = NULL;
-	}
 	unregister_chrdev_region(wv_devt, 1);
 	return ret;
 }
