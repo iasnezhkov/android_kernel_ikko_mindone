@@ -140,7 +140,7 @@ jobs:
           vars.GCP_UPLOADER_SA != '' &&
           vars.GCP_ASSETS_BUCKET != '' &&
           (github.event_name == 'release' || inputs.use_gcs_cache == true || inputs.upload_to_gcs == true)
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77
         with:
           workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
           service_account: ${{ vars.GCP_UPLOADER_SA }}
@@ -656,7 +656,7 @@ jobs:
           vars.GCP_UPLOADER_SA != '' &&
           vars.GCP_ASSETS_BUCKET != '' &&
           (github.event_name == 'release' || inputs.upload_to_gcs == true)
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77
         with:
           workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
           service_account: ${{ vars.GCP_UPLOADER_SA }}
