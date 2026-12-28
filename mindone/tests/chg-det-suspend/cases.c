@@ -130,8 +130,15 @@ static void case_eta_suspend_resume(void)
 	eta6965_otg_binding = &binding;
 
 	sim.eta_reg08 = 0x00;
+	sim.eta_reg04 = 17 << 3;
 	assert(eta6965_suspend(&client.dev) == 0);
 	assert(eta.suspended && eta.suspend_reg08_valid && eta.suspend_reg08 == 0x00);
+	assert(eta.suspend_reg04_valid && eta.suspend_reg04 == (17 << 3));
+
+	val.intval = 0;
+	assert(eta6965_psy_get_property(&psy, POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE, &val) == 0);
+	assert(val.intval == 3848000 + 17 * 32000);
+	assert(!eta.notify_on_resume);
 
 	val.intval = 1;
 	assert(eta6965_psy_set_property(&psy, POWER_SUPPLY_PROP_ONLINE, &val) == -ENODATA);
@@ -145,23 +152,35 @@ static void case_eta_suspend_resume(void)
 
 	assert(eta6965_resume(&client.dev) == 0);
 	assert(!eta.suspended);
+	assert(!eta.suspend_reg04_valid);
 	assert(sim.psy_changed_calls == 1);
 	assert(sim.eta_ws_events == 1);
+
+	sim.eta_reg04_err = -EIO;
+	assert(eta6965_suspend(&client.dev) == 0);
+	assert(!eta.suspend_reg04_valid);
+	val.intval = 7;
+	assert(eta6965_psy_get_property(&psy, POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE, &val) == -ENODATA);
+	assert(val.intval == 7);
+	assert(eta.notify_on_resume);
+	sim.eta_reg04_err = 0;
+	assert(eta6965_resume(&client.dev) == 0);
+	assert(sim.psy_changed_calls == 2);
 
 	assert(eta6965_suspend(&client.dev) == 0);
 	assert(eta6965_psy_get_property(&psy, POWER_SUPPLY_PROP_USB_TYPE, &val) == -ENODATA);
 	assert(eta.notify_on_resume);
 	assert(eta6965_resume(&client.dev) == 0);
-	assert(sim.psy_changed_calls == 2);
+	assert(sim.psy_changed_calls == 3);
 
 	assert(eta6965_suspend(&client.dev) == 0);
 	sim.eta_reg08 = 0x24;
 	assert(eta6965_resume(&client.dev) == 0);
-	assert(sim.psy_changed_calls == 3);
+	assert(sim.psy_changed_calls == 4);
 
 	assert(eta6965_suspend(&client.dev) == 0);
 	assert(eta6965_resume(&client.dev) == 0);
-	assert(sim.psy_changed_calls == 3);
+	assert(sim.psy_changed_calls == 4);
 }
 
 static void case_eta_otg_suspend_resume(void)

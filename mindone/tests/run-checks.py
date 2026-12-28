@@ -124,6 +124,7 @@ CHECKS = {
     'wlan-suspend-action-filter': ('wlan-suspend-action-filter-check.py', [TREE]),
     'wlan-suspend-fw-own': ('wlan-suspend-fw-own-check.py', [TREE]),
     'wlan-suspend-rssi-monitor': ('wlan-suspend-rssi-monitor-check.py', [TREE]),
+    'wlan-wakeup-reason': ('wlan-wakeup-reason-check.py', [TREE]),
     'wmt-pinctrl': ('wmt-pinctrl-check.py', [TREE]),
     'wmt-sleep': ('wmt-sleep-check.py', [TREE]),
     'wmt-utc-sync': ('wmt-utc-sync-check.py', [TREE]),

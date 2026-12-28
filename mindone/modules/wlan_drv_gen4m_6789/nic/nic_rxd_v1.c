@@ -548,6 +548,21 @@ void nic_rxd_v1_check_wakeup_reason(
 				break;
 			}
 		}
+		if (!HAL_RX_STATUS_IS_HEADER_TRAN(prRxStatus)) {
+			if (u2PktLen >= sizeof(struct WLAN_MAC_HEADER)) {
+				struct WLAN_MAC_HEADER *prWlanMacHeader =
+					(struct WLAN_MAC_HEADER *)pvHeader;
+
+				DBGLOG(RX, STATE,
+					"802.11 frame fc=0x%04x len=%u wakeup host\n",
+					prWlanMacHeader->u2FrameCtrl, u2PktLen);
+			} else {
+				DBGLOG(RX, STATE,
+					"802.11 short frame len=%u wakeup host\n",
+					u2PktLen);
+			}
+			break;
+		}
 		if (u2PktLen < ETH_HLEN) {
 			DBGLOG(RX, STATE,
 				"Short data packet len=%u wakeup host\n",
@@ -567,7 +582,7 @@ void nic_rxd_v1_check_wakeup_reason(
 			}
 			u2Temp = *(uint16_t *) &pvHeader[ETH_HLEN + 4];
 			DBGLOG(RX, STATE,
-				"IP Pkt [" IPV4STR ",IPID:0x%04x] wakeup host",
+				"IP Pkt [" IPV4STR ",IPID:0x%04x] wakeup host\n",
 				IPV4TOSTR(&pvHeader[ETH_HLEN + 12]),
 				u2Temp);
 			break;

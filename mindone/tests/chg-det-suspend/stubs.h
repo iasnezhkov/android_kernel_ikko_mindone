@@ -96,6 +96,7 @@ enum power_supply_property {
 	POWER_SUPPLY_PROP_TYPE = 3,
 	POWER_SUPPLY_PROP_USB_TYPE = 4,
 	POWER_SUPPLY_PROP_VOLTAGE_NOW = 5,
+	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE = 6,
 };
 enum power_supply_type { POWER_SUPPLY_TYPE_UNKNOWN = 0, POWER_SUPPLY_TYPE_USB = 4 };
 union power_supply_propval { int intval; };
@@ -123,10 +124,18 @@ struct pinctrl { int dummy; };
 struct pinctrl_state { int dummy; };
 struct regulator_dev { int dummy; };
 
+#define ETA6965_REG_04 0x04
 #define ETA6965_REG_08 0x08
 #define REG08_VBUS_STAT_MASK 0xe0
 #define REG08_CHRG_STAT_MASK 0x18
 #define REG08_PG_STAT_MASK 0x04
+
+static inline u32 mindone_eta_decode_cv(u8 value)
+{
+	u32 code = (value & 0xf8U) >> 3;
+
+	return 3848000U + (code > 24U ? 24U : code) * 32000U;
+}
 
 static struct {
 	unsigned int pmic_0a88;
@@ -142,7 +151,9 @@ static struct {
 	int cancel_calls;
 	int psy_changed_calls;
 	u8 eta_reg08;
+	u8 eta_reg04;
 	int eta_io_err;
+	int eta_reg04_err;
 	int eta_ws_events;
 	bool eta_otg_hw;
 	int eta_otg_calls;
@@ -255,6 +266,8 @@ struct eta6965_device {
 	bool otg_desired;
 	bool suspend_reg08_valid;
 	u8 suspend_reg08;
+	bool suspend_reg04_valid;
+	u8 suspend_reg04;
 	struct delayed_work otg_off_work;
 	u8 otg_off_checks;
 	bool otg_off_notified;
@@ -291,7 +304,16 @@ static int mindone_eta_io_pin(void *ctx, int enable)
 
 static int mindone_eta_io_read(void *ctx, u8 reg, u8 *val)
 {
-	(void)ctx; assert(reg == ETA6965_REG_08);
+	(void)ctx;
+	assert(reg == ETA6965_REG_08 || reg == ETA6965_REG_04);
+	if (reg == ETA6965_REG_04) {
+		if (sim.eta_reg04_err)
+			return sim.eta_reg04_err;
+		if (sim.eta_io_err)
+			return sim.eta_io_err;
+		*val = sim.eta_reg04;
+		return 0;
+	}
 	if (sim.eta_io_err) return sim.eta_io_err;
 	*val = sim.eta_reg08;
 	return 0;

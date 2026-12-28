@@ -88,10 +88,15 @@ struct QUE {
 	uint32_t u4NumElem;
 };
 
+struct MSDU_TOKEN_INFO {
+	uint32_t u4UsedCnt;
+};
+
 struct GL_HIF_INFO {
 	bool fgIsPowerOff;
 	bool fgIsBackupIntSta;
 	uint32_t u4WakeupIntSta;
+	struct MSDU_TOKEN_INFO rTokenInfo;
 };
 
 struct BUS_INFO {
@@ -107,6 +112,7 @@ struct ADAPTER;
 struct GLUE_INFO {
 	struct ADAPTER *prAdapter;
 	void *hif_thread;
+	uint32_t u4ReadyFlag;
 	unsigned long ulFlag;
 	int waitq_hif;
 	struct GL_HIF_INFO rHifInfo;
@@ -143,6 +149,20 @@ static uint32_t g_tx_pending;
 static uint32_t g_ist_status;
 static int g_hif_auto_complete;
 static unsigned long g_hif_inject_busy_after;
+static int g_clear_token_after;
+static int g_clear_tx_after;
+static int g_hif_skip_fw_own_once;
+
+struct device {
+	int dummy;
+};
+
+static struct GLUE_INFO *g_active_glue;
+
+static struct GLUE_INFO *wlanGetGlueInfo(void)
+{
+	return g_active_glue;
+}
 
 static void set_bit(int nr, unsigned long *addr)
 {
@@ -152,6 +172,11 @@ static void set_bit(int nr, unsigned long *addr)
 static void clear_bit(int nr, unsigned long *addr)
 {
 	*addr &= ~BIT(nr);
+}
+
+static int test_bit(int nr, const unsigned long *addr)
+{
+	return (*addr & BIT(nr)) != 0;
 }
 
 static int kalHaltTryLock(void)
@@ -244,12 +269,15 @@ static void stub_set_dummy_reg(struct GLUE_INFO *prGlueInfo)
 	g_dummy_reg_calls++;
 }
 
-static struct GLUE_INFO *g_active_glue;
-
 static void wake_up_interruptible(int *wq)
 {
 	(void)wq;
 	g_wake_hif_calls++;
+	if (g_hif_skip_fw_own_once && g_active_glue) {
+		g_hif_skip_fw_own_once = 0;
+		clear_bit(GLUE_FLAG_HIF_FW_OWN_BIT, &g_active_glue->ulFlag);
+		return;
+	}
 	if (g_hif_auto_complete && g_active_glue && g_active_glue->prAdapter) {
 		g_active_glue->prAdapter->fgIsFwOwn = TRUE;
 	}
@@ -260,6 +288,13 @@ static void usleep_range(unsigned long min_us, unsigned long max_us)
 	(void)min_us;
 	(void)max_us;
 	g_usleep_calls++;
+	if (g_clear_token_after && g_active_glue &&
+	    g_usleep_calls == g_clear_token_after) {
+		g_active_glue->rHifInfo.rTokenInfo.u4UsedCnt = 0;
+	}
+	if (g_clear_tx_after && g_usleep_calls == g_clear_tx_after) {
+		g_tx_pending = 0;
+	}
 	if (g_hif_inject_busy_after && g_active_glue && g_usleep_calls == 2) {
 		g_active_glue->ulFlag |= g_hif_inject_busy_after;
 	}
@@ -269,3 +304,4 @@ void kalReleaseIdleFwOwnOnSuspend(struct GLUE_INFO *pr);
 void halSetFWOwn(IN struct ADAPTER *prAdapter, IN u_int8_t fgEnableGlobalInt);
 int mtk_cfg80211_suspend(struct wiphy *wiphy, struct cfg80211_wowlan *wow);
 int mtk_cfg80211_resume(struct wiphy *wiphy);
+static int mtk_axi_suspend_late(struct device *dev);

@@ -974,6 +974,27 @@ int mtk_axi_resume(IN struct platform_device *pdev)
 }
 
 #ifdef CONFIG_PM_SLEEP
+static int mtk_axi_suspend_late(struct device *dev)
+{
+	struct GLUE_INFO *prGlueInfo;
+
+	if (kalHaltTryLock())
+		return 0;
+
+	if (!kalIsHalted()) {
+		prGlueInfo = wlanGetGlueInfo();
+		if (prGlueInfo && prGlueInfo->u4ReadyFlag &&
+		    prGlueInfo->prAdapter) {
+#if CFG_SUPPORT_MULTITHREAD
+			kalReleaseIdleFwOwnOnSuspend(prGlueInfo);
+#endif
+		}
+	}
+
+	kalHaltUnlock();
+	return 0;
+}
+
 static int mtk_axi_suspend_noirq(struct device *dev)
 {
 	struct GLUE_INFO *prGlueInfo;
@@ -1040,6 +1061,7 @@ static void mtk_axi_complete(struct device *dev)
 }
 
 static const struct dev_pm_ops mtk_axi_pm_ops = {
+	.suspend_late = mtk_axi_suspend_late,
 	.suspend_noirq = mtk_axi_suspend_noirq,
 	.resume_noirq = mtk_axi_resume_noirq,
 	.complete = mtk_axi_complete,

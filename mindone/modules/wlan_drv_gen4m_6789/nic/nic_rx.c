@@ -3567,6 +3567,45 @@ void nicRxProcessRxReport(IN struct ADAPTER *prAdapter,
 }
 
 #if CFG_SUPPORT_WAKEUP_REASON_DEBUG
+static u_int8_t nicRxIsDeferredWakeupEvent(struct ADAPTER *prAdapter,
+					   struct SW_RFB *prSwRfb)
+{
+	struct mt66xx_chip_info *prChipInfo;
+	struct RX_DESC_OPS_T *prRxDescOps;
+	struct WIFI_EVENT *prEvent;
+	uint32_t u4PktLen;
+	uint32_t u4MinEventLen;
+
+	if (!prAdapter || !prAdapter->chip_info || !prSwRfb ||
+	    !prSwRfb->prRxStatus || !prSwRfb->pucRecvBuff)
+		return FALSE;
+
+	prChipInfo = prAdapter->chip_info;
+	prRxDescOps = prChipInfo->prRxDescOps;
+	if (!prRxDescOps || !prRxDescOps->nic_rxd_get_rx_byte_count)
+		return FALSE;
+
+	if (prSwRfb->ucPacketType != RX_PKT_TYPE_SW_DEFINED)
+		return FALSE;
+
+	if ((NIC_RX_GET_U2_SW_PKT_TYPE(prSwRfb->prRxStatus) &
+	     prChipInfo->u2RxSwPktBitMap) != prChipInfo->u2RxSwPktEvent)
+		return FALSE;
+
+	u4PktLen = prRxDescOps->nic_rxd_get_rx_byte_count(prSwRfb->prRxStatus);
+	u4MinEventLen = offsetof(struct WIFI_EVENT, ucExtenEID) +
+			sizeof(prEvent->ucExtenEID);
+	if (u4PktLen > CFG_RX_MAX_PKT_SIZE ||
+	    prChipInfo->rxd_size > u4PktLen ||
+	    u4PktLen - prChipInfo->rxd_size < u4MinEventLen)
+		return FALSE;
+
+	prEvent = (struct WIFI_EVENT *)(prSwRfb->pucRecvBuff +
+					prChipInfo->rxd_size);
+	return prEvent->ucEID == EVENT_ID_LAYER_0_EXT_MAGIC_NUM &&
+	       prEvent->ucExtenEID == EXT_EVENT_ID_MAX_AMSDU_LENGTH_UPDATE;
+}
+
 static void nicRxCheckWakeupReason(struct ADAPTER *prAdapter,
 				   struct SW_RFB *prSwRfb)
 {
@@ -3579,6 +3618,23 @@ static void nicRxCheckWakeupReason(struct ADAPTER *prAdapter,
 		DBGLOG(RX, ERROR,
 			"%s:: no nic_rxd_check_wakeup_reason??\n",
 			__func__);
+}
+
+static void nicRxHandleWakeupReason(struct ADAPTER *prAdapter,
+				    struct SW_RFB *prSwRfb,
+				    u_int8_t fgMorePending,
+				    u_int8_t *pfgWakeupPending)
+{
+	if (!*pfgWakeupPending && !kalIsWakeupByWlan(prAdapter))
+		return;
+
+	if (fgMorePending && nicRxIsDeferredWakeupEvent(prAdapter, prSwRfb)) {
+		*pfgWakeupPending = TRUE;
+		return;
+	}
+
+	*pfgWakeupPending = FALSE;
+	nicRxCheckWakeupReason(prAdapter, prSwRfb);
 }
 #endif /* CFG_SUPPORT_WAKEUP_REASON_DEBUG */
 
@@ -3775,6 +3831,9 @@ void nicRxProcessRFBs(IN struct ADAPTER *prAdapter)
 	struct QUE rTempRfbList;
 	struct QUE *prTempRfbList = &rTempRfbList;
 	uint32_t u4RxLoopCount, u4Tick;
+#if CFG_SUPPORT_WAKEUP_REASON_DEBUG
+	u_int8_t fgWakeupPending = FALSE;
+#endif
 
 	KAL_SPIN_LOCK_DECLARATION();
 
@@ -3816,9 +3875,14 @@ void nicRxProcessRFBs(IN struct ADAPTER *prAdapter)
 				if (!prSwRfb)
 					break;
 #if CFG_SUPPORT_WAKEUP_REASON_DEBUG
-				if (kalIsWakeupByWlan(prAdapter))
-					nicRxCheckWakeupReason(prAdapter,
-							       prSwRfb);
+				nicRxHandleWakeupReason(
+					prAdapter, prSwRfb,
+					QUEUE_IS_NOT_EMPTY(prTempRfbList) ||
+					(READ_ONCE(prRxCtrl->rReceivedRfbList
+							   .u4NumElem) != 0 &&
+					 (kalGetTimeTick() - u4Tick) <=
+						 RX_PROCESS_TIMEOUT),
+					&fgWakeupPending);
 #endif
 
 				/* Too many leading tabs -

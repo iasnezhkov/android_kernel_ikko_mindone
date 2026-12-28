@@ -160,7 +160,7 @@ static u32 eta_decode_iinlim(u8 value)
 
 static u32 eta_decode_cv(u8 value)
 {
-	return 3848000 + min_t(u32, (value & 0xf8) >> 3, 24) * 32000;
+	return mindone_eta_decode_cv(value);
 }
 
 static u32 eta_decode_iterm(u8 value)

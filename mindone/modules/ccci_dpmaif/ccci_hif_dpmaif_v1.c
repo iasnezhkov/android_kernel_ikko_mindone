@@ -4575,12 +4575,18 @@ static int dpmaif_resume(unsigned char hif_id)
 	if (drv1_dpmaif_check_power_down() == false) {
 		CCCI_DEBUG_LOG(0, TAG, "sys_resume no need restore\n");
 	} else {
-		/*IP power down before and need to restore*/
-		CCCI_NORMAL_LOG(0, TAG,
-			"sys_resume need to restore(0x%x, 0x%x, 0x%x)\n",
-			drv1_dpmaif_ul_get_rwidx(0),
-			drv1_dpmaif_ul_get_rwidx(1),
-			drv1_dpmaif_ul_get_rwidx(3));
+		unsigned int rw0 = drv1_dpmaif_ul_get_rwidx(0);
+		unsigned int rw1 = drv1_dpmaif_ul_get_rwidx(1);
+		unsigned int rw3 = drv1_dpmaif_ul_get_rwidx(3);
+
+		if (rw0 || rw1 || rw3)
+			CCCI_NORMAL_LOG(0, TAG,
+				"sys_resume need to restore(0x%x, 0x%x, 0x%x)\n",
+				rw0, rw1, rw3);
+		else
+			CCCI_DEBUG_LOG(0, TAG,
+				"sys_resume need to restore(0x%x, 0x%x, 0x%x)\n",
+				rw0, rw1, rw3);
 		/*flush and release UL descriptor*/
 		for (i = 0; i < DPMAIF_TXQ_NUM; i++) {
 			queue = &hif_ctrl->txq[i];

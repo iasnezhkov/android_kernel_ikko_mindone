@@ -5448,7 +5448,7 @@ void nicUpdateWakeupStatistics(IN struct ADAPTER *prAdapter,
 				rCurrent-prWakeupSta->rStartTime;
 		}
 		GET_CURRENT_SYSTIME(&prWakeupSta->rStartTime);
-		DBGLOG(RX, INFO, "wakeup frequency: %d",
+		DBGLOG(RX, INFO, "wakeup frequency: %d\n",
 			prWakeupSta->u2TimePerHundred);
 	}
 }

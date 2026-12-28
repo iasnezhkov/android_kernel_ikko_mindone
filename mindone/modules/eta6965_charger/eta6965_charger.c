@@ -84,6 +84,8 @@ struct eta6965_device {
 	bool			otg_desired;
 	bool			suspend_reg08_valid;
 	u8			suspend_reg08;
+	bool			suspend_reg04_valid;
+	u8			suspend_reg04;
 	struct delayed_work	otg_off_work;
 	u8			otg_off_checks;
 	bool			otg_off_notified;
@@ -783,8 +785,16 @@ static int eta6965_psy_get_property(struct power_supply *psy,
 						       &value->intval);
 			if (ret == -ENODATA) {
 				mutex_lock(&binding->eta->lock);
-				if (READ_ONCE(binding->eta->suspended))
-					binding->eta->notify_on_resume = true;
+				if (READ_ONCE(binding->eta->suspended)) {
+					if (property == POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE &&
+					    binding->eta->suspend_reg04_valid) {
+						value->intval = mindone_eta_decode_cv(
+							binding->eta->suspend_reg04);
+						ret = 0;
+					} else {
+						binding->eta->notify_on_resume = true;
+					}
+				}
 				mutex_unlock(&binding->eta->lock);
 			}
 		}
@@ -1010,6 +1020,9 @@ static int eta6965_suspend(struct device *dev)
 		eta->suspend_reg08_valid =
 			mindone_eta_io_read(eta, ETA6965_REG_08,
 					    &eta->suspend_reg08) == 0;
+		eta->suspend_reg04_valid =
+			mindone_eta_io_read(eta, ETA6965_REG_04,
+					    &eta->suspend_reg04) == 0;
 		eta->notify_on_resume = eta->otg_off_checks > 0;
 		eta->otg_off_checks = 0;
 		WRITE_ONCE(eta->suspended, true);
@@ -1047,6 +1060,7 @@ static int eta6965_resume(struct device *dev)
 				notify = true;
 		}
 		eta->suspend_reg08_valid = false;
+		eta->suspend_reg04_valid = false;
 		mutex_unlock(&eta->lock);
 
 		if (replay_otg) {

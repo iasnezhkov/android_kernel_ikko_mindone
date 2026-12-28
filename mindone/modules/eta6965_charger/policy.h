@@ -42,6 +42,12 @@
 #define ETA_PROPERTY_CHARGE_TERM_CURRENT 8
 
 int mindone_eta_call(void *context, u32 operation, u32 argument, u32 *output);
+static inline u32 mindone_eta_decode_cv(u8 value)
+{
+	u32 code = (value & 0xf8U) >> 3;
+
+	return 3848000U + (code > 24U ? 24U : code) * 32000U;
+}
 void mindone_eta_io_lock(void *context);
 void mindone_eta_io_unlock(void *context);
 u8 mindone_eta_io_suspended(void *context);

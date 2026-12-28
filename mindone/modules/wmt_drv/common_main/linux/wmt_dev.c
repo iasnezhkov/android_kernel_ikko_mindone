@@ -566,9 +566,9 @@ static UINT32 wmt_dev_tra_poll(VOID)
 		(*mtk_wcn_wlan_bus_tx_cnt_clr)();
 	else
 		WMT_ERR_FUNC("WMT-DEV:error chip type(%d)\n", chip_type);
-	WMT_INFO_FUNC("**poll_during_time = %d > %d, during_count = %d > %d, query\n",
-		      jiffies_to_msecs(poll_during_time), TIME_THRESHOLD_TO_TEMP_QUERY,
-		      jiffies_to_msecs(during_count), COUNT_THRESHOLD_TO_TEMP_QUERY);
+	WMT_DBG_FUNC("**poll_during_time = %d > %d, during_count = %d > %d, query\n",
+		     jiffies_to_msecs(poll_during_time), TIME_THRESHOLD_TO_TEMP_QUERY,
+		     jiffies_to_msecs(during_count), COUNT_THRESHOLD_TO_TEMP_QUERY);
 
 	return 0;
 }
@@ -664,7 +664,7 @@ LONG wmt_dev_tm_temp_query(VOID)
 			(now_time.tv_sec - query_time.tv_sec) > REFRESH_TIME)) {
 			query_cond = 1;
 
-			WMT_INFO_FUNC
+			WMT_DBG_FUNC
 				("It is long time (prev(%llu), now(%llu), > %d sec) not to query, query temp again..\n",
 				 query_time.tv_sec, now_time.tv_sec, REFRESH_TIME);
 			for (index = 0; index < HISTORY_NUM; index++)

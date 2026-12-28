@@ -5960,17 +5960,29 @@ void kalReleaseIdleFwOwnOnSuspend(struct GLUE_INFO *pr)
 	struct ADAPTER *prAdapter;
 	unsigned long ulBusyMask;
 	uint32_t u4Wait;
+	uint32_t u4Retry = 0;
 
 	if (!pr || !pr->prAdapter || !pr->hif_thread)
 		return;
 
 	prAdapter = pr->prAdapter;
-	if (kalIsResetting() ||
-	    READ_ONCE(pr->rHifInfo.fgIsPowerOff) ||
-	    READ_ONCE(prAdapter->fgIsFwOwn))
-		return;
-
 	ulBusyMask = GLUE_FLAG_HIF_PROCESS & ~GLUE_FLAG_HIF_FW_OWN;
+	for (u4Wait = 0; u4Wait <= 15; u4Wait++) {
+		if (kalIsResetting() ||
+		    READ_ONCE(pr->rHifInfo.fgIsPowerOff) ||
+		    READ_ONCE(prAdapter->fgIsFwOwn))
+			return;
+		if (GLUE_GET_REF_CNT(prAdapter->u4PwrCtrlBlockCnt) == 0 &&
+		    wlanGetTxPendingFrameCount(prAdapter) == 0 &&
+		    READ_ONCE(prAdapter->rPendingCmdQueue.u4NumElem) == 0 &&
+		    READ_ONCE(prAdapter->rTxCmdQueue.u4NumElem) == 0 &&
+		    (READ_ONCE(pr->ulFlag) & ulBusyMask) == 0 &&
+		    READ_ONCE(pr->rHifInfo.rTokenInfo.u4UsedCnt) == 0)
+			break;
+		if (u4Wait < 15)
+			usleep_range(500, 1000);
+	}
+
 	if (GLUE_GET_REF_CNT(prAdapter->u4PwrCtrlBlockCnt) != 0 ||
 	    wlanGetTxPendingFrameCount(prAdapter) != 0 ||
 	    READ_ONCE(prAdapter->rPendingCmdQueue.u4NumElem) != 0 ||
@@ -5984,8 +5996,19 @@ void kalReleaseIdleFwOwnOnSuspend(struct GLUE_INFO *pr)
 	for (u4Wait = 0; u4Wait < 20; u4Wait++) {
 		if (READ_ONCE(prAdapter->fgIsFwOwn) ||
 		    kalIsResetting() ||
+		    READ_ONCE(pr->rHifInfo.fgIsPowerOff) ||
 		    (READ_ONCE(pr->ulFlag) & ulBusyMask) != 0)
 			break;
+		if (u4Wait > 0 && u4Retry < 2 &&
+		    !test_bit(GLUE_FLAG_HIF_FW_OWN_BIT, &pr->ulFlag) &&
+		    GLUE_GET_REF_CNT(prAdapter->u4PwrCtrlBlockCnt) == 0 &&
+		    wlanGetTxPendingFrameCount(prAdapter) == 0 &&
+		    READ_ONCE(prAdapter->rPendingCmdQueue.u4NumElem) == 0 &&
+		    READ_ONCE(prAdapter->rTxCmdQueue.u4NumElem) == 0) {
+			u4Retry++;
+			set_bit(GLUE_FLAG_HIF_FW_OWN_BIT, &pr->ulFlag);
+			wake_up_interruptible(&pr->waitq_hif);
+		}
 		usleep_range(500, 1000);
 	}
 }
@@ -10236,7 +10259,7 @@ uint32_t kalSetSuspendFlagToEMI(IN struct ADAPTER
 	suspendFlag = (fgSuspend == TRUE) ? 0x11111111 : 0x22222222;
 
 	DBGLOG(INIT, TRACE,
-		"[EMI_Suspend] EmiPhyBase:0x%llx offset:0x%x set 0x%x",
+		"[EMI_Suspend] EmiPhyBase:0x%llx offset:0x%x set 0x%x\n",
 		(uint64_t)gConEmiPhyBase, u4Offset, suspendFlag);
 
 	wf_ioremap_write((gConEmiPhyBase + u4Offset), suspendFlag);
@@ -10285,7 +10308,7 @@ kalSyncTimeToFW(IN struct ADAPTER *prAdapter, IN u_int8_t fgInitCmd,
 			second, usecond);
 
 	DBGLOG(INIT, INFO,
-		"Sync kernel time %u %u", second, usecond);
+		"Sync kernel time %u %u\n", second, usecond);
 
 	u4SetBufferLen = sizeof(rChipConfigInfo);
 
@@ -10429,7 +10452,7 @@ void kalPrintUTC(char *msg_buf, int msg_buf_size)
 
 void kalPrintTrace(char *buffer, const int len)
 {
-	if (buffer[len - 1] == '\n')
+	if (len > 0 && buffer[len - 1] == '\n')
 		buffer[len - 1] = '\0';
 
 	if (len < WIFI_LOG_MSG_MAX) {
@@ -10458,20 +10481,24 @@ void kalPrintLog(const char *fmt, ...)
 {
 	char buffer[WIFI_LOG_MSG_BUFFER];
 	int ret = 0;
-	struct va_format vaf;
+	size_t len;
 	va_list args;
 
 	va_start(args, fmt);
-	vaf.fmt = fmt;
-	vaf.va = &args;
 	ret = vsnprintf(buffer, sizeof(buffer), fmt, args);
 	if (ret < 0) {
-		kalPrintLog("[%u] vsnprintf failed, ret: %d",
-			__LINE__, ret);
-	} else if (get_wifi_standalone_log_mode() == 1) {
-		kalPrintTrace(buffer, strlen(buffer));
+		pr_info("%s[%u] vsnprintf failed, ret: %d\n",
+			WLAN_TAG, __LINE__, ret);
 	} else {
-		pr_info("%s%s", WLAN_TAG, buffer);
+		len = strlen(buffer);
+		if (get_wifi_standalone_log_mode() == 1) {
+			if (len > 0)
+				kalPrintTrace(buffer, len);
+		} else if (len > 0 && buffer[len - 1] == '\n') {
+			pr_info("%s%s", WLAN_TAG, buffer);
+		} else {
+			pr_info("%s%s\n", WLAN_TAG, buffer);
+		}
 	}
 
 	va_end(args);
