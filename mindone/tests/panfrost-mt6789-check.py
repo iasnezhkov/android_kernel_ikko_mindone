@@ -335,7 +335,8 @@ SOURCE_INVARIANTS = (
         'bool opp_suspended;',
         'struct mutex opp_lock;')),
     ('panfrost_devfreq.c', (
-        '.polling_ms = 10,',
+        '.polling_ms = 8,',
+        'status->total_time >= 100 ? status->busy_time / (status->total_time / 100) : 0,',
         'pfdevfreq->gov_data.upthreshold = 40;',
         'pfdevfreq->gov_data.downdifferential = 10;')),
     ('panfrost_gki_compat.h', (

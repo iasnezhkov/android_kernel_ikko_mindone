@@ -260,6 +260,35 @@ static void case_mux_routing(void)
 	assert(seninf->stream_count == 0 && ssim.sensor_streaming == 0 && ssim.clk_enabled == 0);
 	assert(ssim.vcore.uv == 0);
 
+	struct mindone_seninf_route r_cama_off = { MINDONE_SENINF_TARGET_CAMA_RAW, 0, 0, false };
+	struct mindone_seninf_route r_pdaf_off = { MINDONE_SENINF_TARGET_CAMSV_PDAF, 0, 0, false };
+	struct mindone_seninf_route r_raw_off = { MINDONE_SENINF_TARGET_CAMSV_RAW, 0, 0, false };
+	assert(seninf_command(&seninf->sd, MINDONE_V4L2_CMD_SENINF_ROUTE, &r_cama_off) == 0);
+	assert(seninf_command(&seninf->sd, MINDONE_V4L2_CMD_SENINF_ROUTE, &r_pdaf_off) == 0);
+	assert(seninf_command(&seninf->sd, MINDONE_V4L2_CMD_SENINF_ROUTE, &r_raw) == 0);
+	assert(seninf_s_stream(&seninf->sd, 1) == 0);
+	assert(seninf->stream_count == 1);
+	writel(readl(seninf->base + SENINF_REG_MUX_CTRL_0) | BIT(20),
+	       seninf->base + SENINF_REG_MUX_CTRL_0);
+	assert(seninf_command(&seninf->sd, MINDONE_V4L2_CMD_SENINF_ROUTE, &r_pdaf) == 0);
+	assert(seninf_s_stream(&seninf->sd, 1) == 0);
+	assert(seninf->stream_count == 2);
+	assert((readl(seninf->base + SENINF_REG_MUX_CTRL_0) & BIT(20)) != 0);
+	assert((readl(seninf->base + SENINF_CAM_MUX_EN) & (BIT(5) | BIT(6))) == (BIT(5) | BIT(6)));
+	assert(readl(pbase + SENINF_REG_CSI2_S1_DI_CTRL) != 0);
+	writel(readl(seninf->base + SENINF_REG_MUX1_CTRL_0) | BIT(20),
+	       seninf->base + SENINF_REG_MUX1_CTRL_0);
+	assert(seninf_command(&seninf->sd, MINDONE_V4L2_CMD_SENINF_ROUTE, &r_raw_off) == 0);
+	assert(seninf_s_stream(&seninf->sd, 0) == 0);
+	assert(seninf->stream_count == 1);
+	assert((readl(seninf->base + SENINF_REG_MUX1_CTRL_0) & BIT(20)) != 0);
+	assert((readl(seninf->base + SENINF_CAM_MUX_EN) & BIT(5)) == 0);
+	assert((readl(seninf->base + SENINF_CAM_MUX_EN) & BIT(6)) != 0);
+	assert(readl(pbase + SENINF_REG_CSI2_S0_DI_CTRL) == 0);
+	assert(seninf_command(&seninf->sd, MINDONE_V4L2_CMD_SENINF_ROUTE, &r_pdaf_off) == 0);
+	assert(seninf_s_stream(&seninf->sd, 0) == 0);
+	assert(seninf->stream_count == 0 && ssim.clk_enabled == 0);
+
 	ssim.sensor_stream_fail_rc = -EIO;
 	assert(seninf_s_stream(&seninf->sd, 1) == -EIO);
 	assert(seninf->stream_count == 0 && ssim.clk_enabled == 0 && !seninf->phy_powered && ssim.vcore.uv == 0);
