@@ -217,7 +217,9 @@ struct device {
 	int refcount;
 };
 struct file;
+#if !defined(__linux__)
 typedef long long loff_t;
+#endif
 struct attribute { const char *name; };
 struct device_attribute { struct attribute attr; };
 struct bin_attribute {
