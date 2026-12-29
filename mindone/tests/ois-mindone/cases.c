@@ -125,6 +125,12 @@ static void case_boot_and_park(void)
 	assert(strstr(buf, "powered=1 ready=1 sensor_idx=1 chip_id=0x5a30 target=ois active=ois reg0a=0x0001 reg26=0x0002") != NULL);
 	assert(telemetry_show(&client.dev, NULL, buf) > 0);
 	assert(strstr(buf, "id=0x5a30") != NULL && strstr(buf, "x=16 y=-25") != NULL);
+	{
+		int log_before = sim.log_count;
+		assert(pos_xy_show(&client.dev, NULL, buf) > 0);
+		assert(strstr(buf, "x=16 y=-25 tick=") != NULL);
+		assert(sim.log_count - log_before == 3);
+	}
 
 	assert(mode_store(&client.dev, NULL, "center\n", 7) == 7);
 	assert(ois->active_mode == OIS_MODE_CENTER && sim.regs[0x0a] == 0x0000);
@@ -137,6 +143,8 @@ static void case_boot_and_park(void)
 	assert(ois->target_mode == OIS_MODE_OIS);
 	assert(sim.regs[0x0a] == 0x0000);
 	assert(telemetry_show(&client.dev, NULL, buf) > 0);
+	assert(strcmp(buf, "offline\n") == 0);
+	assert(pos_xy_show(&client.dev, NULL, buf) > 0);
 	assert(strcmp(buf, "offline\n") == 0);
 	stub_free_all();
 }

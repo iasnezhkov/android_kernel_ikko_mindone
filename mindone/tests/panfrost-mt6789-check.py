@@ -335,8 +335,8 @@ SOURCE_INVARIANTS = (
         'bool opp_suspended;',
         'struct mutex opp_lock;')),
     ('panfrost_devfreq.c', (
-        '.polling_ms = 15,',
-        'pfdevfreq->gov_data.upthreshold = 50;',
+        '.polling_ms = 10,',
+        'pfdevfreq->gov_data.upthreshold = 40;',
         'pfdevfreq->gov_data.downdifferential = 10;')),
     ('panfrost_gki_compat.h', (
         '#define drm_gem_objects_lookup\t\tpanfrost_compat_gem_objects_lookup',

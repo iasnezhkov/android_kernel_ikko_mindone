@@ -445,10 +445,35 @@ static ssize_t telemetry_show(struct device *dev, struct device_attribute *attr,
 }
 static DEVICE_ATTR_RO(telemetry);
 
+static ssize_t pos_xy_show(struct device *dev, struct device_attribute *attr,
+			   char *buf)
+{
+	struct ois_mindone *ois = dev_get_drvdata(dev);
+	u16 px, py, tick;
+	int ret;
+
+	ret = mutex_lock_interruptible(&ois->lock);
+	if (ret)
+		return ret;
+	if (!ois->ready || !atomic_read(&ois->powered)) {
+		mutex_unlock(&ois->lock);
+		return sysfs_emit(buf, "offline\n");
+	}
+	ret = ois_read_reg(ois, OIS_REG_POS_X, &px) ||
+	      ois_read_reg(ois, OIS_REG_POS_Y, &py) ||
+	      ois_read_reg(ois, OIS_REG_TICK, &tick);
+	mutex_unlock(&ois->lock);
+	if (ret)
+		return sysfs_emit(buf, "offline\n");
+	return sysfs_emit(buf, "x=%d y=%d tick=%u\n", (s16)px, (s16)py, tick);
+}
+static DEVICE_ATTR_RO(pos_xy);
+
 static struct attribute *ois_mindone_attrs[] = {
 	&dev_attr_mode.attr,
 	&dev_attr_status.attr,
 	&dev_attr_telemetry.attr,
+	&dev_attr_pos_xy.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(ois_mindone);
