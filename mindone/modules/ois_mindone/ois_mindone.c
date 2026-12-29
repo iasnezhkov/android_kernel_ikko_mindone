@@ -453,6 +453,16 @@ static struct attribute *ois_mindone_attrs[] = {
 };
 ATTRIBUTE_GROUPS(ois_mindone);
 
+static BLOCKING_NOTIFIER_HEAD(ois_power_chain);
+
+int imgsensor_power_notify_event(unsigned long action,
+				 const struct imgsensor_power_event *event)
+{
+	return blocking_notifier_call_chain(&ois_power_chain, action,
+					    (void *)event);
+}
+EXPORT_SYMBOL_GPL(imgsensor_power_notify_event);
+
 static int ois_mindone_probe(struct i2c_client *client)
 {
 	struct ois_mindone *ois;
@@ -478,11 +488,11 @@ static int ois_mindone_probe(struct i2c_client *client)
 		return dev_err_probe(&client->dev, ret,
 				     "i2c slow_target setup\n");
 
-	ret = imgsensor_power_register_notifier(&ois->nb);
+	ret = blocking_notifier_chain_register(&ois_power_chain, &ois->nb);
 	if (ret) {
 		mtk_i2c_set_slow_target(client->adapter->nr, client->addr, 0);
 		return dev_err_probe(&client->dev, ret,
-				     "imgsensor power notifier\n");
+				     "ois power notifier\n");
 	}
 	pm_runtime_set_suspended(&client->dev);
 	pm_runtime_enable(&client->dev);
@@ -495,7 +505,7 @@ static void ois_mindone_remove(struct i2c_client *client)
 
 	pm_runtime_disable(&client->dev);
 	pm_runtime_set_suspended(&client->dev);
-	imgsensor_power_unregister_notifier(&ois->nb);
+	blocking_notifier_chain_unregister(&ois_power_chain, &ois->nb);
 	atomic_inc(&ois->seq);
 	atomic_set(&ois->powered, 0);
 	cancel_delayed_work_sync(&ois->boot_work);

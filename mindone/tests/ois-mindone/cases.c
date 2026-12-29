@@ -52,7 +52,9 @@ static void case_probe_remove(void)
 	assert(sim.pm_enabled == 1 && sim.pm_suspended == 1);
 
 	struct imgsensor_power_event ev = { .sensor_idx = 0 };
-	assert(ois_power_event(&ois->nb, IMGSENSOR_POWER_ON, &ev) == NOTIFY_OK);
+	assert(imgsensor_power_notify_event(IMGSENSOR_POWER_ON, &ev) == NOTIFY_OK);
+	assert(imgsensor_power_notify_event(IMGSENSOR_POWER_OFF, NULL) == NOTIFY_OK);
+	assert(imgsensor_power_notify_event(IMGSENSOR_POWER_ON, &ev) == NOTIFY_OK);
 	stub_now_ms += 350;
 	ois_boot_work(&ois->boot_work.work);
 	assert(ois->ready && ois->active_mode == OIS_MODE_OIS && sim.regs[0x0a] == 0x0001);
@@ -60,6 +62,7 @@ static void case_probe_remove(void)
 	ois_mindone_remove(&client);
 	assert(sim.unregister_calls == 1);
 	assert(sim.registered_nb == NULL);
+	assert(imgsensor_power_notify_event(IMGSENSOR_POWER_ON, &ev) == NOTIFY_DONE);
 	assert(sim.regs[0x0a] == 0x0000);
 	assert(!ois->ready && ois->active_mode == OIS_MODE_OFF);
 	assert(sim.slow_hz == 0);

@@ -1658,6 +1658,7 @@ ddk_module(
     deps = [
         ":mindone_headers",
         ":mindone_batch_l0_4",
+        ":mindone_batch_l2_1",
     ],
 )
 
@@ -4413,7 +4414,6 @@ ddk_submodule(
     deps = [
         ":mindone_headers",
         ":mindone_batch_l0_4",
-        ":imgsensor_isp6s",
     ],
 )
 

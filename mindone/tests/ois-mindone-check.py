@@ -59,15 +59,19 @@ def bindings(tree):
     if not re.search(r'camera_main_ois@69\s*\{[^}]*compatible\s*=\s*"mindone,ois-5a30";[^}]*reg\s*=\s*<0x69>;',
                      overlay, re.S):
         fail(f'camera_main_ois@69 binding missing in {OVERLAY_DTS}')
-    if 'ois_mindone.ko' not in (tree / LOAD).read_text().split():
-        fail(f'ois_mindone.ko missing from {LOAD}')
+    for rel in (LOAD, 'mindone/modules/modules.load'):
+        mods = (tree / rel).read_text().split()
+        if 'ois_mindone.ko' not in mods:
+            fail(f'ois_mindone.ko missing from {rel}')
+        if 'imgsensor_isp6s.ko' in mods and mods.index('ois_mindone.ko') > mods.index('imgsensor_isp6s.ko'):
+            fail(f'ois_mindone.ko must precede imgsensor_isp6s.ko in {rel}')
 
 
 def unit(source):
     start = source.index('#define OIS_BUS_HZ')
     end = source.index('static struct attribute *ois_mindone_attrs')
     body = source[start:end]
-    probe_start = source.index('static int ois_mindone_probe')
+    probe_start = source.index('static BLOCKING_NOTIFIER_HEAD(ois_power_chain)')
     probe_end = source.index('static const struct of_device_id ois_mindone_of_match')
     probe = source[probe_start:probe_end]
     return '\n'.join(['#include "stubs.h"', body, probe, '#include "cases.c"']) + '\n'

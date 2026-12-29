@@ -281,20 +281,39 @@ static int mtk_i2c_set_slow_target(int nr, u16 addr, unsigned int hz)
 	return 0;
 }
 
-static int imgsensor_power_register_notifier(struct notifier_block *nb)
+struct blocking_notifier_head {
+	struct notifier_block *head;
+};
+#define BLOCKING_NOTIFIER_HEAD(name) struct blocking_notifier_head name = { NULL }
+#define EXPORT_SYMBOL_GPL(sym)
+
+static int blocking_notifier_chain_register(struct blocking_notifier_head *nh,
+					    struct notifier_block *nb)
 {
 	if (sim.notifier_fail_rc)
 		return sim.notifier_fail_rc;
+	nh->head = nb;
 	sim.registered_nb = nb;
 	return 0;
 }
 
-static int imgsensor_power_unregister_notifier(struct notifier_block *nb)
+static int blocking_notifier_chain_unregister(struct blocking_notifier_head *nh,
+					      struct notifier_block *nb)
 {
 	sim.unregister_calls++;
+	if (nh->head == nb)
+		nh->head = NULL;
 	if (sim.registered_nb == nb)
 		sim.registered_nb = NULL;
 	return 0;
+}
+
+static int blocking_notifier_call_chain(struct blocking_notifier_head *nh,
+					unsigned long val, void *v)
+{
+	if (nh->head && nh->head->notifier_call)
+		return nh->head->notifier_call(nh->head, val, v);
+	return NOTIFY_DONE;
 }
 
 static bool mod_delayed_work(struct workqueue_struct *wq,

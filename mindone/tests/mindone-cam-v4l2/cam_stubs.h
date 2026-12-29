@@ -216,12 +216,25 @@ struct device {
 	int (*pm_runtime_suspend_cb)(struct device *dev);
 	int refcount;
 };
+struct file;
+typedef long long loff_t;
 struct attribute { const char *name; };
 struct device_attribute { struct attribute attr; };
-struct attribute_group { struct attribute **attrs; };
+struct bin_attribute {
+	struct attribute attr;
+	size_t size;
+	ssize_t (*read)(struct file *, struct kobject *, const struct bin_attribute *,
+			char *, loff_t, size_t);
+};
+struct attribute_group {
+	struct attribute **attrs;
+	const struct bin_attribute *const *bin_attrs;
+};
 
+#define kobj_to_dev(k) container_of((k), struct device, kobj)
 #define DEVICE_ATTR_RO(n) struct device_attribute dev_attr_##n = { .attr = { .name = #n } }
 #define DEVICE_ATTR_RW(n) struct device_attribute dev_attr_##n = { .attr = { .name = #n } }
+#define BIN_ATTR_RO(n, s) struct bin_attribute bin_attr_##n = { .attr = { .name = #n }, .size = (s), .read = n##_read }
 
 struct dev_pm_ops {
 	int (*suspend)(struct device *dev);

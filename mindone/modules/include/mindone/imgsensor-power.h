@@ -3,8 +3,6 @@
 #ifndef MINDONE_IMGSENSOR_POWER_H
 #define MINDONE_IMGSENSOR_POWER_H
 
-#include <linux/notifier.h>
-
 enum imgsensor_power_action {
 	IMGSENSOR_POWER_PIN_ON = 1,
 	IMGSENSOR_POWER_ON,
@@ -16,7 +14,7 @@ struct imgsensor_power_event {
 	const char *pin;
 };
 
-int imgsensor_power_register_notifier(struct notifier_block *nb);
-int imgsensor_power_unregister_notifier(struct notifier_block *nb);
+int imgsensor_power_notify_event(unsigned long action,
+				 const struct imgsensor_power_event *event);
 
 #endif

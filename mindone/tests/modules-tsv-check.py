@@ -23,13 +23,20 @@ def generate(tree):
     build = (tree / 'mindone/modules/BUILD.bazel').read_text()
     targets = {}
     umbrellas = {}
+    submodules = set()
+    module_deps = {}
     for kind, block in re.findall(r'^(ddk_module|ddk_submodule)\(\n(.*?)\n\)\n', build, re.M | re.S):
         name = re.search(r'^    name = "([^"]+)"', block, re.M)[1]
         out_match = re.search(r'^    out = "([^"]+)"', block, re.M)
+        deps_match = re.search(r'^    deps = \[(.*?)\]', block, re.M | re.S)
+        deps_list = re.findall(r'":([^"]+)"', deps_match[1]) if deps_match else []
         if not out_match:
-            deps_match = re.search(r'^    deps = \[(.*?)\]', block, re.M | re.S)
-            umbrellas[name] = re.findall(r'":([^"]+)"', deps_match[1]) if deps_match else []
+            umbrellas[name] = deps_list
             continue
+        if kind == 'ddk_submodule':
+            submodules.add(name)
+        else:
+            module_deps[name] = deps_list
         out = out_match[1]
         sources = re.search(r'^    srcs = \[(.*?)\]', block, re.M | re.S)
         directories = sorted({path.split('/')[0] for path in re.findall(r'"([^"]+)"', sources[1])}) if sources else []
@@ -39,6 +46,10 @@ def generate(tree):
         if name in targets or not directories:
             raise ValueError(f'{name}: duplicate target or no sources')
         targets[name] = (out, directories)
+    for mod_name, deps_list in module_deps.items():
+        bad = sorted(set(deps_list) & submodules)
+        if bad:
+            raise ValueError(f'ddk_module {mod_name} depends directly on ddk_submodule(s): {", ".join(bad)}')
     group = re.search(r'^kernel_module_group\(\n    name = "mindone_modules",\n    srcs = \[(.*?)\]', build, re.M | re.S)
     raw_selected = set(re.findall(r'":([^"]+)"', group[1]))
     selected = set()

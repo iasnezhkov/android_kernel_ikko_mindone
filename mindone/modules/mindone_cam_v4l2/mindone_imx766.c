@@ -13,6 +13,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
+#include <linux/sysfs.h>
 #include <linux/unaligned.h>
 #include <media/v4l2-async.h>
 #include <media/v4l2-ctrls.h>
@@ -64,6 +65,7 @@ static unsigned int autosuspend_ms = IMX766_AUTOSUSPEND_MS;
 module_param(autosuspend_ms, uint, 0644);
 MODULE_PARM_DESC(autosuspend_ms, "runtime PM warm standby delay in ms (0..3000)");
 #define IMX766_EEPROM_I2C_ADDR		0x50
+#define IMX766_EEPROM_SIZE		8192
 #define IMX766_EEPROM_OTP_VALID_OFF	0x0000
 #define IMX766_EEPROM_QSC_OFF		0x109b
 #define IMX766_EEPROM_READ_CHUNK	64
@@ -234,6 +236,9 @@ struct mindone_imx766 {
 	bool lens_linked;
 	struct mutex lock;
 	const struct imx766_mode *cur_mode;
+	u8 *eeprom_data;
+	bool eeprom_attempted;
+	bool eeprom_valid;
 	u8 *qsc_data;
 	u8 qsc_checksum;
 	bool qsc_attempted;
@@ -450,11 +455,51 @@ static int imx766_validate_and_store_qsc(struct mindone_imx766 *sensor,
 	return 0;
 }
 
+static int imx766_load_eeprom_cache_locked(struct mindone_imx766 *sensor)
+{
+	u8 *buf;
+	int ret;
+
+	if (sensor->eeprom_valid && sensor->eeprom_data)
+		return 0;
+	if (sensor->eeprom_attempted)
+		return -ENODATA;
+	if (!sensor->eeprom_data)
+		return -ENOMEM;
+
+	buf = kmalloc(IMX766_EEPROM_SIZE, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+
+	ret = imx766_read_eeprom_i2c(sensor, 0, buf, IMX766_EEPROM_SIZE);
+	if (ret) {
+		kfree(buf);
+		return ret;
+	}
+	sensor->eeprom_attempted = true;
+	if (buf[IMX766_EEPROM_OTP_VALID_OFF] != 0x01) {
+		kfree(buf);
+		return -ENODATA;
+	}
+	memcpy(sensor->eeprom_data, buf, IMX766_EEPROM_SIZE);
+	sensor->eeprom_valid = true;
+	kfree(buf);
+	return 0;
+}
+
 static int imx766_load_qsc_i2c(struct mindone_imx766 *sensor)
 {
 	u8 valid_flag = 0;
 	u8 *buf;
 	int ret;
+
+	if (sensor->eeprom_valid && sensor->eeprom_data &&
+	    IMX766_EEPROM_QSC_OFF + IMX766_QSC_SIZE + 1 <= IMX766_EEPROM_SIZE) {
+		sensor->qsc_attempted = true;
+		return imx766_validate_and_store_qsc(
+			sensor, sensor->eeprom_data + IMX766_EEPROM_QSC_OFF,
+			IMX766_QSC_SIZE + 1);
+	}
 
 	ret = imx766_read_eeprom_i2c(sensor, IMX766_EEPROM_OTP_VALID_OFF, &valid_flag, 1);
 	if (ret)
@@ -523,8 +568,10 @@ static int imx766_upload_qsc(struct mindone_imx766 *sensor)
 	size_t off = 0;
 	int ret;
 
-	if (!sensor->qsc_valid && !sensor->qsc_attempted)
+	if (!sensor->qsc_valid && !sensor->qsc_attempted) {
+		(void)imx766_load_eeprom_cache_locked(sensor);
 		imx766_load_qsc_nvmem(sensor);
+	}
 
 	if (!sensor->qsc_valid || !sensor->qsc_data) {
 		ret = imx766_write_reg8(sensor, IMX766_REG_QSC_EN, 0x00);
@@ -1311,6 +1358,54 @@ static ssize_t warm_stats_show(struct device *dev,
 }
 static DEVICE_ATTR_RO(warm_stats);
 
+static ssize_t eeprom_read(struct file *filp, struct kobject *kobj,
+			   const struct bin_attribute *attr,
+			   char *buf, loff_t off, size_t count)
+{
+	struct device *dev = kobj_to_dev(kobj);
+	struct v4l2_subdev *sd = dev_get_drvdata(dev);
+	struct mindone_imx766 *sensor = to_imx766(sd);
+	bool need_load;
+	int ret;
+
+	if (off < 0 || off >= IMX766_EEPROM_SIZE)
+		return 0;
+	if (count > IMX766_EEPROM_SIZE - (size_t)off)
+		count = IMX766_EEPROM_SIZE - (size_t)off;
+	if (!count)
+		return 0;
+
+	mutex_lock(&sensor->lock);
+	need_load = !sensor->eeprom_valid && !sensor->eeprom_attempted;
+	mutex_unlock(&sensor->lock);
+
+	if (need_load) {
+		ret = pm_runtime_resume_and_get(dev);
+		if (ret < 0)
+			return ret;
+		mutex_lock(&sensor->lock);
+		if (!sensor->eeprom_valid && !sensor->eeprom_attempted)
+			ret = imx766_load_eeprom_cache_locked(sensor);
+		else
+			ret = 0;
+		mutex_unlock(&sensor->lock);
+		pm_runtime_mark_last_busy(dev);
+		pm_runtime_put_autosuspend(dev);
+		if (ret < 0)
+			return ret;
+	}
+
+	mutex_lock(&sensor->lock);
+	if (!sensor->eeprom_valid || !sensor->eeprom_data) {
+		mutex_unlock(&sensor->lock);
+		return -ENODATA;
+	}
+	memcpy(buf, sensor->eeprom_data + off, count);
+	mutex_unlock(&sensor->lock);
+	return count;
+}
+static const BIN_ATTR_RO(eeprom, IMX766_EEPROM_SIZE);
+
 static struct attribute *imx766_attrs[] = {
 	&dev_attr_temp_c.attr,
 	&dev_attr_qsc_status.attr,
@@ -1318,8 +1413,14 @@ static struct attribute *imx766_attrs[] = {
 	NULL,
 };
 
+static const struct bin_attribute *const imx766_bin_attrs[] = {
+	&bin_attr_eeprom,
+	NULL,
+};
+
 static const struct attribute_group imx766_attr_group = {
 	.attrs = imx766_attrs,
+	.bin_attrs = imx766_bin_attrs,
 };
 
 static const struct v4l2_subdev_core_ops imx766_core_ops = {
@@ -1435,6 +1536,10 @@ static int imx766_probe(struct i2c_client *client)
 	if (!sensor)
 		return -ENOMEM;
 
+	sensor->eeprom_data = devm_kzalloc(&client->dev, IMX766_EEPROM_SIZE, GFP_KERNEL);
+	if (!sensor->eeprom_data)
+		return -ENOMEM;
+
 	sensor->client = client;
 	sensor->cur_mode = &imx766_modes[0];
 	sensor->lshift_reg = -1;
@@ -1532,6 +1637,7 @@ static int imx766_probe(struct i2c_client *client)
 		goto err_subdev;
 	}
 
+	(void)imx766_load_eeprom_cache_locked(sensor);
 	imx766_load_qsc_nvmem(sensor);
 	ret = sysfs_create_group(&client->dev.kobj, &imx766_attr_group);
 	if (ret) {

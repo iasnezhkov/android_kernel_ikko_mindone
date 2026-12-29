@@ -602,12 +602,47 @@ static void case_qsc_and_thermal(void)
 	isim.nvmem_has_valid = 0;
 	isim.nvmem_has_qsc = 0;
 	isim.eeprom_mem[IMX766_EEPROM_OTP_VALID_OFF] = 0x01;
+	isim.eeprom_mem[0x000b] = 0x5a;
+	isim.eeprom_mem[8191] = 0xa5;
 	build_valid_qsc(&isim.eeprom_mem[IMX766_EEPROM_QSC_OFF]);
+	sensor->eeprom_valid = false;
+	sensor->eeprom_attempted = false;
+	char eebuf[256];
+	int pm_before = client.dev.pm_usage;
+	assert(eeprom_read(NULL, &client.dev.kobj, &bin_attr_eeprom, eebuf, -1, 16) == 0);
+	assert(eeprom_read(NULL, &client.dev.kobj, &bin_attr_eeprom, eebuf, 0, 0) == 0);
+	assert(client.dev.pm_usage == pm_before);
+
+	isim.i2c_fail_addr = IMX766_EEPROM_I2C_ADDR;
+	isim.i2c_fail_rc = -EIO;
+	assert(eeprom_read(NULL, &client.dev.kobj, &bin_attr_eeprom, eebuf, 0, 64) == -EIO);
+	assert(!sensor->eeprom_valid && !sensor->eeprom_attempted);
+	assert(client.dev.pm_usage == pm_before);
+	isim.i2c_fail_addr = 0;
+	isim.i2c_fail_rc = 0;
+
+	isim.eeprom_mem[IMX766_EEPROM_OTP_VALID_OFF] = 0x00;
+	assert(eeprom_read(NULL, &client.dev.kobj, &bin_attr_eeprom, eebuf, 0, 64) == -ENODATA);
+	assert(!sensor->eeprom_valid && sensor->eeprom_attempted);
+	assert(client.dev.pm_usage == pm_before);
+
+	isim.eeprom_mem[IMX766_EEPROM_OTP_VALID_OFF] = 0x01;
+	sensor->eeprom_valid = false;
+	sensor->eeprom_attempted = false;
+	assert(eeprom_read(NULL, &client.dev.kobj, &bin_attr_eeprom, eebuf, 0, 64) == 64);
+	assert((u8)eebuf[0] == 0x01 && (u8)eebuf[0x000b] == 0x5a);
+	assert(sensor->eeprom_valid && client.dev.pm_usage == pm_before);
+	int i2c_after_load = isim.i2c_log_n;
+	assert(eeprom_read(NULL, &client.dev.kobj, &bin_attr_eeprom, eebuf, 8190, 16) == 2);
+	assert((u8)eebuf[1] == 0xa5);
+	assert(eeprom_read(NULL, &client.dev.kobj, &bin_attr_eeprom, eebuf, 8192, 16) == 0);
+	assert(isim.i2c_log_n == i2c_after_load);
 	sensor->qsc_valid = false;
 	sensor->qsc_attempted = false;
 	sensor->qsc_data = NULL;
 	assert(imx766_load_qsc_nvmem(sensor) == 0);
 	assert(sensor->qsc_valid);
+	assert(isim.i2c_log_n == i2c_after_load);
 	assert(sensor->qsc_checksum == isim.eeprom_mem[IMX766_EEPROM_QSC_OFF + IMX766_QSC_SIZE]);
 
 	client.dev.pm_active = 0;

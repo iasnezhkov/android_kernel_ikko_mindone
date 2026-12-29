@@ -54,20 +54,6 @@ MODULE_PARM_DESC(warm_hold_ms, "Deferred power-off hold in ms for warm flip hand
 
 static struct IMGSENSOR_HW *g_imgsensor_hw;
 
-static BLOCKING_NOTIFIER_HEAD(imgsensor_power_chain);
-
-int imgsensor_power_register_notifier(struct notifier_block *nb)
-{
-	return blocking_notifier_chain_register(&imgsensor_power_chain, nb);
-}
-EXPORT_SYMBOL_GPL(imgsensor_power_register_notifier);
-
-int imgsensor_power_unregister_notifier(struct notifier_block *nb)
-{
-	return blocking_notifier_chain_unregister(&imgsensor_power_chain, nb);
-}
-EXPORT_SYMBOL_GPL(imgsensor_power_unregister_notifier);
-
 static void imgsensor_power_notify(unsigned long action,
 				   enum IMGSENSOR_SENSOR_IDX sensor_idx,
 				   enum IMGSENSOR_HW_PIN pin)
@@ -78,7 +64,7 @@ static void imgsensor_power_notify(unsigned long action,
 			imgsensor_hw_pin_names[pin] : NULL,
 	};
 
-	blocking_notifier_call_chain(&imgsensor_power_chain, action, &event);
+	imgsensor_power_notify_event(action, &event);
 }
 
 static void imgsensor_hw_warm_off_work_fn(struct work_struct *work);
