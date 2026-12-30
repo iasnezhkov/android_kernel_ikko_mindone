@@ -1377,15 +1377,13 @@ bool mtk_drm_try_defer_backlight(struct mtk_drm_private *private,
 	    level > (unsigned int)(INT_MAX - 1))
 		return false;
 
-	if (atomic_read(&private->nonblock_inflight) != 2 ||
-	    READ_ONCE(mtk_crtc->enabled))
+	if (atomic_read(&private->nonblock_inflight) != 2)
 		return false;
 
 	encoded = (int)level + 1;
 	atomic_set(&mtk_crtc->pending_bl_level, encoded);
 	smp_mb();
-	if (!READ_ONCE(mtk_crtc->enabled) &&
-	    atomic_read(&private->nonblock_inflight) == 2)
+	if (atomic_read(&private->nonblock_inflight) == 2)
 		return true;
 
 	return atomic_cmpxchg(&mtk_crtc->pending_bl_level, encoded, 0) != encoded;

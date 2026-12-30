@@ -1821,8 +1821,10 @@ static void mtk_atomic_nonblock_work(struct kthread_work *work)
 	drm_atomic_state_get(state);
 	mtk_atomic_complete_locked(private, state, false);
 
-	if (job->wake_only && private->crtc[0] && (crtc_mask & 0x1))
+	if (job->wake_only && private->crtc[0] && (crtc_mask & 0x1)) {
+		atomic_set_release(&private->nonblock_inflight, 3);
 		mtk_drm_flush_pending_backlight_locked(private->crtc[0]);
+	}
 
 	for (i = MAX_CRTC - 1; i >= 0; i--) {
 		if (!(crtc_mask >> i & 0x1))

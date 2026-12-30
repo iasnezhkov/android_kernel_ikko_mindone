@@ -39,7 +39,8 @@
 #include "panfrost_perfcnt.h"
 #include "panfrost_uapi_ext.h"
 
-#define JOB_REQUIREMENTS (PANFROST_JD_REQ_FS | PANFROST_JD_REQ_CYCLE_COUNT)
+#define JOB_REQUIREMENTS (PANFROST_JD_REQ_FS | PANFROST_JD_REQ_CYCLE_COUNT | \
+			  PANFROST_JD_REQ_RW_SPLIT)
 
 static bool unstable_ioctls;
 module_param_unsafe(unstable_ioctls, bool, 0600);
@@ -132,6 +133,10 @@ static int panfrost_ioctl_get_param(struct drm_device *ddev, void *data, struct 
 
 	case DRM_PANFROST_PARAM_SELECTED_COHERENCY_EXT:
 		param->value = pfdev->features.selected_coherency;
+		break;
+
+	case DRM_PANFROST_PARAM_SUBMIT_CAPS_EXT:
+		param->value = PANFROST_SUBMIT_CAP_RW_SPLIT;
 		break;
 
 	default:
@@ -300,11 +305,18 @@ static int panfrost_ioctl_submit(struct drm_device *dev, void *data,
 	BUILD_BUG_ON(sizeof(*args) != 48);
 	BUILD_BUG_ON(offsetof(struct drm_panfrost_submit_v15, jm_ctx_handle) != 40);
 
-	if (!args->jc || args->pad)
+	if (!args->jc)
 		return -EINVAL;
 
 	if (args->requirements & ~JOB_REQUIREMENTS)
 		return -EINVAL;
+
+	if (args->requirements & PANFROST_JD_REQ_RW_SPLIT) {
+		if (args->pad > args->bo_handle_count)
+			return -EINVAL;
+	} else if (args->pad) {
+		return -EINVAL;
+	}
 
 	jm_ctx = panfrost_jm_ctx_from_handle(file, args->jm_ctx_handle);
 	if (!jm_ctx)
@@ -330,6 +342,8 @@ static int panfrost_ioctl_submit(struct drm_device *dev, void *data,
 	job->pfdev = pfdev;
 	job->jc = args->jc;
 	job->requirements = args->requirements;
+	job->write_bo_count = (args->requirements & PANFROST_JD_REQ_RW_SPLIT) ?
+			      args->pad : U32_MAX;
 	job->flush_id = panfrost_gpu_get_latest_flush_id(pfdev);
 	job->mmu = panfrost_mmu_ctx_get(file_priv->mmu);
 	job->jm_ctx = jm_ctx;

@@ -36,6 +36,7 @@ struct panfrost_job {
 	struct panfrost_gem_mapping **mappings;
 	struct drm_gem_object **bos;
 	u32 bo_count;
+	u32 write_bo_count;
 	struct panfrost_gem_mapping *inline_mappings[PANFROST_JOB_INLINE_BOS];
 	struct drm_gem_object *inline_bos[PANFROST_JOB_INLINE_BOS];
 

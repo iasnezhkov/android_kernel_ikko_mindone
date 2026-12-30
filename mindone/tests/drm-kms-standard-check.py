@@ -270,8 +270,7 @@ REQUIRED = (
         "atomic_read(&private->nonblock_inflight) != 2",
         "atomic_set(&mtk_crtc->pending_bl_level, encoded);",
         "smp_mb();",
-        "if (!READ_ONCE(mtk_crtc->enabled) &&",
-        "atomic_read(&private->nonblock_inflight) == 2",
+        "if (atomic_read(&private->nonblock_inflight) == 2)",
         "return atomic_cmpxchg(&mtk_crtc->pending_bl_level, encoded, 0) != encoded;")),
     (CRTC, "mtk_drm_flush_pending_backlight_locked", (
         "smp_mb();",
@@ -872,7 +871,8 @@ ORDERED = (
      ("wake_event = new_cs->event;",
       "new_cs->event = NULL;",
       "mtk_atomic_complete_locked(private, state, false);",
-      "if (job->wake_only && private->crtc[0] && (crtc_mask & 0x1))",
+      "if (job->wake_only && private->crtc[0] && (crtc_mask & 0x1)) {",
+      "atomic_set_release(&private->nonblock_inflight, 3);",
       "mtk_drm_flush_pending_backlight_locked(private->crtc[0]);",
       "mutex_unlock(&private->commit.lock);",
       "atomic_set_release(&private->nonblock_inflight, 0);",
@@ -1217,9 +1217,15 @@ MUTATIONS = (
      "	ret = mtk_drm_setbacklight_commit_locked(crtc, level);\n",
      "	ret = mtk_drm_setbacklight(crtc, level);\n"),
     ("wake-nonblock-drops-pending-bl-flush", DRIVER,
-     "	if (job->wake_only && private->crtc[0] && (crtc_mask & 0x1))\n"
-     "		mtk_drm_flush_pending_backlight_locked(private->crtc[0]);\n",
+     "	if (job->wake_only && private->crtc[0] && (crtc_mask & 0x1)) {\n"
+     "		atomic_set_release(&private->nonblock_inflight, 3);\n"
+     "		mtk_drm_flush_pending_backlight_locked(private->crtc[0]);\n"
+     "	}\n",
      ""),
+    ("wake-nonblock-drops-bl-defer-cutoff", DRIVER,
+     "		atomic_set_release(&private->nonblock_inflight, 3);\n"
+     "		mtk_drm_flush_pending_backlight_locked(private->crtc[0]);\n",
+     "		mtk_drm_flush_pending_backlight_locked(private->crtc[0]);\n"),
     ("wake-only-waits-vblanks", DRIVER,
      "		if (!std_kms_wake_only &&\n"
      "		    !mtk_drm_helper_get_opt(private->helper_opt,\n"

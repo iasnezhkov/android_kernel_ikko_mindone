@@ -299,13 +299,17 @@ static int panfrost_job_hw_submit(struct panfrost_job *job, int js)
 }
 
 static int panfrost_acquire_object_fences(struct drm_gem_object **bos,
-					  int bo_count,
-					  struct drm_sched_job *job)
+					  u32 bo_count,
+					  struct drm_sched_job *job,
+					  u32 write_bo_count)
 {
-	int i, ret;
+	u32 i;
+	int ret;
 
 	for (i = 0; i < bo_count; i++) {
-		bool write = to_panfrost_bo(bos[i])->noexec || bos[i]->dma_buf;
+		bool write = (write_bo_count != U32_MAX) ?
+			     (i < write_bo_count) :
+			     (to_panfrost_bo(bos[i])->noexec || bos[i]->dma_buf);
 
 		ret = dma_resv_reserve_fences(bos[i]->resv, 1);
 		if (ret)
@@ -321,15 +325,18 @@ static int panfrost_acquire_object_fences(struct drm_gem_object **bos,
 }
 
 static void panfrost_attach_object_fences(struct drm_gem_object **bos,
-					  int bo_count,
-					  struct dma_fence *fence)
+					  u32 bo_count,
+					  struct dma_fence *fence,
+					  u32 write_bo_count)
 {
-	int i;
+	u32 i;
 
 	for (i = 0; i < bo_count; i++) {
+		bool write = (write_bo_count != U32_MAX) ?
+			     (i < write_bo_count) :
+			     (to_panfrost_bo(bos[i])->noexec || bos[i]->dma_buf);
 		enum dma_resv_usage usage =
-			(to_panfrost_bo(bos[i])->noexec || bos[i]->dma_buf) ?
-			DMA_RESV_USAGE_WRITE : DMA_RESV_USAGE_READ;
+			write ? DMA_RESV_USAGE_WRITE : DMA_RESV_USAGE_READ;
 
 		dma_resv_add_fence(bos[i]->resv, fence, usage);
 	}
@@ -347,7 +354,7 @@ int panfrost_job_push(struct panfrost_job *job)
 		return ret;
 
 	ret = panfrost_acquire_object_fences(job->bos, job->bo_count,
-					     &job->base);
+					     &job->base, job->write_bo_count);
 	if (ret)
 		goto unlock;
 
@@ -368,7 +375,8 @@ int panfrost_job_push(struct panfrost_job *job)
 	mutex_unlock(&pfdev->sched_lock);
 
 	panfrost_attach_object_fences(job->bos, job->bo_count,
-				      job->render_done_fence);
+				      job->render_done_fence,
+				      job->write_bo_count);
 
 unlock:
 	drm_gem_unlock_reservations(job->bos, job->bo_count, &acquire_ctx);
