@@ -10,6 +10,7 @@
 #include <drm/mediatek_drm.h>
 #include <linux/types.h>
 #include <linux/io.h>
+#include <linux/kthread.h>
 #include <drm/drm_atomic.h>
 #include "mtk_drm_ddp_comp.h"
 #include "mtk_drm_plane.h"
@@ -190,7 +191,7 @@ struct mtk_drm_private {
 
 	unsigned int seg_id;
 
-	struct workqueue_struct *nonblock_wq;
+	struct kthread_worker *nonblock_worker;
 	atomic_t nonblock_inflight;
 	struct drm_file *mtk_hwc_file;
 };

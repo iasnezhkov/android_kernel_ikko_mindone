@@ -16,9 +16,9 @@
 #include "panfrost_devfreq.h"
 
 #define PANFROST_BOOST_FREQ_KHZ		790000
-#define PANFROST_PERF_BW_FREQ_HZ	900000000UL
+#define PANFROST_PERF_BW_FREQ_HZ	850000000UL
 #define PANFROST_MID_BW_FREQ_HZ		545000000UL
-#define PANFROST_BOOST_IDLE_GAP_NS	(20ULL * NSEC_PER_MSEC)
+#define PANFROST_BOOST_IDLE_GAP_NS	(12ULL * NSEC_PER_MSEC)
 #define PANFROST_BOOST_DELAY_MS		0U
 #define PANFROST_BOOST_HOLD_MS		36U
 #define PANFROST_MIN_SAMPLE_NS		(3ULL * NSEC_PER_MSEC)
@@ -35,13 +35,11 @@ void panfrost_devfreq_update_bw_locked(struct panfrost_devfreq *pfdevfreq,
 		return;
 
 	if (!pfdevfreq->opp_suspended) {
-		if ((freq >= PANFROST_BOOST_FREQ_HZ &&
-		     util >= pfdevfreq->gov_data.upthreshold) ||
-		    (freq >= PANFROST_PERF_BW_FREQ_HZ &&
-		     (util >= 10U || boosted)))
+		if (freq >= PANFROST_PERF_BW_FREQ_HZ ||
+		    (freq >= PANFROST_BOOST_FREQ_HZ &&
+		     (util >= pfdevfreq->gov_data.upthreshold || boosted)))
 			want_bw = PANFROST_GPU_PERF_BW_KBPS;
-		else if (freq >= PANFROST_MID_BW_FREQ_HZ &&
-			 (util >= 10U || boosted))
+		else if (freq >= PANFROST_MID_BW_FREQ_HZ)
 			want_bw = PANFROST_GPU_MID_BW_KBPS;
 	}
 	if (want_bw == pfdevfreq->cur_bw_kbps)
@@ -309,7 +307,7 @@ int panfrost_devfreq_init(struct panfrost_device *pfdev)
 
 	dev_pm_opp_put(opp);
 
-	pfdevfreq->gov_data.upthreshold = 45;
+	pfdevfreq->gov_data.upthreshold = 30;
 	pfdevfreq->gov_data.downdifferential = 10;
 
 	devfreq = devm_devfreq_add_device(dev, &panfrost_devfreq_profile,

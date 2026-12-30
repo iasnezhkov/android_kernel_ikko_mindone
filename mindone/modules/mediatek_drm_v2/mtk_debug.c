@@ -538,8 +538,8 @@ int mtk_drm_set_conn_backlight_level(unsigned int conn_id, unsigned int level)
 
 	mtk_dsi = container_of(conn, struct mtk_dsi, conn);
 
-	if (priv->nonblock_wq && atomic_read(&priv->nonblock_inflight))
-		flush_workqueue(priv->nonblock_wq);
+	if (priv->nonblock_worker && atomic_read(&priv->nonblock_inflight))
+		kthread_flush_worker(priv->nonblock_worker);
 
 	mutex_lock(&priv->commit.lock);
 	mtk_crtc = mtk_dsi->ddp_comp.mtk_crtc;

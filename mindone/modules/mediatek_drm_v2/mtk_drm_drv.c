@@ -306,7 +306,7 @@ static void __attribute__((unused)) mtk_atomic_schedule(struct mtk_drm_private *
 }
 
 struct mtk_atomic_nonblock {
-	struct work_struct work;
+	struct kthread_work work;
 	struct mtk_drm_private *private;
 	struct drm_atomic_state *state;
 	bool wake_only;
@@ -1531,8 +1531,9 @@ static void mtk_set_first_config(struct drm_device *dev,
 	}
 }
 
-static void mtk_atomic_complete(struct mtk_drm_private *private,
-				struct drm_atomic_state *state)
+static void mtk_atomic_complete_locked(struct mtk_drm_private *private,
+				       struct drm_atomic_state *state,
+				       bool wait_fences)
 {
 	struct drm_device *drm = private->drm;
 
@@ -1541,7 +1542,8 @@ static void mtk_atomic_complete(struct mtk_drm_private *private,
 			DRM_PLANE_COMMIT_ACTIVE_ONLY);
 		return;
 	}
-	mtk_atomic_wait_for_fences(drm, state, false);
+	if (wait_fences)
+		mtk_atomic_wait_for_fences(drm, state, false);
 
 	/*
 	 * Mediatek drm supports runtime PM, so plane registers cannot be
@@ -1629,6 +1631,12 @@ static void mtk_atomic_complete(struct mtk_drm_private *private,
 
 	drm_atomic_helper_cleanup_planes(drm, state);
 	drm_atomic_state_put(state);
+}
+
+static void mtk_atomic_complete(struct mtk_drm_private *private,
+				struct drm_atomic_state *state)
+{
+	mtk_atomic_complete_locked(private, state, true);
 }
 
 static void mtk_atomic_work(struct work_struct *work)
@@ -1763,7 +1771,7 @@ static bool mtk_atomic_event_pending(struct drm_atomic_state *state)
 	return false;
 }
 
-static void mtk_atomic_nonblock_work(struct work_struct *work)
+static void mtk_atomic_nonblock_work(struct kthread_work *work)
 {
 	struct mtk_atomic_nonblock *job =
 		container_of(work, struct mtk_atomic_nonblock, work);
@@ -1807,7 +1815,7 @@ static void mtk_atomic_nonblock_work(struct work_struct *work)
 	}
 
 	drm_atomic_state_get(state);
-	mtk_atomic_complete(private, state);
+	mtk_atomic_complete_locked(private, state, false);
 
 	for (i = MAX_CRTC - 1; i >= 0; i--) {
 		if (!(crtc_mask >> i & 0x1))
@@ -1872,9 +1880,9 @@ static int mtk_atomic_commit_nonblock(struct drm_device *drm,
 	job->private = private;
 	job->state = state;
 	job->wake_only = wake_only;
-	INIT_WORK(&job->work, mtk_atomic_nonblock_work);
+	kthread_init_work(&job->work, mtk_atomic_nonblock_work);
 	drm_atomic_state_get(state);
-	queue_work(private->nonblock_wq, &job->work);
+	kthread_queue_work(private->nonblock_worker, &job->work);
 
 	return 0;
 }
@@ -1899,7 +1907,7 @@ static int mtk_atomic_commit(struct drm_device *drm,
 
 	standard_kms = mtk_atomic_is_standard_kms(state);
 
-	if (async && standard_kms && private->nonblock_wq) {
+	if (async && standard_kms && private->nonblock_worker) {
 		wake_only = mtk_atomic_nonblock_wake_only(state);
 		if (wake_only || mtk_atomic_nonblock_ready(state)) {
 			DDP_PROFILE("[PROFILE] %s nonblock\n", __func__);
@@ -1916,8 +1924,8 @@ static int mtk_atomic_commit(struct drm_device *drm,
 		}
 	}
 
-	if (private->nonblock_wq)
-		flush_workqueue(private->nonblock_wq);
+	if (private->nonblock_worker)
+		kthread_flush_worker(private->nonblock_worker);
 
 	if (standard_kms)
 		mtk_atomic_wait_for_events(state);
@@ -7262,11 +7270,20 @@ static int mtk_drm_probe(struct platform_device *pdev)
 
 	mutex_init(&private->commit.lock);
 	INIT_WORK(&private->commit.work, mtk_atomic_work);
-	private->nonblock_wq = alloc_ordered_workqueue("mtk_drm_nonblock",
-						      WQ_MEM_RECLAIM | WQ_HIGHPRI);
-	if (!private->nonblock_wq)
-		DDPPR_ERR("%s: no nonblock workqueue, commits stay blocking\n",
-			__func__);
+	{
+		struct kthread_worker *worker =
+			kthread_create_worker(0, "mtk_drm_commit");
+
+		if (IS_ERR(worker)) {
+			DDPPR_ERR("%s: no nonblock kthread_worker (%ld), commits stay blocking\n",
+				__func__, PTR_ERR(worker));
+			private->nonblock_worker = NULL;
+		} else {
+			sched_set_fifo_low(worker->task);
+			wake_up_process(worker->task);
+			private->nonblock_worker = worker;
+		}
+	}
 	atomic_set(&private->nonblock_inflight, 0);
 
 	mtk_drm_helper_init(dev, &private->helper_opt);
@@ -7534,9 +7551,9 @@ err_node:
 	for (i = 0; i < DDP_COMPONENT_ID_MAX; i++)
 		of_node_put(private->comp_node[i]);
 err_wq:
-	if (private->nonblock_wq) {
-		destroy_workqueue(private->nonblock_wq);
-		private->nonblock_wq = NULL;
+	if (private->nonblock_worker) {
+		kthread_destroy_worker(private->nonblock_worker);
+		private->nonblock_worker = NULL;
 	}
 	return ret;
 }
@@ -7560,9 +7577,9 @@ static void mtk_drm_remove(struct platform_device *pdev)
 
 	drm_dev_unregister(drm);
 
-	if (private->nonblock_wq) {
-		destroy_workqueue(private->nonblock_wq);
-		private->nonblock_wq = NULL;
+	if (private->nonblock_worker) {
+		kthread_destroy_worker(private->nonblock_worker);
+		private->nonblock_worker = NULL;
 	}
 
 	mtk_drm_kms_deinit(drm);
@@ -7591,8 +7608,8 @@ static int mtk_drm_sys_suspend(struct device *dev)
 	int i;
 	bool wake_state = false;
 
-	if (private->nonblock_wq)
-		flush_workqueue(private->nonblock_wq);
+	if (private->nonblock_worker)
+		kthread_flush_worker(private->nonblock_worker);
 
 	/* check each CRTC suspend already */
 	for (i = 0; i < 3; i++) {

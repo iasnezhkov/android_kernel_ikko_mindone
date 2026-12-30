@@ -1381,10 +1381,10 @@ int mtk_drm_setbacklight(struct drm_crtc *crtc, unsigned int level)
 	struct mtk_drm_crtc *mtk_crtc = to_mtk_crtc(crtc);
 	struct mtk_drm_private *private = crtc->dev->dev_private;
 
-	if (private && private->nonblock_wq &&
+	if (private && private->nonblock_worker &&
 	    atomic_read(&private->nonblock_inflight) &&
 	    !READ_ONCE(mtk_crtc->enabled))
-		flush_workqueue(private->nonblock_wq);
+		kthread_flush_worker(private->nonblock_worker);
 
 	return mtk_drm_setbacklight_commit_locked(crtc, level);
 }
@@ -1401,10 +1401,10 @@ int mtk_drm_setbacklight_grp(struct drm_crtc *crtc, unsigned int level)
 	CRTC_MMP_EVENT_START(index, backlight_grp, (unsigned long)crtc,
 			level);
 
-	if (private && private->nonblock_wq &&
+	if (private && private->nonblock_worker &&
 	    atomic_read(&private->nonblock_inflight) &&
 	    !READ_ONCE(mtk_crtc->enabled))
-		flush_workqueue(private->nonblock_wq);
+		kthread_flush_worker(private->nonblock_worker);
 
 	DDP_MUTEX_LOCK(&mtk_crtc->lock, __func__, __LINE__);
 
