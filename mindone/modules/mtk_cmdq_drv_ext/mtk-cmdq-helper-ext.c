@@ -965,11 +965,8 @@ struct cmdq_pkt *cmdq_pkt_create(struct cmdq_client *client)
 }
 EXPORT_SYMBOL(cmdq_pkt_create);
 
-static void cmdq_pkt_destroy_work(struct work_struct *work_item)
+static void cmdq_pkt_destroy_now(struct cmdq_pkt *pkt)
 {
-	struct cmdq_pkt *pkt =
-		container_of(work_item, struct cmdq_pkt, destroy_work);
-
 	cmdq_log("%s pkt:%p ", __func__, pkt);
 	cmdq_pkt_free_buf(pkt);
 	kfree(pkt->flush_item);
@@ -980,6 +977,14 @@ static void cmdq_pkt_destroy_work(struct work_struct *work_item)
 #endif
 #endif
 	kfree(pkt);
+}
+
+static void cmdq_pkt_destroy_work(struct work_struct *work_item)
+{
+	struct cmdq_pkt *pkt =
+		container_of(work_item, struct cmdq_pkt, destroy_work);
+
+	cmdq_pkt_destroy_now(pkt);
 }
 
 void cmdq_pkt_destroy(struct cmdq_pkt *pkt)
@@ -1006,8 +1011,12 @@ void cmdq_pkt_destroy(struct cmdq_pkt *pkt)
 
 	pkt->task_alive = false;
 
-	INIT_WORK(&pkt->destroy_work, cmdq_pkt_destroy_work);
-	queue_work(cmdq_pkt_destroy_wq, &pkt->destroy_work);
+	if (client || (!in_interrupt() && !in_atomic() && !irqs_disabled())) {
+		cmdq_pkt_destroy_now(pkt);
+	} else {
+		INIT_WORK(&pkt->destroy_work, cmdq_pkt_destroy_work);
+		queue_work(cmdq_pkt_destroy_wq, &pkt->destroy_work);
+	}
 
 	diff = sched_clock() - start;
 	if (diff >= 4000000) /* 4 ms*/
@@ -2379,12 +2388,15 @@ static void cmdq_pkt_err_irq_dump(struct cmdq_pkt *pkt)
 	cmdq_util_helper->error_disable();
 }
 
+static void cmdq_pkt_flush_q_done_cb(struct cmdq_cb_data data);
+
 static void cmdq_flush_async_cb(struct cmdq_cb_data data)
 {
 	struct cmdq_pkt *pkt = (struct cmdq_pkt *)data.data;
 	struct cmdq_flush_item *item = pkt->flush_item;
 	struct cmdq_cb_data user_data = {
 		.data = item->data, .err = data.err };
+	bool is_done_cb = (item->cb == cmdq_pkt_flush_q_done_cb);
 
 	cmdq_log("%s pkt:%p", __func__, pkt);
 
@@ -2393,7 +2405,8 @@ static void cmdq_flush_async_cb(struct cmdq_cb_data data)
 
 	if (item->cb)
 		item->cb(user_data);
-	complete(&pkt->cmplt);
+	if (!is_done_cb)
+		complete(&pkt->cmplt);
 }
 #endif
 
@@ -2645,7 +2658,7 @@ s32 cmdq_pkt_flush_async(struct cmdq_pkt *pkt,
 	pkt->err_cb.cb = cmdq_pkt_err_dump_cb;
 	pkt->err_cb.data = pkt;
 
-	pkt->rec_irq = 0;
+	WRITE_ONCE(pkt->rec_irq, 0);
 	pkt->rec_submit = sched_clock();
 #else
 	pkt->cb.cb = cb;
@@ -2653,10 +2666,10 @@ s32 cmdq_pkt_flush_async(struct cmdq_pkt *pkt,
 #endif
 
 	mutex_lock(&client->chan_mutex);
+	WRITE_ONCE(pkt->task_alloc, false);
 	err = mbox_send_message(client->chan, pkt);
-	if (!pkt->task_alloc)
+	if (!READ_ONCE(pkt->task_alloc) && !READ_ONCE(pkt->rec_irq))
 		err = -ENOMEM;
-	/* We can send next packet immediately, so just call txdone. */
 	mbox_client_txdone(client->chan, 0);
 	mutex_unlock(&client->chan_mutex);
 
@@ -2774,6 +2787,7 @@ EXPORT_SYMBOL(cmdq_pkt_wait_complete);
 #endif
 
 #if IS_ENABLED(CONFIG_MTK_CMDQ_MBOX_EXT)
+#ifdef CMDQ_SECURE_SUPPORT
 static void cmdq_pkt_flush_q_wait_work(struct work_struct *w)
 {
 	struct cmdq_flush_item *item_q = container_of(w,
@@ -2787,6 +2801,37 @@ static void cmdq_pkt_flush_q_wait_work(struct work_struct *w)
 		item_q->cb(data);
 	}
 	kfree(item_q);
+}
+#endif
+
+static void cmdq_pkt_flush_q_done_work(struct work_struct *w)
+{
+	struct cmdq_flush_item *item_q = container_of(w,
+		struct cmdq_flush_item, work);
+	struct cmdq_pkt *pkt = item_q->pkt;
+	struct cmdq_cb_data data = {
+		.data = item_q->data,
+		.err = item_q->err,
+	};
+
+	pkt->rec_wait = sched_clock();
+	WRITE_ONCE(pkt->task_alloc, false);
+	cmdq_util_helper->track(pkt);
+	if (item_q->cb)
+		item_q->cb(data);
+	kfree(item_q);
+}
+
+static void cmdq_pkt_flush_q_done_cb(struct cmdq_cb_data data)
+{
+	struct cmdq_flush_item *item_q = (struct cmdq_flush_item *)data.data;
+	struct cmdq_client *cl = item_q->pkt->cl;
+	struct client_priv *priv = cl->cl_priv;
+
+	if (!READ_ONCE(item_q->pkt->task_alloc))
+		return;
+	item_q->err = data.err;
+	queue_work(priv->flushq, &item_q->work);
 }
 #else
 static void cmdq_pkt_flush_q_cb_work(struct work_struct *w)
@@ -2802,6 +2847,7 @@ static void cmdq_pkt_flush_q_cb_work(struct work_struct *w)
 }
 #endif
 
+#if !IS_ENABLED(CONFIG_MTK_CMDQ_MBOX_EXT) || defined(CMDQ_SECURE_SUPPORT)
 static void cmdq_pkt_flush_q_cb(struct cmdq_cb_data data)
 {
 	struct cmdq_flush_item *item_q = (struct cmdq_flush_item *)data.data;
@@ -2811,6 +2857,7 @@ static void cmdq_pkt_flush_q_cb(struct cmdq_cb_data data)
 	item_q->err = data.err;
 	queue_work(priv->flushq, &item_q->work);
 }
+#endif
 
 s32 cmdq_pkt_flush_threaded(struct cmdq_pkt *pkt,
 	cmdq_async_flush_cb cb, void *data)
@@ -2827,17 +2874,30 @@ s32 cmdq_pkt_flush_threaded(struct cmdq_pkt *pkt,
 	item_q->pkt = pkt;
 
 #if IS_ENABLED(CONFIG_MTK_CMDQ_MBOX_EXT)
+#ifdef CMDQ_SECURE_SUPPORT
+	if (pkt->sec_data) {
+		INIT_WORK(&item_q->work, cmdq_pkt_flush_q_wait_work);
+		err = cmdq_pkt_flush_async(pkt, NULL, NULL);
+		if (err >= 0) {
+			struct cmdq_cb_data cb_data = {.data = item_q, .err = 0};
 
-	INIT_WORK(&item_q->work, cmdq_pkt_flush_q_wait_work);
-	err = cmdq_pkt_flush_async(pkt, NULL, NULL);
-	if (err >= 0) {
-		struct cmdq_cb_data data = {.data = item_q, .err = 0};
-
-		cmdq_pkt_flush_q_cb(data);
+			cmdq_pkt_flush_q_cb(cb_data);
+		} else {
+			kfree(item_q);
+		}
+	} else
+#endif
+	{
+		INIT_WORK(&item_q->work, cmdq_pkt_flush_q_done_work);
+		err = cmdq_pkt_flush_async(pkt, cmdq_pkt_flush_q_done_cb, item_q);
+		if (err < 0)
+			kfree(item_q);
 	}
 #else
 	INIT_WORK(&item_q->work, cmdq_pkt_flush_q_cb_work);
 	err = cmdq_pkt_flush_async(pkt, cmdq_pkt_flush_q_cb, item_q);
+	if (err < 0)
+		kfree(item_q);
 #endif
 
 	diff = sched_clock() - start;

@@ -455,6 +455,8 @@ struct mtk_ovl_backup_info {
  * @ddp_comp - structure containing type enum and hardware resources
  * @crtc - associated crtc to report vblank events to
  */
+#define OVL_QOS_BW_SLOTS 8
+
 struct mtk_disp_ovl {
 	struct mtk_ddp_comp ddp_comp;
 	const struct mtk_disp_ovl_data *data;
@@ -462,7 +464,15 @@ struct mtk_disp_ovl {
 	int bg_w, bg_h;
 	struct clk *fbdc_clk;
 	struct mtk_ovl_backup_info backup_info[MAX_LAYER_NUM];
+	u32 layer_qos_bw[OVL_QOS_BW_SLOTS];
 };
+
+static unsigned int ovl_qos_bw_slot(unsigned int idx, unsigned int ext_idx)
+{
+	if (ext_idx != LYE_NORMAL)
+		return (ext_idx - 1U < 4U) ? (4U + ext_idx - 1U) : (OVL_QOS_BW_SLOTS - 1U);
+	return (idx < 4U) ? idx : 3U;
+}
 
 static inline struct mtk_disp_ovl *comp_to_ovl(struct mtk_ddp_comp *comp)
 {
@@ -919,6 +929,8 @@ static void mtk_ovl_start(struct mtk_ddp_comp *comp, struct cmdq_pkt *handle)
 
 static void mtk_ovl_stop(struct mtk_ddp_comp *comp, struct cmdq_pkt *handle)
 {
+	struct mtk_disp_ovl *ovl = comp_to_ovl(comp);
+
 	DDPDBG("%s+\n", __func__);
 
 	cmdq_pkt_write(handle, comp->cmdq_base,
@@ -932,6 +944,7 @@ static void mtk_ovl_stop(struct mtk_ddp_comp *comp, struct cmdq_pkt *handle)
 	cmdq_pkt_write(handle, comp->cmdq_base,
 			comp->regs_pa + DISP_REG_OVL_RST, 0, ~0);
 
+	memset(ovl->layer_qos_bw, 0, sizeof(ovl->layer_qos_bw));
 	comp->qos_bw = 0;
 	comp->fbdc_bw = 0;
 	DDPDBG("%s-\n", __func__);
@@ -1009,7 +1022,10 @@ static void mtk_ovl_layer_on(struct mtk_ddp_comp *comp, unsigned int idx,
 static void mtk_ovl_layer_off(struct mtk_ddp_comp *comp, unsigned int idx,
 			      unsigned int ext_idx, struct cmdq_pkt *handle)
 {
+	struct mtk_disp_ovl *ovl = comp_to_ovl(comp);
 	u32 wcg_mask = 0, wcg_value = 0, sel_value = 0, sel_mask = 0;
+
+	ovl->layer_qos_bw[ovl_qos_bw_slot(idx, ext_idx)] = 0;
 
 	if (ext_idx != LYE_NORMAL) {
 		SET_VAL_MASK(wcg_value, wcg_mask, 0,
@@ -2067,17 +2083,10 @@ static void mtk_ovl_layer_config(struct mtk_ddp_comp *comp, unsigned int idx,
 		DDPDBG("comp %d bw %llu vtotal:%d vact:%d\n",
 			comp->id, temp_bw, vtotal, vact);
 
-		if (pending->mml_mode != MML_MODE_RACING) {
-#ifdef IF_ZERO
-			if (pending->prop_val[PLANE_PROP_COMPRESS])
-				comp->fbdc_bw += temp_bw;
-			else
-				comp->qos_bw += temp_bw;
-#else
-			/* so far only report one qos BW, no need to separate FBDC or normal BW */
-			comp->qos_bw += temp_bw;
-#endif
-		}
+		if (pending->mml_mode != MML_MODE_RACING)
+			ovl->layer_qos_bw[ovl_qos_bw_slot(lye_idx, ext_lye_idx)] = (u32)temp_bw;
+		else
+			ovl->layer_qos_bw[ovl_qos_bw_slot(lye_idx, ext_lye_idx)] = 0;
 	}
 }
 
@@ -3558,8 +3567,11 @@ static int mtk_ovl_io_cmd(struct mtk_ddp_comp *comp, struct cmdq_pkt *handle,
 		break;
 	}
 	case PMQOS_UPDATE_BW: {
+		struct mtk_disp_ovl *ovl = comp_to_ovl(comp);
 		struct drm_crtc *crtc;
 		struct mtk_drm_crtc *mtk_crtc;
+		u32 total_bw = 0;
+		unsigned int k;
 
 		if (!mtk_drm_helper_get_opt(priv->helper_opt,
 				MTK_DRM_OPT_MMQOS_SUPPORT))
@@ -3568,12 +3580,10 @@ static int mtk_ovl_io_cmd(struct mtk_ddp_comp *comp, struct cmdq_pkt *handle,
 		mtk_crtc = comp->mtk_crtc;
 		crtc = &mtk_crtc->base;
 
-		/* process FBDC */
-		/* qos BW only has one port for one device, no need to separate */
-		//__mtk_disp_set_module_bw(comp->fbdc_qos_req, comp->id, comp->fbdc_bw,
-		//			    DISP_BW_FBDC_MODE);
+		for (k = 0; k < ARRAY_SIZE(ovl->layer_qos_bw); k++)
+			total_bw += ovl->layer_qos_bw[k];
+		comp->qos_bw = total_bw;
 
-		/* process normal */
 		if (comp->last_qos_bw == comp->qos_bw)
 			break;
 		__mtk_disp_set_module_bw(comp->qos_req, comp->id, comp->qos_bw,

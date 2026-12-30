@@ -27,6 +27,7 @@
 #define MTK_MAX_VENC_CLK_COUNT 2
 #define MTK_MAX_VENC_CLK_CORE_COUNT 2
 #define MTK_VENC_MAX_LARB_COUNT 2
+#define MTK_VCODEC_MAX_HW_HOLD 4
 
 #define IS_SPECIFIC_CLK_TYPE(clk_name, prefix) \
 		!strncmp(clk_name, prefix, strlen(prefix)) ? true : false
@@ -91,6 +92,10 @@ struct mtk_vcodec_pm {
 	struct mutex larb_hold_lock;
 	struct delayed_work larb_idle_work;
 	bool larb_held;
+	bool dvfs_parked;
+	u32 hw_clk_active[MTK_VCODEC_MAX_HW_HOLD];
+	bool hw_clk_held[MTK_VCODEC_MAX_HW_HOLD];
+	bool hw_irq_held[MTK_VCODEC_MAX_HW_HOLD];
 };
 
 enum mtk_dec_dump_addr_type {

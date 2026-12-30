@@ -202,6 +202,17 @@ drm_sched_rq_select_entity_fifo(struct drm_gpu_scheduler *sched,
 	return rb ? rb_entry(rb, struct drm_sched_entity, rb_tree_node) : NULL;
 }
 
+static DEFINE_MUTEX(drm_sched_free_wq_lock);
+static struct workqueue_struct *drm_sched_free_wq;
+static unsigned int drm_sched_free_wq_refs;
+
+static struct workqueue_struct *drm_sched_get_free_wq(struct drm_gpu_scheduler *sched)
+{
+	struct workqueue_struct *wq = READ_ONCE(drm_sched_free_wq);
+
+	return wq ? wq : sched->submit_wq;
+}
+
 static void drm_sched_run_job_queue(struct drm_gpu_scheduler *sched)
 {
 	if (!READ_ONCE(sched->pause_submit))
@@ -211,7 +222,7 @@ static void drm_sched_run_job_queue(struct drm_gpu_scheduler *sched)
 static void drm_sched_run_free_queue(struct drm_gpu_scheduler *sched)
 {
 	if (!READ_ONCE(sched->pause_submit))
-		queue_work(sched->submit_wq, &sched->work_free_job);
+		queue_work(drm_sched_get_free_wq(sched), &sched->work_free_job);
 }
 
 static void drm_sched_job_done(struct drm_sched_job *s_job, int result)
@@ -704,16 +715,21 @@ static void drm_sched_free_job_work(struct work_struct *w)
 	struct drm_gpu_scheduler *sched =
 		container_of(w, struct drm_gpu_scheduler, work_free_job);
 	struct drm_sched_job *job;
-	bool have_more;
+	bool have_more = false;
+	unsigned int freed = 0;
 
-	job = drm_sched_get_finished_job(sched, &have_more);
-	if (job) {
+	while (freed < 8) {
+		have_more = false;
+		job = drm_sched_get_finished_job(sched, &have_more);
+		if (!job)
+			break;
 		sched->ops->free_job(job);
-		if (have_more)
-			drm_sched_run_free_queue(sched);
+		freed++;
+		if (!have_more)
+			break;
 	}
-
-	drm_sched_run_job_queue(sched);
+	if (have_more)
+		drm_sched_run_free_queue(sched);
 }
 
 static void drm_sched_run_job_work(struct work_struct *w)
@@ -724,46 +740,51 @@ static void drm_sched_run_job_work(struct work_struct *w)
 	struct dma_fence *fence;
 	struct drm_sched_fence *s_fence;
 	struct drm_sched_job *sched_job;
+	unsigned int submitted = 0;
 	int r;
 
-	entity = drm_sched_select_entity(sched);
-	if (!entity)
-		return;
+	while (submitted < 32 && !READ_ONCE(sched->pause_submit)) {
+		entity = drm_sched_select_entity(sched);
+		if (!entity)
+			return;
 
-	sched_job = drm_sched_entity_pop_job(entity);
-	if (!sched_job) {
+		sched_job = drm_sched_entity_pop_job(entity);
+		if (!sched_job) {
+			complete_all(&entity->entity_idle);
+			continue;
+		}
+
+		s_fence = sched_job->s_fence;
+
+		atomic_add(sched_job->credits, &sched->credit_count);
+		drm_sched_job_begin(sched_job);
+
+		trace_drm_sched_job_run(sched_job, entity);
+
+		fence = sched->ops->run_job(sched_job);
 		complete_all(&entity->entity_idle);
+		drm_sched_fence_scheduled(s_fence, fence);
+
+		if (!IS_ERR_OR_NULL(fence)) {
+			r = dma_fence_add_callback(fence, &sched_job->cb,
+						   drm_sched_job_done_cb);
+			if (r == -ENOENT)
+				drm_sched_job_done(sched_job, fence->error);
+			else if (r)
+				DRM_DEV_ERROR(sched->dev, "fence add callback failed (%d)\n", r);
+
+			dma_fence_put(fence);
+		} else {
+			drm_sched_job_done(sched_job, IS_ERR(fence) ?
+					   PTR_ERR(fence) : 0);
+		}
+
+		wake_up(&sched->job_scheduled);
+		submitted++;
+	}
+
+	if (submitted >= 32 && !READ_ONCE(sched->pause_submit))
 		drm_sched_run_job_queue(sched);
-		return;
-	}
-
-	s_fence = sched_job->s_fence;
-
-	atomic_add(sched_job->credits, &sched->credit_count);
-	drm_sched_job_begin(sched_job);
-
-	trace_drm_sched_job_run(sched_job, entity);
-
-	fence = sched->ops->run_job(sched_job);
-	complete_all(&entity->entity_idle);
-	drm_sched_fence_scheduled(s_fence, fence);
-
-	if (!IS_ERR_OR_NULL(fence)) {
-		r = dma_fence_add_callback(fence, &sched_job->cb,
-					   drm_sched_job_done_cb);
-		if (r == -ENOENT)
-			drm_sched_job_done(sched_job, fence->error);
-		else if (r)
-			DRM_DEV_ERROR(sched->dev, "fence add callback failed (%d)\n", r);
-
-		dma_fence_put(fence);
-	} else {
-		drm_sched_job_done(sched_job, IS_ERR(fence) ?
-				   PTR_ERR(fence) : 0);
-	}
-
-	wake_up(&sched->job_scheduled);
-	drm_sched_run_job_queue(sched);
 }
 
 static struct workqueue_struct *drm_sched_alloc_wq(const char *name)
@@ -837,6 +858,13 @@ int drm_sched_init(struct drm_gpu_scheduler *sched, const struct drm_sched_init_
 	atomic64_set(&sched->job_id_count, 0);
 	sched->pause_submit = false;
 
+	mutex_lock(&drm_sched_free_wq_lock);
+	if (drm_sched_free_wq_refs == 0)
+		WRITE_ONCE(drm_sched_free_wq,
+			   alloc_workqueue("panfrost-free", WQ_MEM_RECLAIM | WQ_UNBOUND, 0));
+	drm_sched_free_wq_refs++;
+	mutex_unlock(&drm_sched_free_wq_lock);
+
 	sched->ready = true;
 	return 0;
 Out_unroll:
@@ -891,6 +919,15 @@ void drm_sched_fini(struct drm_gpu_scheduler *sched)
 
 	if (sched->own_submit_wq)
 		destroy_workqueue(sched->submit_wq);
+	mutex_lock(&drm_sched_free_wq_lock);
+	if (drm_sched_free_wq_refs > 0 && --drm_sched_free_wq_refs == 0) {
+		struct workqueue_struct *wq = drm_sched_free_wq;
+
+		WRITE_ONCE(drm_sched_free_wq, NULL);
+		if (wq)
+			destroy_workqueue(wq);
+	}
+	mutex_unlock(&drm_sched_free_wq_lock);
 	sched->ready = false;
 	kfree(sched->sched_rq);
 	sched->sched_rq = NULL;
@@ -948,6 +985,6 @@ void drm_sched_wqueue_start(struct drm_gpu_scheduler *sched)
 {
 	WRITE_ONCE(sched->pause_submit, false);
 	queue_work(sched->submit_wq, &sched->work_run_job);
-	queue_work(sched->submit_wq, &sched->work_free_job);
+	queue_work(drm_sched_get_free_wq(sched), &sched->work_free_job);
 }
 EXPORT_SYMBOL(drm_sched_wqueue_start);

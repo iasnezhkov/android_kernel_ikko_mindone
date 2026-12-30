@@ -245,6 +245,8 @@ static void panfrost_vendor_opp_park(struct panfrost_device *pfdev)
 
 	mutex_lock(&pfdev->pfdevfreq.opp_lock);
 	pfdev->pfdevfreq.opp_suspended = true;
+	WRITE_ONCE(pfdev->pfdevfreq.boost_active, false);
+	panfrost_devfreq_update_bw_locked(&pfdev->pfdevfreq, 0, 0);
 	if (pfdev->core_clk_enabled && pfdev->pfdevfreq.opp_of_table_added) {
 		opp = dev_pm_opp_find_freq_ceil(pfdev->dev, &freq);
 		if (!IS_ERR(opp)) {
@@ -277,6 +279,8 @@ static int panfrost_vendor_opp_restore(struct panfrost_device *pfdev)
 {
 	unsigned long freq;
 	struct dev_pm_opp *opp;
+	s32 max_khz;
+	bool capped = false;
 	int ret = 0;
 
 	if (!(pfdev->comp->pm_features & BIT(GPU_PM_RT_OPP_OFF)))
@@ -287,9 +291,26 @@ static int panfrost_vendor_opp_restore(struct panfrost_device *pfdev)
 		freq = pfdev->pfdevfreq.current_frequency ?
 		       pfdev->pfdevfreq.current_frequency :
 		       pfdev->pfdevfreq.fast_rate;
-		opp = dev_pm_opp_find_freq_ceil(pfdev->dev, &freq);
-		if (IS_ERR(opp))
+		if (pfdev->pfdevfreq.boost_req_added && freq < PANFROST_BOOST_FREQ_HZ)
+			freq = PANFROST_BOOST_FREQ_HZ;
+		max_khz = dev_pm_qos_read_value(pfdev->dev, DEV_PM_QOS_MAX_FREQUENCY);
+		if (max_khz > 0 && max_khz != PM_QOS_MAX_FREQUENCY_DEFAULT_VALUE) {
+			unsigned long max_hz = (unsigned long)max_khz * 1000UL;
+
+			if (freq > max_hz) {
+				freq = max_hz;
+				capped = true;
+			}
+		}
+		if (capped) {
 			opp = dev_pm_opp_find_freq_floor(pfdev->dev, &freq);
+			if (IS_ERR(opp))
+				opp = dev_pm_opp_find_freq_ceil(pfdev->dev, &freq);
+		} else {
+			opp = dev_pm_opp_find_freq_ceil(pfdev->dev, &freq);
+			if (IS_ERR(opp))
+				opp = dev_pm_opp_find_freq_floor(pfdev->dev, &freq);
+		}
 		if (IS_ERR(opp)) {
 			ret = PTR_ERR(opp);
 			goto out_unlock;
@@ -301,6 +322,12 @@ static int panfrost_vendor_opp_restore(struct panfrost_device *pfdev)
 		WRITE_ONCE(pfdev->pfdevfreq.current_frequency, freq);
 	}
 	pfdev->pfdevfreq.opp_suspended = false;
+	if (pfdev->pfdevfreq.boost_req_added) {
+		WRITE_ONCE(pfdev->pfdevfreq.boost_active, true);
+		panfrost_devfreq_update_bw_locked(&pfdev->pfdevfreq,
+						  pfdev->pfdevfreq.current_frequency,
+						  0);
+	}
 out_unlock:
 	mutex_unlock(&pfdev->pfdevfreq.opp_lock);
 	return ret;

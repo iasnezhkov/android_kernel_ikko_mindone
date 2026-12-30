@@ -854,7 +854,7 @@ static void cmdq_task_exec(struct cmdq_pkt *pkt, struct cmdq_thread *thread)
 		cmdq_task_callback(pkt, -ENOMEM);
 		return;
 	}
-	pkt->task_alloc = true;
+	WRITE_ONCE(pkt->task_alloc, true);
 
 #if IS_ENABLED(CMDQ_MMPROFILE_SUPPORT)
 	mmprofile_log_ex(cmdq_mmp.submit, MMPROFILE_FLAG_PULSE,
@@ -976,7 +976,7 @@ static void cmdq_task_exec(struct cmdq_pkt *pkt, struct cmdq_thread *thread)
 static void cmdq_task_exec_done(struct cmdq_task *task, s32 err)
 {
 #if IS_ENABLED(CONFIG_MTK_CMDQ_MBOX_EXT)
-	task->pkt->rec_irq = sched_clock();
+	WRITE_ONCE(task->pkt->rec_irq, sched_clock());
 #endif
 	cmdq_task_callback(task->pkt, err);
 	cmdq_log("pkt:0x%p done err:%d", task->pkt, err);
@@ -1286,8 +1286,19 @@ static irqreturn_t cmdq_irq_handler(int irq, void *dev)
 #if IS_ENABLED(CONFIG_MTK_IRQ_MONITOR_DEBUG)
 	end[end_cnt++] = sched_clock();
 #endif
-	set_bit(gce_thread_nr, &cmdq->err_irq_idx);
-	wake_up_interruptible(&cmdq->err_irq_wq);
+	{
+		LIST_HEAD(removes);
+		struct cmdq_task *task, *tmp;
+
+		spin_lock_irqsave(&cmdq->irq_removes_lock, flags);
+		list_splice_init(&cmdq->irq_removes, &removes);
+		spin_unlock_irqrestore(&cmdq->irq_removes_lock, flags);
+
+		list_for_each_entry_safe(task, tmp, &removes, list_entry) {
+			list_del(&task->list_entry);
+			kfree(task);
+		}
+	}
 #if IS_ENABLED(CONFIG_MTK_IRQ_MONITOR_DEBUG)
 	end[end_cnt] = sched_clock();
 	if (end[end_cnt] - start >= 5000000 && !time) { /* 5ms */

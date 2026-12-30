@@ -52,11 +52,15 @@ struct panfrost_devfreq {
 	spinlock_t lock;
 };
 
+#define PANFROST_BOOST_FREQ_HZ		790000000UL
+
 int panfrost_devfreq_init(struct panfrost_device *pfdev);
 void panfrost_devfreq_fini(struct panfrost_device *pfdev);
 
 void panfrost_devfreq_resume(struct panfrost_device *pfdev);
 void panfrost_devfreq_suspend(struct panfrost_device *pfdev);
+void panfrost_devfreq_update_bw_locked(struct panfrost_devfreq *pfdevfreq,
+				       unsigned long freq, u32 util);
 
 void panfrost_devfreq_record_busy(struct panfrost_devfreq *devfreq);
 void panfrost_devfreq_record_idle(struct panfrost_devfreq *devfreq);

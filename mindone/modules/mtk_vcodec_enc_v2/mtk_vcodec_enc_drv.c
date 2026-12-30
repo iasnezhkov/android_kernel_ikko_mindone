@@ -162,6 +162,7 @@ static int fops_vcodec_release(struct file *file)
 {
 	struct mtk_vcodec_dev *dev = video_drvdata(file);
 	struct mtk_vcodec_ctx *ctx = fh_to_ctx(file->private_data);
+	int i;
 
 	mtk_v4l2_debug(0, "[%d][%d] encoder", ctx->id, dev->enc_cnt);
 	mutex_lock(&dev->dev_mutex);
@@ -176,6 +177,12 @@ static int fops_vcodec_release(struct file *file)
 	mtk_vcodec_enc_release(ctx);
 	v4l2_m2m_ctx_release(ctx->m2m_ctx);
 	mutex_unlock(&ctx->worker_lock);
+
+	for (i = 0; i < MTK_VENC_HW_NUM; i++) {
+		if (dev->enc_irq[i] > 0)
+			synchronize_irq(dev->enc_irq[i]);
+	}
+
 	mindone_v4l2_fh_del(&ctx->fh, file);
 	v4l2_fh_exit(&ctx->fh);
 	v4l2_ctrl_handler_free(&ctx->ctrl_hdl);

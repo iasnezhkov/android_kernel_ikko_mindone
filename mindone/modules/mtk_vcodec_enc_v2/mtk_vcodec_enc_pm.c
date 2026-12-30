@@ -2,6 +2,7 @@
 /* Copyright (c) 2016 MediaTek Inc. */
 
 #include <linux/clk.h>
+#include <linux/interrupt.h>
 #include <drivers/misc/mediatek/smi/mtk-smi-larb.h>
 #include <linux/clk-provider.h>
 #include <linux/of_address.h>
@@ -51,15 +52,77 @@ void mtk_venc_init_ctx_pm(struct mtk_vcodec_ctx *ctx)
 	ctx->use_slbc, ctx->slbc_addr, (unsigned long long)ctx->sram_data.paddr);
 }
 
-#define MTK_VENC_LARB_IDLE_MS 50U
+#define MTK_VENC_LARB_IDLE_MS 80U
 
-static void mtk_vcodec_enc_larb_idle_work(struct work_struct *work)
+static bool mtk_vcodec_enc_any_active_locked(struct mtk_vcodec_pm *pm)
 {
-	struct mtk_vcodec_pm *pm =
-		container_of(work, struct mtk_vcodec_pm, larb_idle_work.work);
-	int larb_index;
+	int i;
 
-	mutex_lock(&pm->larb_hold_lock);
+	for (i = 0; i < MTK_VENC_HW_NUM; i++) {
+		if (pm->hw_clk_active[i] > 0)
+			return true;
+	}
+	return false;
+}
+
+static int mtk_vcodec_enc_clks_enable_hw(struct mtk_vcodec_pm *pm, int core_id)
+{
+	struct mtk_venc_clks_data *clks_data = &pm->venc_clks_data;
+	unsigned int clk_id;
+	int j, k, ret = 0;
+
+	if (core_id == MTK_VENC_CORE_0 || core_id == MTK_VENC_CORE_1) {
+		for (j = 0; j < clks_data->core_clks_len; j++) {
+			clk_id = clks_data->core_clks[j].clk_id;
+			ret = clk_prepare_enable(pm->venc_clks[clk_id]);
+			if (ret) {
+				mtk_v4l2_err("clk_prepare_enable id: %d, name: %s fail %d",
+					clk_id, clks_data->core_clks[j].clk_name, ret);
+				for (k = j - 1; k >= 0; k--) {
+					clk_id = clks_data->core_clks[k].clk_id;
+					clk_disable_unprepare(pm->venc_clks[clk_id]);
+				}
+				return ret;
+			}
+		}
+	}
+	return 0;
+}
+
+static void mtk_vcodec_enc_clks_disable_hw(struct mtk_vcodec_pm *pm, int core_id)
+{
+	struct mtk_venc_clks_data *clks_data = &pm->venc_clks_data;
+	unsigned int clk_id;
+	int i;
+
+	if (core_id == MTK_VENC_CORE_0 || core_id == MTK_VENC_CORE_1) {
+		if (clks_data->core_clks_len > 0) {
+			for (i = clks_data->core_clks_len - 1; i >= 0; i--) {
+				clk_id = clks_data->core_clks[i].clk_id;
+				clk_disable_unprepare(pm->venc_clks[clk_id]);
+			}
+		}
+	}
+}
+
+static void mtk_vcodec_enc_release_held_locked(struct mtk_vcodec_pm *pm)
+{
+	struct mtk_vcodec_dev *dev = pm->mtkdev;
+	int i, larb_index;
+
+	for (i = 0; i < MTK_VENC_HW_NUM; i++) {
+		if (pm->hw_irq_held[i]) {
+			pm->hw_irq_held[i] = false;
+			if (dev && dev->enc_irq[i] > 0)
+				disable_irq(dev->enc_irq[i]);
+		}
+	}
+	for (i = 0; i < MTK_VENC_HW_NUM; i++) {
+		if (pm->hw_clk_held[i]) {
+			WRITE_ONCE(pm->hw_clk_held[i], false);
+			mtk_vcodec_enc_clks_disable_hw(pm, i);
+		}
+	}
 	if (pm->larb_held) {
 		pm->larb_held = false;
 		for (larb_index = 0; larb_index < MTK_VENC_MAX_LARB_COUNT; larb_index++) {
@@ -67,24 +130,43 @@ static void mtk_vcodec_enc_larb_idle_work(struct work_struct *work)
 				mtk_smi_larb_put(pm->larbvencs[larb_index]);
 		}
 	}
+}
+
+static void mtk_vcodec_enc_larb_idle_work(struct work_struct *work)
+{
+	struct mtk_vcodec_pm *pm =
+		container_of(work, struct mtk_vcodec_pm, larb_idle_work.work);
+
+	mutex_lock(&pm->larb_hold_lock);
+	if (!mtk_vcodec_enc_any_active_locked(pm))
+		mtk_vcodec_enc_release_held_locked(pm);
 	mutex_unlock(&pm->larb_hold_lock);
 }
 
 void mtk_vcodec_enc_flush_larb_hold(struct mtk_vcodec_dev *dev)
 {
 	struct mtk_vcodec_pm *pm = &dev->pm;
-	int larb_index;
 
 	mutex_lock(&pm->larb_hold_lock);
-	if (pm->larb_held) {
-		pm->larb_held = false;
-		for (larb_index = 0; larb_index < MTK_VENC_MAX_LARB_COUNT; larb_index++) {
-			if (pm->larbvencs[larb_index])
-				mtk_smi_larb_put(pm->larbvencs[larb_index]);
-		}
-	}
+	if (!mtk_vcodec_enc_any_active_locked(pm))
+		mtk_vcodec_enc_release_held_locked(pm);
 	mutex_unlock(&pm->larb_hold_lock);
 	cancel_delayed_work_sync(&pm->larb_idle_work);
+}
+
+void mtk_vcodec_enc_irq_on(struct mtk_vcodec_pm *pm, int core_id)
+{
+	struct mtk_vcodec_dev *dev = pm->mtkdev;
+
+	if (core_id < 0 || core_id >= MTK_VENC_HW_NUM || !dev || dev->enc_irq[core_id] <= 0)
+		return;
+
+	mutex_lock(&pm->larb_hold_lock);
+	if (pm->hw_clk_active[core_id] > 0 && pm->hw_clk_held[core_id] && !pm->hw_irq_held[core_id]) {
+		enable_irq(dev->enc_irq[core_id]);
+		pm->hw_irq_held[core_id] = true;
+	}
+	mutex_unlock(&pm->larb_hold_lock);
 }
 
 int mtk_vcodec_init_enc_pm(struct mtk_vcodec_dev *mtkdev)
@@ -148,6 +230,11 @@ int mtk_vcodec_init_enc_pm(struct mtk_vcodec_dev *mtkdev)
 	mutex_init(&pm->larb_hold_lock);
 	INIT_DELAYED_WORK(&pm->larb_idle_work, mtk_vcodec_enc_larb_idle_work);
 	pm->larb_held = false;
+	pm->dvfs_parked = false;
+	memset(pm->hw_clk_active, 0, sizeof(pm->hw_clk_active));
+	memset(pm->hw_clk_held, 0, sizeof(pm->hw_clk_held));
+	memset(pm->hw_irq_held, 0, sizeof(pm->hw_irq_held));
+	BUILD_BUG_ON(MTK_VENC_HW_NUM > MTK_VCODEC_MAX_HW_HOLD);
 
 	pm_runtime_enable(&pdev->dev);
 #endif
@@ -182,16 +269,13 @@ static bool venc_use_sysram(struct mtk_vcodec_ctx *ctx)
 void mtk_vcodec_enc_clock_on(struct mtk_vcodec_ctx *ctx, int core_id)
 {
 	struct mtk_vcodec_pm *pm = &ctx->dev->pm;
-	int ret;
+	int ret = 0;
 	int i, larb_port_num, larb_id;
 #if IS_ENABLED(CONFIG_MTK_PSEUDO_M4U)
 	struct M4U_PORT_STRUCT port;
 #endif
 	int larb_index;
-	int j;
-	struct mtk_venc_clks_data *clks_data;
 	struct mtk_vcodec_dev *dev = NULL;
-	unsigned int clk_id;
 	unsigned long flags;
 
 	dev = ctx->dev;
@@ -204,65 +288,44 @@ void mtk_vcodec_enc_clock_on(struct mtk_vcodec_ctx *ctx, int core_id)
 #ifndef FPGA_PWRCLK_API_DISABLE
 	time_check_start(MTK_FMT_ENC, core_id);
 
-	clks_data = &pm->venc_clks_data;
-
-	if (!READ_ONCE(dev->is_codec_suspending)) {
-		mutex_lock(&pm->larb_hold_lock);
-		if (!pm->larb_held && !READ_ONCE(dev->is_codec_suspending)) {
-			bool ok = true;
-
-			for (larb_index = 0; larb_index < MTK_VENC_MAX_LARB_COUNT; larb_index++) {
-				if (!pm->larbvencs[larb_index])
-					continue;
-				if (mtk_smi_larb_get(pm->larbvencs[larb_index])) {
-					while (--larb_index >= 0) {
-						if (pm->larbvencs[larb_index])
-							mtk_smi_larb_put(pm->larbvencs[larb_index]);
-					}
-					ok = false;
-					break;
-				}
-			}
-			if (ok)
-				pm->larb_held = true;
-		}
-		if (pm->larb_held && !READ_ONCE(dev->is_codec_suspending))
-			mod_delayed_work(system_wq, &pm->larb_idle_work,
-					 msecs_to_jiffies(MTK_VENC_LARB_IDLE_MS));
-		mutex_unlock(&pm->larb_hold_lock);
-	}
-
-	for (larb_index = 0; larb_index < MTK_VENC_MAX_LARB_COUNT; larb_index++) {
-		if (pm->larbvencs[larb_index]) {
+	mutex_lock(&pm->larb_hold_lock);
+	if (!pm->larb_held) {
+		for (larb_index = 0; larb_index < MTK_VENC_MAX_LARB_COUNT; larb_index++) {
+			if (!pm->larbvencs[larb_index])
+				continue;
 			ret = mtk_smi_larb_get(pm->larbvencs[larb_index]);
-			if (ret)
+			if (ret) {
 				mtk_v4l2_err("Failed to get venc larb. index: %d, core_id: %d",
 					larb_index, core_id);
-		}
-	}
-
-	if (core_id == MTK_VENC_CORE_0 ||
-		core_id == MTK_VENC_CORE_1) {
-
-		for (j = 0; j < clks_data->core_clks_len; j++) {
-			clk_id = clks_data->core_clks[j].clk_id;
-			ret = clk_prepare_enable(pm->venc_clks[clk_id]);
-			if (ret) {
-				mtk_v4l2_err("clk_prepare_enable id: %d, name: %s fail %d",
-					clk_id, clks_data->core_clks[j].clk_name, ret);
+				while (--larb_index >= 0) {
+					if (pm->larbvencs[larb_index])
+						mtk_smi_larb_put(pm->larbvencs[larb_index]);
+				}
+				break;
 			}
 		}
-	} else {
-		mtk_v4l2_err("invalid core_id %d", core_id);
-		time_check_end(MTK_FMT_ENC, core_id, 50);
-		return;
+		if (!ret)
+			pm->larb_held = true;
 	}
+
+	if (!ret && !pm->hw_clk_held[core_id]) {
+		ret = mtk_vcodec_enc_clks_enable_hw(pm, core_id);
+		if (!ret)
+			WRITE_ONCE(pm->hw_clk_held[core_id], true);
+	}
+	if (!ret)
+		pm->hw_clk_active[core_id]++;
+	else if (!mtk_vcodec_enc_any_active_locked(pm))
+		mtk_vcodec_enc_release_held_locked(pm);
+	mutex_unlock(&pm->larb_hold_lock);
 	time_check_end(MTK_FMT_ENC, core_id, 50);
 #endif
 
-	spin_lock_irqsave(&dev->enc_power_lock[core_id], flags);
-	dev->enc_is_power_on[core_id] = true;
-	spin_unlock_irqrestore(&dev->enc_power_lock[core_id], flags);
+	if (!ret) {
+		spin_lock_irqsave(&dev->enc_power_lock[core_id], flags);
+		dev->enc_is_power_on[core_id] = true;
+		spin_unlock_irqrestore(&dev->enc_power_lock[core_id], flags);
+	}
 
 	if (venc_use_sysram(ctx)) {
 		time_check_start(MTK_FMT_ENC, core_id);
@@ -318,14 +381,15 @@ void mtk_vcodec_enc_clock_on(struct mtk_vcodec_ctx *ctx, int core_id)
 void mtk_vcodec_enc_clock_off(struct mtk_vcodec_ctx *ctx, int core_id)
 {
 	struct mtk_vcodec_pm *pm = &ctx->dev->pm;
-	int i;
-	int larb_index;
-	struct mtk_venc_clks_data *clks_data;
 	struct mtk_vcodec_dev *dev = NULL;
-	unsigned int clk_id;
 	unsigned long flags;
 
 	dev = ctx->dev;
+
+	if (core_id < 0 || core_id >= MTK_VENC_CORE_2) {
+		mtk_v4l2_err("invalid core_id %d", core_id);
+		return;
+	}
 
 	if (venc_use_sysram(ctx))
 		slbc_power_off(&ctx->sram_data);
@@ -336,27 +400,16 @@ void mtk_vcodec_enc_clock_off(struct mtk_vcodec_ctx *ctx, int core_id)
 	dev->enc_is_power_on[core_id] = false;
 	spin_unlock_irqrestore(&dev->enc_power_lock[core_id], flags);
 
-	clks_data = &pm->venc_clks_data;
-
-	if (core_id == MTK_VENC_CORE_0 ||
-		core_id == MTK_VENC_CORE_1) {
-		if (clks_data->core_clks_len > 0) {
-			for (i = clks_data->core_clks_len - 1; i >= 0; i--) {
-				clk_id = clks_data->core_clks[i].clk_id;
-				clk_disable_unprepare(pm->venc_clks[clk_id]);
-			}
-		}
-	} else
-		mtk_v4l2_err("invalid core_id %d", core_id);
-	for (larb_index = 0; larb_index < MTK_VENC_MAX_LARB_COUNT; larb_index++) {
-		if (pm->larbvencs[larb_index])
-			mtk_smi_larb_put(pm->larbvencs[larb_index]);
-	}
-
 	mutex_lock(&pm->larb_hold_lock);
-	if (pm->larb_held && !READ_ONCE(dev->is_codec_suspending))
-		mod_delayed_work(system_wq, &pm->larb_idle_work,
-				 msecs_to_jiffies(MTK_VENC_LARB_IDLE_MS));
+	if (pm->hw_clk_active[core_id] > 0)
+		pm->hw_clk_active[core_id]--;
+	if (!mtk_vcodec_enc_any_active_locked(pm)) {
+		if (pm->larb_held && !READ_ONCE(dev->is_codec_suspending))
+			mod_delayed_work(system_wq, &pm->larb_idle_work,
+					 msecs_to_jiffies(MTK_VENC_LARB_IDLE_MS));
+		else if (pm->larb_held)
+			mtk_vcodec_enc_release_held_locked(pm);
+	}
 	mutex_unlock(&pm->larb_hold_lock);
 #endif
 }

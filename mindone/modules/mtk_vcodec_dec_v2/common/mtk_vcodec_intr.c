@@ -68,8 +68,10 @@ irqreturn_t mtk_vcodec_dec_irq_handler(int irq, void *priv)
 #ifndef FPGA_INTERRUPT_API_DISABLE
 	struct mtk_vcodec_dev *dev = priv;
 	struct mtk_vcodec_ctx *ctx;
+	unsigned long flags;
 	u32 cg_status = 0;
 	unsigned int dec_done_status = 0;
+	int ctx_id = -1;
 	void __iomem *vdec_misc_addr;
 
 	if (IS_ERR_OR_NULL(dev)) {
@@ -79,13 +81,25 @@ irqreturn_t mtk_vcodec_dec_irq_handler(int irq, void *priv)
 
 	vdec_misc_addr = dev->dec_reg_base[VDEC_MISC] + MTK_VDEC_IRQ_CFG_REG;
 
-	ctx = mtk_vcodec_get_curr_ctx(dev, MTK_VDEC_CORE);
-	if (ctx == NULL)
+	spin_lock_irqsave(&dev->irqlock, flags);
+	ctx = dev->curr_dec_ctx[MTK_VDEC_CORE];
+	if (ctx == NULL) {
+		if (READ_ONCE(dev->pm.hw_clk_held[MTK_VDEC_CORE]) &&
+		    dev->dec_reg_base[VDEC_MISC]) {
+			writel((readl(vdec_misc_addr) | MTK_VDEC_IRQ_CFG),
+				   vdec_misc_addr);
+			writel((readl(vdec_misc_addr) & ~MTK_VDEC_IRQ_CLR),
+				   vdec_misc_addr);
+		}
+		spin_unlock_irqrestore(&dev->irqlock, flags);
 		return IRQ_HANDLED;
+	}
 
 	if (ctx->dec_params.svp_mode && dev->svp_mtee) {
-		mtk_v4l2_debug(4, "svp_mode %d don't handle",
-			ctx->dec_params.svp_mode);
+		int svp_mode = ctx->dec_params.svp_mode;
+
+		spin_unlock_irqrestore(&dev->irqlock, flags);
+		mtk_v4l2_debug(4, "svp_mode %d don't handle", svp_mode);
 		return IRQ_HANDLED;
 	}
 
@@ -94,6 +108,7 @@ irqreturn_t mtk_vcodec_dec_irq_handler(int irq, void *priv)
 	else
 		cg_status = readl(dev->dec_reg_base[VDEC_SYS]);
 	if ((cg_status & MTK_VDEC_HW_ACTIVE) != 0) {
+		spin_unlock_irqrestore(&dev->irqlock, flags);
 		mtk_v4l2_err("DEC ISR, VDEC active is not 0x0 (0x%08x)",
 					 cg_status);
 		return IRQ_HANDLED;
@@ -102,19 +117,23 @@ irqreturn_t mtk_vcodec_dec_irq_handler(int irq, void *priv)
 	dec_done_status = readl(vdec_misc_addr);
 	ctx->irq_status = dec_done_status;
 	if ((dec_done_status & MTK_VDEC_IRQ_STATUS_DEC_SUCCESS) !=
-		MTK_VDEC_IRQ_STATUS_DEC_SUCCESS)
+		MTK_VDEC_IRQ_STATUS_DEC_SUCCESS) {
+		spin_unlock_irqrestore(&dev->irqlock, flags);
 		return IRQ_HANDLED;
+	}
 
 	writel((readl(vdec_misc_addr) | MTK_VDEC_IRQ_CFG),
 		   dev->dec_reg_base[VDEC_MISC] + MTK_VDEC_IRQ_CFG_REG);
 	writel((readl(vdec_misc_addr) & ~MTK_VDEC_IRQ_CLR),
 		   dev->dec_reg_base[VDEC_MISC] + MTK_VDEC_IRQ_CFG_REG);
 
+	ctx_id = ctx->id;
 	wake_up_dec_ctx(ctx, MTK_VDEC_CORE);
+	spin_unlock_irqrestore(&dev->irqlock, flags);
 
 	mtk_v4l2_debug(4,
 				   "%s :wake up ctx %d, dec_done_status=%x",
-				   __func__, ctx->id, dec_done_status);
+				   __func__, ctx_id, dec_done_status);
 #endif
 	return IRQ_HANDLED;
 }
@@ -125,8 +144,10 @@ irqreturn_t mtk_vcodec_lat_dec_irq_handler(int irq, void *priv)
 #ifndef FPGA_INTERRUPT_API_DISABLE
 	struct mtk_vcodec_dev *dev = priv;
 	struct mtk_vcodec_ctx *ctx;
+	unsigned long flags;
 	u32 cg_status = 0;
 	unsigned int dec_done_status = 0;
+	int ctx_id = -1;
 	void __iomem *vdec_misc_addr;
 
 	if (IS_ERR_OR_NULL(dev)) {
@@ -135,12 +156,23 @@ irqreturn_t mtk_vcodec_lat_dec_irq_handler(int irq, void *priv)
 	}
 
 	vdec_misc_addr = dev->dec_reg_base[VDEC_LAT_MISC] + MTK_VDEC_IRQ_CFG_REG;
-	ctx = mtk_vcodec_get_curr_ctx(dev, MTK_VDEC_LAT);
-	if (ctx == NULL)
+	spin_lock_irqsave(&dev->irqlock, flags);
+	ctx = dev->curr_dec_ctx[MTK_VDEC_LAT];
+	if (ctx == NULL) {
+		if (READ_ONCE(dev->pm.hw_clk_held[MTK_VDEC_LAT]) &&
+		    dev->dec_reg_base[VDEC_LAT_MISC]) {
+			writel((readl(vdec_misc_addr) | MTK_VDEC_IRQ_CFG),
+				   vdec_misc_addr);
+			writel((readl(vdec_misc_addr) & ~MTK_VDEC_IRQ_CLR),
+				   vdec_misc_addr);
+		}
+		spin_unlock_irqrestore(&dev->irqlock, flags);
 		return IRQ_HANDLED;
+	}
 
 	cg_status = readl(dev->dec_reg_base[0]);
 	if ((cg_status & MTK_VDEC_HW_ACTIVE) != 0) {
+		spin_unlock_irqrestore(&dev->irqlock, flags);
 		mtk_v4l2_err("DEC LAT ISR, VDEC active is not 0x0 (0x%08x)",
 					 cg_status);
 		return IRQ_HANDLED;
@@ -149,19 +181,23 @@ irqreturn_t mtk_vcodec_lat_dec_irq_handler(int irq, void *priv)
 	dec_done_status = readl(vdec_misc_addr);
 	ctx->irq_status = dec_done_status;
 	if ((dec_done_status & MTK_VDEC_IRQ_STATUS_DEC_SUCCESS) !=
-		MTK_VDEC_IRQ_STATUS_DEC_SUCCESS)
+		MTK_VDEC_IRQ_STATUS_DEC_SUCCESS) {
+		spin_unlock_irqrestore(&dev->irqlock, flags);
 		return IRQ_HANDLED;
+	}
 
 	writel((readl(vdec_misc_addr) | MTK_VDEC_IRQ_CFG),
 		   dev->dec_reg_base[VDEC_LAT_MISC] + MTK_VDEC_IRQ_CFG_REG);
 	writel((readl(vdec_misc_addr) & ~MTK_VDEC_IRQ_CLR),
 		   dev->dec_reg_base[VDEC_LAT_MISC] + MTK_VDEC_IRQ_CFG_REG);
 
+	ctx_id = ctx->id;
 	wake_up_dec_ctx(ctx, MTK_VDEC_LAT);
+	spin_unlock_irqrestore(&dev->irqlock, flags);
 
 	mtk_v4l2_debug(4,
 				   "%s :wake up ctx %d, dec_done_status=%x",
-				   __func__, ctx->id, dec_done_status);
+				   __func__, ctx_id, dec_done_status);
 #endif
 	return IRQ_HANDLED;
 }
@@ -205,6 +241,8 @@ irqreturn_t mtk_vcodec_enc_irq_handler(int irq, void *priv)
 	struct mtk_vcodec_dev *dev = priv;
 	struct mtk_vcodec_ctx *ctx;
 	unsigned long flags;
+	unsigned int irq_status;
+	int ctx_id = -1;
 	void __iomem *addr;
 
 	if (IS_ERR_OR_NULL(dev)) {
@@ -214,11 +252,19 @@ irqreturn_t mtk_vcodec_enc_irq_handler(int irq, void *priv)
 
 	spin_lock_irqsave(&dev->irqlock, flags);
 	ctx = dev->curr_enc_ctx[0];
-	spin_unlock_irqrestore(&dev->irqlock, flags);
-	if (ctx == NULL)
+	if (ctx == NULL) {
+		if (READ_ONCE(dev->pm.hw_clk_held[MTK_VENC_CORE_0]) &&
+		    dev->enc_reg_base[VENC_SYS]) {
+			addr = dev->enc_reg_base[VENC_SYS] + MTK_VENC_IRQ_ACK_OFFSET;
+			irq_status = readl(dev->enc_reg_base[VENC_SYS] +
+				(MTK_VENC_IRQ_STATUS_OFFSET));
+			clean_irq_status(irq_status, addr);
+		}
+		spin_unlock_irqrestore(&dev->irqlock, flags);
 		return IRQ_HANDLED;
+	}
 
-	mtk_v4l2_debug(1, "id=%d", ctx->id);
+	ctx_id = ctx->id;
 	addr = dev->enc_reg_base[VENC_SYS] + MTK_VENC_IRQ_ACK_OFFSET;
 
 	ctx->irq_status = readl(dev->enc_reg_base[VENC_SYS] +
@@ -227,6 +273,8 @@ irqreturn_t mtk_vcodec_enc_irq_handler(int irq, void *priv)
 	clean_irq_status(ctx->irq_status, addr);
 
 	wake_up_enc_ctx(ctx, MTK_INST_IRQ_RECEIVED, 0);
+	spin_unlock_irqrestore(&dev->irqlock, flags);
+	mtk_v4l2_debug(1, "id=%d", ctx_id);
 #endif
 	return IRQ_HANDLED;
 }
@@ -238,6 +286,8 @@ irqreturn_t mtk_vcodec_c1_enc_irq_handler(int irq, void *priv)
 	struct mtk_vcodec_dev *dev = priv;
 	struct mtk_vcodec_ctx *ctx;
 	unsigned long flags;
+	unsigned int irq_status;
+	int ctx_id = -1;
 	void __iomem *addr;
 
 	if (IS_ERR_OR_NULL(dev)) {
@@ -247,11 +297,19 @@ irqreturn_t mtk_vcodec_c1_enc_irq_handler(int irq, void *priv)
 
 	spin_lock_irqsave(&dev->irqlock, flags);
 	ctx = dev->curr_enc_ctx[1];
-	spin_unlock_irqrestore(&dev->irqlock, flags);
-	if (ctx == NULL)
+	if (ctx == NULL) {
+		if (READ_ONCE(dev->pm.hw_clk_held[MTK_VENC_CORE_1]) &&
+		    dev->enc_reg_base[VENC_C1_SYS]) {
+			addr = dev->enc_reg_base[VENC_C1_SYS] + MTK_VENC_IRQ_ACK_OFFSET;
+			irq_status = readl(dev->enc_reg_base[VENC_C1_SYS] +
+				(MTK_VENC_IRQ_STATUS_OFFSET));
+			clean_irq_status(irq_status, addr);
+		}
+		spin_unlock_irqrestore(&dev->irqlock, flags);
 		return IRQ_HANDLED;
+	}
 
-	mtk_v4l2_debug(1, "id=%d", ctx->id);
+	ctx_id = ctx->id;
 	addr = dev->enc_reg_base[VENC_C1_SYS] + MTK_VENC_IRQ_ACK_OFFSET;
 
 	ctx->irq_status = readl(dev->enc_reg_base[VENC_C1_SYS] +
@@ -260,6 +318,8 @@ irqreturn_t mtk_vcodec_c1_enc_irq_handler(int irq, void *priv)
 	clean_irq_status(ctx->irq_status, addr);
 
 	wake_up_enc_ctx(ctx, MTK_INST_IRQ_RECEIVED, 1);
+	spin_unlock_irqrestore(&dev->irqlock, flags);
+	mtk_v4l2_debug(1, "id=%d", ctx_id);
 #endif
 	return IRQ_HANDLED;
 }

@@ -259,6 +259,9 @@ struct mindone_imx766 {
 	const struct imx766_mode *hw_mode;
 	int hw_orientation;
 	int hw_qsc_en;
+	int hw_fll;
+	int hw_cit;
+	int hw_gain;
 	u64 warm_reopen_count;
 	u64 cold_boot_count;
 };
@@ -301,15 +304,6 @@ static const struct imx766_mode *imx766_find_mode_by_size(u32 width, u32 height)
 static int imx766_write_reg8(struct mindone_imx766 *sensor, u16 reg, u8 val)
 {
 	u8 buf[3] = { reg >> 8, reg & 0xff, val };
-	int ret;
-
-	ret = i2c_master_send(sensor->client, buf, sizeof(buf));
-	return ret == sizeof(buf) ? 0 : (ret < 0 ? ret : -EIO);
-}
-
-static int imx766_write_reg16(struct mindone_imx766 *sensor, u16 reg, u16 val)
-{
-	u8 buf[4] = { reg >> 8, reg & 0xff, val >> 8, val & 0xff };
 	int ret;
 
 	ret = i2c_master_send(sensor->client, buf, sizeof(buf));
@@ -465,38 +459,6 @@ static u16 imx766_gain_to_reg(u32 gain_64, bool is_full)
 	return (u16)(16384U - (16384U * 64U) / g);
 }
 
-static int imx766_write_lshift(struct mindone_imx766 *sensor, u8 l_shift)
-{
-	int reg = sensor->lshift_reg;
-	int ret;
-
-	if (reg >= 0 && (reg & 0x07) == (l_shift & 0x07))
-		return 0;
-	if (reg < 0) {
-		u8 cur = 0;
-
-		ret = imx766_read_reg(sensor, IMX766_REG_LSHIFT, &cur, 1);
-		if (ret)
-			return ret;
-		reg = cur;
-	}
-	reg = (reg & 0xf8) | (l_shift & 0x07);
-	ret = imx766_write_reg8(sensor, IMX766_REG_LSHIFT, (u8)reg);
-	sensor->lshift_reg = ret ? -1 : reg;
-	return ret;
-}
-
-static int imx766_write_auto_extend(struct mindone_imx766 *sensor, u8 en)
-{
-	int ret;
-
-	if (sensor->auto_extend_reg == en)
-		return 0;
-	ret = imx766_write_reg8(sensor, IMX766_REG_AUTO_EXTEND, en);
-	sensor->auto_extend_reg = ret ? -1 : en;
-	return ret;
-}
-
 static int imx766_validate_and_store_qsc(struct mindone_imx766 *sensor,
 					 const u8 *buf, size_t len)
 {
@@ -647,12 +609,43 @@ static int imx766_upload_qsc(struct mindone_imx766 *sensor)
 	}
 
 	if (!sensor->qsc_uploaded) {
-		ret = imx766_write_reg8(sensor, IMX766_REG_QSC_EN, 0x00);
+		const size_t full_chunks = IMX766_QSC_SIZE / IMX766_BURST_CHUNK;
+		const size_t stride = 2 + IMX766_BURST_CHUNK;
+		struct mindone_reg8 pre_regs[2] = {
+			{ IMX766_REG_QSC_EN, 0x00 },
+			{ IMX766_REG_QSC_CFG, 0x4e },
+		};
+
+		ret = imx766_write_batch(sensor, pre_regs, ARRAY_SIZE(pre_regs));
 		if (ret)
 			return ret;
-		ret = imx766_write_reg8(sensor, IMX766_REG_QSC_CFG, 0x4e);
-		if (ret)
-			return ret;
+		if (full_chunks > 1 && full_chunks <= IMX766_I2C_BATCH_MAX) {
+			u8 *batch_buf = kmalloc(full_chunks * stride, GFP_KERNEL);
+
+			if (batch_buf) {
+				size_t k;
+
+				for (k = 0; k < full_chunks; k++) {
+					u16 reg = IMX766_REG_QSC_BASE + (u16)(k * IMX766_BURST_CHUNK);
+					u8 *dst = batch_buf + k * stride;
+
+					dst[0] = reg >> 8;
+					dst[1] = reg & 0xff;
+					memcpy(dst + 2, sensor->qsc_data + k * IMX766_BURST_CHUNK,
+					       IMX766_BURST_CHUNK);
+					sensor->i2c_msgs[k].addr = sensor->client->addr;
+					sensor->i2c_msgs[k].flags = 0;
+					sensor->i2c_msgs[k].len = (u16)stride;
+					sensor->i2c_msgs[k].buf = dst;
+				}
+				ret = i2c_transfer(sensor->client->adapter, sensor->i2c_msgs,
+						   (int)full_chunks);
+				kfree(batch_buf);
+				if (ret != (int)full_chunks)
+					return ret < 0 ? ret : -EIO;
+				off = full_chunks * IMX766_BURST_CHUNK;
+			}
+		}
 		while (off < IMX766_QSC_SIZE) {
 			size_t n = min_t(size_t, IMX766_QSC_SIZE - off, IMX766_BURST_CHUNK);
 			u16 reg = IMX766_REG_QSC_BASE + off;
@@ -680,6 +673,9 @@ static void imx766_reset_hw_cache(struct mindone_imx766 *sensor)
 	sensor->hw_mode = NULL;
 	sensor->hw_orientation = -1;
 	sensor->hw_qsc_en = -1;
+	sensor->hw_fll = -1;
+	sensor->hw_cit = -1;
+	sensor->hw_gain = -1;
 }
 
 static void imx766_resolve_consumers(struct mindone_imx766 *sensor)
@@ -775,8 +771,8 @@ static int imx766_power_on(struct device *dev)
 			goto err_vcama1;
 	} else {
 		gpiod_set_value_cansleep(sensor->vcamaf_gpio, 1);
+		usleep_range(3000, 3500);
 	}
-	usleep_range(3000, 3500);
 
 	gpiod_set_value_cansleep(sensor->vcamd_gpio, 1);
 	usleep_range(4000, 4500);
@@ -787,8 +783,8 @@ static int imx766_power_on(struct device *dev)
 			goto err_vcamd;
 	} else {
 		gpiod_set_value_cansleep(sensor->vcamio_gpio, 1);
+		usleep_range(1000, 1500);
 	}
-	usleep_range(1000, 1500);
 
 	if (sensor->pinctrl && sensor->pins_mclk_on)
 		pinctrl_select_state(sensor->pinctrl, sensor->pins_mclk_on);
@@ -884,6 +880,15 @@ static int imx766_apply_exposure_gain(struct mindone_imx766 *sensor)
 	u32 fll = mode->height + (u32)sensor->vblank->val;
 	u8 l_shift = 0;
 	u16 reg_gain = imx766_gain_to_reg((u32)sensor->analogue_gain->val, mode->is_quad_bayer);
+	struct mindone_reg8 batch[12];
+	size_t n = 0;
+	int lshift_next = sensor->lshift_reg;
+	bool need_fll;
+	bool need_fast;
+	bool need_lshift;
+	bool need_auto_ext;
+	bool need_cit;
+	bool need_gain;
 	int ret;
 
 	if (mode->is_quad_bayer)
@@ -907,25 +912,70 @@ static int imx766_apply_exposure_gain(struct mindone_imx766 *sensor)
 		fll = shutter + IMX766_SHUTTER_MARGIN;
 	fll = min_t(u32, round_up(fll, 4U), IMX766_MAX_FLL);
 
-	ret = imx766_write_reg8(sensor, IMX766_REG_GROUP_HOLD, 0x01);
-	if (ret)
-		return ret;
+	need_fll = (sensor->hw_fll != (int)fll);
+	need_fast = sensor->fast_mode_on;
+	need_lshift = (sensor->lshift_reg < 0 || (sensor->lshift_reg & 0x07) != (l_shift & 0x07));
+	need_auto_ext = (sensor->auto_extend_reg != 0x01);
+	need_cit = (sensor->hw_cit != (int)shutter);
+	need_gain = (sensor->hw_gain != (int)reg_gain);
 
-	ret = imx766_write_reg16(sensor, IMX766_REG_FLL, (u16)fll);
-	if (!ret && sensor->fast_mode_on) {
-		sensor->fast_mode_on = false;
-		ret = imx766_write_reg8(sensor, IMX766_REG_FAST_MODE_TRANS, 0x00);
+	if (!need_fll && !need_fast && !need_lshift && !need_auto_ext && !need_cit && !need_gain)
+		return 0;
+
+	if (need_lshift) {
+		if (lshift_next < 0) {
+			u8 cur = 0;
+
+			ret = imx766_read_reg(sensor, IMX766_REG_LSHIFT, &cur, 1);
+			if (ret)
+				return ret;
+			lshift_next = cur;
+		}
+		lshift_next = (lshift_next & 0xf8) | (l_shift & 0x07);
 	}
-	if (!ret)
-		ret = imx766_write_lshift(sensor, l_shift);
-	if (!ret)
-		ret = imx766_write_auto_extend(sensor, 0x01);
-	if (!ret)
-		ret = imx766_write_reg16(sensor, IMX766_REG_CIT, (u16)shutter);
-	if (!ret)
-		ret = imx766_write_reg16(sensor, IMX766_REG_ANALOG_GAIN, reg_gain);
-	imx766_write_reg8(sensor, IMX766_REG_GROUP_HOLD, 0x00);
-	return ret;
+
+	batch[n++] = (struct mindone_reg8){ IMX766_REG_GROUP_HOLD, 0x01 };
+	if (need_fll) {
+		batch[n++] = (struct mindone_reg8){ IMX766_REG_FLL, (u8)(fll >> 8) };
+		batch[n++] = (struct mindone_reg8){ IMX766_REG_FLL + 1, (u8)(fll & 0xff) };
+	}
+	if (need_fast)
+		batch[n++] = (struct mindone_reg8){ IMX766_REG_FAST_MODE_TRANS, 0x00 };
+	if (need_lshift)
+		batch[n++] = (struct mindone_reg8){ IMX766_REG_LSHIFT, (u8)lshift_next };
+	if (need_auto_ext)
+		batch[n++] = (struct mindone_reg8){ IMX766_REG_AUTO_EXTEND, 0x01 };
+	if (need_cit) {
+		batch[n++] = (struct mindone_reg8){ IMX766_REG_CIT, (u8)(shutter >> 8) };
+		batch[n++] = (struct mindone_reg8){ IMX766_REG_CIT + 1, (u8)(shutter & 0xff) };
+	}
+	if (need_gain) {
+		batch[n++] = (struct mindone_reg8){ IMX766_REG_ANALOG_GAIN, (u8)(reg_gain >> 8) };
+		batch[n++] = (struct mindone_reg8){ IMX766_REG_ANALOG_GAIN + 1, (u8)(reg_gain & 0xff) };
+	}
+	batch[n++] = (struct mindone_reg8){ IMX766_REG_GROUP_HOLD, 0x00 };
+
+	ret = imx766_write_batch(sensor, batch, n);
+	if (ret) {
+		imx766_write_reg8(sensor, IMX766_REG_GROUP_HOLD, 0x00);
+		sensor->hw_fll = -1;
+		sensor->hw_cit = -1;
+		sensor->hw_gain = -1;
+		sensor->lshift_reg = -1;
+		sensor->auto_extend_reg = -1;
+		return ret;
+	}
+
+	sensor->hw_fll = (int)fll;
+	sensor->hw_cit = (int)shutter;
+	sensor->hw_gain = (int)reg_gain;
+	if (need_fast)
+		sensor->fast_mode_on = false;
+	if (need_lshift)
+		sensor->lshift_reg = lshift_next;
+	if (need_auto_ext)
+		sensor->auto_extend_reg = 0x01;
+	return 0;
 }
 
 static int imx766_apply_orientation(struct mindone_imx766 *sensor, bool hflip, bool vflip)
@@ -1064,6 +1114,9 @@ static int imx766_s_stream(struct v4l2_subdev *sd, int enable)
 			sensor->hw_mode = sensor->cur_mode;
 			sensor->hw_orientation = -1;
 			sensor->hw_qsc_en = -1;
+			sensor->hw_fll = -1;
+			sensor->hw_cit = -1;
+			sensor->hw_gain = -1;
 		}
 		if (sensor->cur_mode->is_quad_bayer) {
 			ret = imx766_upload_qsc(sensor);

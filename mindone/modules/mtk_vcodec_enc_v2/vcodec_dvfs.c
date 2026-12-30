@@ -379,21 +379,20 @@ u64 calc_freq(struct vcodec_inst *inst, struct mtk_vcodec_dev *dev)
 		if (perf != 0 && inst->op_rate <= 0) {
 
 			dflt_op_rate = find_dflt_op_rate(inst, dev);
+			inst->op_rate = dflt_op_rate;
 
 			if (inst->priority < 0) {
-				inst->op_rate = 30;
 #if IS_ENABLED(CONFIG_MTK_TINYSYS_VCP_SUPPORT)
 				if (inst->codec_fmt == 808996950) {
-
-					inst->op_rate = 60;
+					if (inst->op_rate < 60)
+						inst->op_rate = 60;
 				} else if (feature_table[VENC_FEATURE_ID].enable > 0 &&
 					inst->codec_fmt == 875967048 && dev->dec_cnt > 1 &&
 					(inst->width * inst->height <= 1920 * 1088)) {
 					inst->op_rate = 174;
 				}
 #endif
-			} else
-				inst->op_rate = dflt_op_rate;
+			}
 
 			mtk_v4l2_debug(6, "[VDVFS] VDEC w:%u x h:%u priority %d, new oprate %u",
 				inst->width, inst->height, inst->priority, inst->op_rate);

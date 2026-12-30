@@ -2981,9 +2981,14 @@ static void mtk_venc_worker(struct work_struct *work)
 	}
 
 	for (i = 0; i < src_buf->num_planes ; i++) {
+		if (mtk_v4l2_dbg_level > 0) {
+			void *va = vb2_plane_vaddr(src_buf, i);
 
-		pfrm_buf->fb_addr[i].va = vb2_plane_vaddr(src_buf, i) +
-			(size_t)src_buf->planes[i].data_offset;
+			pfrm_buf->fb_addr[i].va = va ?
+				va + (size_t)src_buf->planes[i].data_offset : NULL;
+		} else {
+			pfrm_buf->fb_addr[i].va = NULL;
+		}
 		pfrm_buf->fb_addr[i].dma_addr =
 			vb2_dma_contig_plane_dma_addr(src_buf, i) +
 			(size_t)src_buf->planes[i].data_offset;

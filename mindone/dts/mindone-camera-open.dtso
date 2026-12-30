@@ -85,6 +85,7 @@
 		regulator-max-microvolt = <1800000>;
 		gpio = <&pio 22 GPIO_ACTIVE_HIGH>;
 		enable-active-high;
+		startup-delay-us = <1000>;
 	};
 
 	mindone_vcamaf_reg: regulator-vcamaf {
@@ -94,6 +95,7 @@
 		regulator-max-microvolt = <2800000>;
 		gpio = <&pio 151 GPIO_ACTIVE_HIGH>;
 		enable-active-high;
+		startup-delay-us = <3000>;
 	};
 
 	mindone_flash: mindone-flash-gpio {

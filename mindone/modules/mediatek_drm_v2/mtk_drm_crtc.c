@@ -5663,8 +5663,6 @@ static void ddp_cmdq_cb(struct cmdq_cb_data data)
 	else
 		DDPINFO("crtc%d is disabled so skip update hrt qos\n", id);
 
-	drm_atomic_state_put(atomic_state);
-
 	if (cb_data->wb_enable && mtk_crtc->wb_enable == true) {
 		mtk_crtc->wb_enable = false;
 		drm_writeback_signal_completion(&mtk_crtc->wb_connector, 0);
@@ -5690,6 +5688,8 @@ static void ddp_cmdq_cb(struct cmdq_cb_data data)
 		mtk_drm_crtc_finish_cmdq_page_flip(mtk_crtc,
 						   cb_data->standard_kms,
 						   cb_data->frame_trigger);
+
+	drm_atomic_state_put(atomic_state);
 
 	if (cb_data->is_mml) {
 		atomic_set(&(mtk_crtc->wait_mml_last_job_is_flushed), 1);
@@ -8439,7 +8439,8 @@ void mtk_drm_crtc_disable(struct drm_crtc *crtc, bool need_wait, bool skip_esd)
 	CRTC_MMP_MARK(crtc_id, disable, 1, 1);
 
 	/* 5. disconnect addon module and recover config */
-	mtk_crtc_disconnect_addon_module(crtc);
+	if (!mtk_crtc_is_standard_kms(crtc))
+		mtk_crtc_disconnect_addon_module(crtc);
 
 	/* 6. disconnect path */
 	mtk_crtc_disconnect_default_path(mtk_crtc);
@@ -9655,9 +9656,9 @@ static void mtk_drm_crtc_atomic_begin(struct drm_crtc *crtc,
 				  state->cmdq_handle);
 #endif
 
-	/* reset BW */
 	for_each_comp_in_cur_crtc_path(comp, mtk_crtc, i, j) {
-		comp->qos_bw = 0;
+		if (mtk_ddp_comp_get_type(comp->id) != MTK_DISP_OVL)
+			comp->qos_bw = 0;
 		comp->fbdc_bw = 0;
 		comp->hrt_bw = 0;
 	}
@@ -9665,7 +9666,8 @@ static void mtk_drm_crtc_atomic_begin(struct drm_crtc *crtc,
 		goto end;
 
 	for_each_comp_in_dual_pipe(comp, mtk_crtc, i, j) {
-		comp->qos_bw = 0;
+		if (mtk_ddp_comp_get_type(comp->id) != MTK_DISP_OVL)
+			comp->qos_bw = 0;
 		comp->fbdc_bw = 0;
 		comp->hrt_bw = 0;
 	}

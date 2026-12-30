@@ -446,8 +446,7 @@ void mtk_drm_idlemgr_kick(const char *source, struct drm_crtc *crtc,
 		wake_up_interruptible(&idlemgr->idlemgr_wq);
 	}
 
-	/* update kick timestamp */
-	idlemgr_ctx->idlemgr_last_kick_time = sched_clock();
+	WRITE_ONCE(idlemgr_ctx->idlemgr_last_kick_time, sched_clock());
 
 	if (need_lock)
 		DDP_MUTEX_UNLOCK(&mtk_crtc->lock, __func__, __LINE__);
@@ -601,6 +600,16 @@ static int mtk_drm_idlemgr_monitor_thread(void *data)
 
 		msleep_interruptible(idlemgr_ctx->idle_check_interval);
 
+		{
+			u64 kick_ns = READ_ONCE(idlemgr_ctx->idlemgr_last_kick_time);
+			u64 now_ns = sched_clock();
+			u64 idle_ns = (u64)idlemgr_ctx->idle_check_interval * 1000000ULL;
+
+			if (!READ_ONCE(idlemgr_ctx->is_idle) &&
+			    now_ns >= kick_ns && (now_ns - kick_ns) < idle_ns)
+				continue;
+		}
+
 		DDP_MUTEX_LOCK(&mtk_crtc->lock, __func__, __LINE__);
 
 		if (!mtk_crtc->enabled) {
@@ -649,9 +658,8 @@ static int mtk_drm_idlemgr_monitor_thread(void *data)
 			continue;
 		}
 
-		t_idle = local_clock() - idlemgr_ctx->idlemgr_last_kick_time;
-		if (t_idle < idlemgr_ctx->idle_check_interval * 1000 * 1000) {
-			/* kicked in idle_check_interval msec, it's not idle */
+		t_idle = sched_clock() - READ_ONCE(idlemgr_ctx->idlemgr_last_kick_time);
+		if (t_idle < (u64)idlemgr_ctx->idle_check_interval * 1000000ULL) {
 			DDP_MUTEX_UNLOCK(&mtk_crtc->lock, __func__, __LINE__);
 			continue;
 		}

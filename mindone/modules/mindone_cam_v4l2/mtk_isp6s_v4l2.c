@@ -154,22 +154,40 @@ static inline bool isp6s_node_is_raw(const struct isp6s_video_node *node)
 	return node->kind == ISP6S_NODE_CAMSV_RAW || node->kind == ISP6S_NODE_CAMA_RAW;
 }
 
+static u32 isp6s_query_fps_locked(struct mtk_isp6s_v4l2 *isp, u32 fallback_fps)
+{
+	u32 fps = 0;
+
+	if (isp->seninf_sd &&
+	    v4l2_subdev_call(isp->seninf_sd, core, command,
+			     MINDONE_V4L2_CMD_GET_FPS, &fps) == 0 &&
+	    fps >= 10U && fps <= 120U)
+		return fps;
+	return fallback_fps;
+}
+
 static void isp6s_update_bw_locked(struct mtk_isp6s_v4l2 *isp)
 {
 	u32 camsv_avg = 0;
 	u32 camsv_peak = 0;
 	u32 cama_avg = 0;
 	u32 cama_peak = 0;
+	u32 camsv_fps;
+	u32 cama_fps;
 
-	if (isp->active_nodes & BIT(ISP6S_NODE_CAMSV_RAW))
-		camsv_avg += (u32)div_u64((u64)isp->raw_node.sizeimage * 30ULL, 1000ULL);
-	if (isp->active_nodes & BIT(ISP6S_NODE_CAMSV_PDAF))
-		camsv_avg += (u32)div_u64((u64)isp->pdaf_node.sizeimage * 30ULL, 1000ULL);
-	if (camsv_avg)
-		camsv_peak = camsv_avg + (camsv_avg / 3U);
+	if (isp->active_nodes & (BIT(ISP6S_NODE_CAMSV_RAW) | BIT(ISP6S_NODE_CAMSV_PDAF))) {
+		camsv_fps = isp6s_query_fps_locked(isp, 30U);
+		if (isp->active_nodes & BIT(ISP6S_NODE_CAMSV_RAW))
+			camsv_avg += (u32)div_u64((u64)isp->raw_node.sizeimage * camsv_fps, 1000ULL);
+		if (isp->active_nodes & BIT(ISP6S_NODE_CAMSV_PDAF))
+			camsv_avg += (u32)div_u64((u64)isp->pdaf_node.sizeimage * camsv_fps, 1000ULL);
+		if (camsv_avg)
+			camsv_peak = camsv_avg + (camsv_avg / 3U);
+	}
 
 	if (isp->active_nodes & BIT(ISP6S_NODE_CAMA_RAW)) {
-		cama_avg = (u32)div_u64((u64)isp->cama_node.sizeimage * 15ULL, 1000ULL);
+		cama_fps = isp6s_query_fps_locked(isp, 15U);
+		cama_avg = (u32)div_u64((u64)isp->cama_node.sizeimage * cama_fps, 1000ULL);
 		cama_peak = cama_avg + (cama_avg / 3U);
 	}
 
@@ -604,7 +622,8 @@ static void isp6s_configure_hw_start(struct isp6s_video_node *node)
 
 	WRITE_ONCE(node->hw_active, true);
 	smp_wmb();
-	writel(CAMSV_INT_CAPTURE_MASK, node->regs + CAMSV_REG_INT_EN);
+	writel(is_meta ? CAMSV_INT_META_CAPTURE_MASK : CAMSV_INT_CAPTURE_MASK,
+	       node->regs + CAMSV_REG_INT_EN);
 	if (!node->irq_enabled) {
 		enable_irq(node->irq);
 		node->irq_enabled = true;

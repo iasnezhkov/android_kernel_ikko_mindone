@@ -171,6 +171,7 @@ static int fops_vcodec_release(struct file *file)
 	struct mtk_vcodec_dev *dev = video_drvdata(file);
 	struct mtk_vcodec_ctx *ctx = fh_to_ctx(file->private_data);
 	bool is_vcp_active;
+	int i;
 
 	mtk_v4l2_debug(0, "[%d][%d] decoder", ctx->id, dev->dec_cnt);
 	mutex_lock(&dev->dev_mutex);
@@ -186,6 +187,11 @@ static int fops_vcodec_release(struct file *file)
 	mtk_vcodec_dec_release(ctx);
 	v4l2_m2m_ctx_release(ctx->m2m_ctx);
 	mutex_unlock(&ctx->worker_lock);
+
+	for (i = 0; i < MTK_VDEC_HW_NUM; i++) {
+		if (dev->dec_irq[i] > 0)
+			synchronize_irq(dev->dec_irq[i]);
+	}
 
 	mindone_v4l2_fh_del(&ctx->fh, file);
 	v4l2_fh_exit(&ctx->fh);
@@ -328,6 +334,9 @@ static int mtk_vcodec_dec_probe(struct platform_device *pdev)
 	}
 	mtk_v4l2_debug(0, "hw ipm: %d", dev->vdec_hw_ipm);
 
+	mutex_init(&dev->dec_dvfs_mutex);
+	INIT_LIST_HEAD(&dev->vdec_dvfs_inst);
+
 	ret = mtk_vcodec_init_dec_pm(dev);
 	if (ret < 0) {
 		dev_info(&pdev->dev, "Failed to get mt vcodec clock source");
@@ -404,7 +413,6 @@ static int mtk_vcodec_dec_probe(struct platform_device *pdev)
 	mutex_init(&dev->dev_mutex);
 	mutex_init(&dev->ipi_mutex);
 	mutex_init(&dev->ipi_mutex_res);
-	mutex_init(&dev->dec_dvfs_mutex);
 	mutex_init(&dev->log_param_mutex);
 	mutex_init(&dev->prop_param_mutex);
 	spin_lock_init(&dev->irqlock);

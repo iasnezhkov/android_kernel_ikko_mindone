@@ -269,7 +269,6 @@ static int dw9800w_runtime_resume(struct device *dev)
 		ret = regulator_enable(vcm->vcamio);
 		if (ret)
 			return ret;
-		usleep_range(1000, 1500);
 	}
 
 	if (vcm->vdd) {
@@ -279,7 +278,6 @@ static int dw9800w_runtime_resume(struct device *dev)
 				regulator_disable(vcm->vcamio);
 			return ret;
 		}
-		usleep_range(3000, 3500);
 	}
 
 	mutex_lock(&vcm->lock);

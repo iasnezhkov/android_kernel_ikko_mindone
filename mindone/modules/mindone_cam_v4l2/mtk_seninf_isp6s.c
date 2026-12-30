@@ -463,6 +463,27 @@ static long seninf_command(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 	u32 pdaf_dt;
 	bool has_pdaf;
 
+	if (cmd == MINDONE_V4L2_CMD_GET_FPS && arg) {
+		struct media_pad *remote_pad;
+		struct v4l2_subdev *src_sd;
+		struct v4l2_subdev_frame_interval fi = {
+			.which = V4L2_SUBDEV_FORMAT_ACTIVE,
+		};
+		u32 *out_fps = arg;
+
+		mutex_lock(&seninf->lock);
+		remote_pad = media_pad_remote_pad_first(&seninf->pads[SENINF_PAD_SINK]);
+		src_sd = remote_pad ? media_entity_to_v4l2_subdev(remote_pad->entity) : seninf->src_sd;
+		mutex_unlock(&seninf->lock);
+		if (!src_sd || v4l2_subdev_call(src_sd, pad, get_frame_interval, NULL, &fi) != 0 ||
+		    !fi.interval.numerator || !fi.interval.denominator)
+			return -ENODATA;
+		*out_fps = clamp_t(u32, DIV_ROUND_UP(fi.interval.denominator,
+						     fi.interval.numerator),
+				   10U, 120U);
+		return 0;
+	}
+
 	if (cmd != MINDONE_V4L2_CMD_SENINF_ROUTE || !route)
 		return -ENOTTY;
 

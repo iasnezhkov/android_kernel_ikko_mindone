@@ -2,6 +2,7 @@
 /* Copyright (c) 2016 MediaTek Inc. */
 
 #include <linux/clk.h>
+#include <linux/interrupt.h>
 #include <drivers/misc/mediatek/smi/mtk-smi-larb.h>
 #include <linux/clk-provider.h>
 #include <linux/of_address.h>
@@ -67,40 +68,233 @@ void mtk_dec_init_ctx_pm(struct mtk_vcodec_ctx *ctx)
 	ctx->user_lock_hw = 1;
 }
 
-#define MTK_VDEC_LARB_IDLE_MS 50U
+#define MTK_VDEC_LARB_IDLE_MS 80U
+
+static bool mtk_vcodec_dec_any_active_locked(struct mtk_vcodec_pm *pm)
+{
+	int i;
+
+	for (i = 0; i < MTK_VDEC_HW_NUM; i++) {
+		if (pm->hw_clk_active[i] > 0)
+			return true;
+	}
+	return false;
+}
+
+static int mtk_vcodec_dec_clks_enable_hw(struct mtk_vcodec_pm *pm, int hw_id)
+{
+	struct mtk_vdec_clks_data *clks_data = &pm->vdec_clks_data;
+	int j, k, clk_id, ret = 0;
+	int main_done = 0, soc_done = 0, hw_done = 0;
+
+	for (j = 0; j < clks_data->main_clks_len; j++) {
+		clk_id = clks_data->main_clks[j].clk_id;
+		if (clk_id >= 0) {
+			ret = clk_prepare_enable(pm->vdec_clks[clk_id]);
+			if (ret) {
+				mtk_v4l2_err("clk_prepare_enable id: %d, name: %s fail %d",
+					clk_id, clks_data->main_clks[j].clk_name, ret);
+				goto err_unroll;
+			}
+		}
+		main_done = j + 1;
+	}
+
+	if (hw_id == MTK_VDEC_CORE || hw_id == MTK_VDEC_LAT) {
+		for (j = 0; j < clks_data->soc_clks_len; j++) {
+			clk_id = clks_data->soc_clks[j].clk_id;
+			if (clk_id >= 0) {
+				ret = clk_prepare_enable(pm->vdec_clks[clk_id]);
+				if (ret) {
+					mtk_v4l2_err("clk_prepare_enable id: %d, name: %s fail %d",
+						clk_id, clks_data->soc_clks[j].clk_name, ret);
+					goto err_unroll;
+				}
+			}
+			soc_done = j + 1;
+		}
+	}
+
+	if (hw_id == MTK_VDEC_CORE) {
+		for (j = 0; j < clks_data->core_clks_len; j++) {
+			clk_id = clks_data->core_clks[j].clk_id;
+			if (clk_id >= 0) {
+				ret = clk_prepare_enable(pm->vdec_clks[clk_id]);
+				if (ret) {
+					mtk_v4l2_err("clk_prepare_enable id: %d, name: %s fail %d",
+						clk_id, clks_data->core_clks[j].clk_name, ret);
+					goto err_unroll;
+				}
+			}
+			hw_done = j + 1;
+		}
+	} else if (hw_id == MTK_VDEC_LAT) {
+		for (j = 0; j < clks_data->lat_clks_len; j++) {
+			clk_id = clks_data->lat_clks[j].clk_id;
+			if (clk_id >= 0) {
+				ret = clk_prepare_enable(pm->vdec_clks[clk_id]);
+				if (ret) {
+					mtk_v4l2_err("clk_prepare_enable id: %d, name: %s fail %d",
+						clk_id, clks_data->lat_clks[j].clk_name, ret);
+					goto err_unroll;
+				}
+			}
+			hw_done = j + 1;
+		}
+	}
+
+	return 0;
+
+err_unroll:
+	if (hw_id == MTK_VDEC_CORE) {
+		for (k = hw_done - 1; k >= 0; k--) {
+			clk_id = clks_data->core_clks[k].clk_id;
+			if (clk_id >= 0)
+				clk_disable_unprepare(pm->vdec_clks[clk_id]);
+		}
+	} else if (hw_id == MTK_VDEC_LAT) {
+		for (k = hw_done - 1; k >= 0; k--) {
+			clk_id = clks_data->lat_clks[k].clk_id;
+			if (clk_id >= 0)
+				clk_disable_unprepare(pm->vdec_clks[clk_id]);
+		}
+	}
+	for (k = soc_done - 1; k >= 0; k--) {
+		clk_id = clks_data->soc_clks[k].clk_id;
+		if (clk_id >= 0)
+			clk_disable_unprepare(pm->vdec_clks[clk_id]);
+	}
+	for (k = main_done - 1; k >= 0; k--) {
+		clk_id = clks_data->main_clks[k].clk_id;
+		if (clk_id >= 0)
+			clk_disable_unprepare(pm->vdec_clks[clk_id]);
+	}
+	return ret;
+}
+
+static void mtk_vcodec_dec_clks_disable_hw(struct mtk_vcodec_pm *pm, int hw_id)
+{
+	struct mtk_vdec_clks_data *clks_data = &pm->vdec_clks_data;
+	int i, clk_id;
+
+	if (hw_id == MTK_VDEC_CORE || hw_id == MTK_VDEC_LAT) {
+		if (clks_data->soc_clks_len > 0) {
+			for (i = clks_data->soc_clks_len - 1; i >= 0; i--) {
+				clk_id = clks_data->soc_clks[i].clk_id;
+				if (clk_id >= 0)
+					clk_disable_unprepare(pm->vdec_clks[clk_id]);
+			}
+		}
+	}
+	if (hw_id == MTK_VDEC_CORE) {
+		if (clks_data->core_clks_len > 0) {
+			for (i = clks_data->core_clks_len - 1; i >= 0; i--) {
+				clk_id = clks_data->core_clks[i].clk_id;
+				if (clk_id >= 0)
+					clk_disable_unprepare(pm->vdec_clks[clk_id]);
+			}
+		}
+	} else if (hw_id == MTK_VDEC_LAT) {
+		if (clks_data->lat_clks_len > 0) {
+			for (i = clks_data->lat_clks_len - 1; i >= 0; i--) {
+				clk_id = clks_data->lat_clks[i].clk_id;
+				if (clk_id >= 0)
+					clk_disable_unprepare(pm->vdec_clks[clk_id]);
+			}
+		}
+	}
+	if (clks_data->main_clks_len > 0) {
+		for (i = clks_data->main_clks_len - 1; i >= 0; i--) {
+			clk_id = clks_data->main_clks[i].clk_id;
+			if (clk_id >= 0)
+				clk_disable_unprepare(pm->vdec_clks[clk_id]);
+		}
+	}
+}
+
+static void mtk_vcodec_dec_release_held_locked(struct mtk_vcodec_pm *pm)
+{
+	struct mtk_vcodec_dev *dev = pm->mtkdev;
+	int i, larb_index;
+
+	for (i = 0; i < MTK_VDEC_HW_NUM; i++) {
+		if (pm->hw_irq_held[i]) {
+			pm->hw_irq_held[i] = false;
+			if (dev && dev->dec_irq[i] > 0)
+				disable_irq(dev->dec_irq[i]);
+		}
+	}
+	for (i = 0; i < MTK_VDEC_HW_NUM; i++) {
+		if (pm->hw_clk_held[i]) {
+			WRITE_ONCE(pm->hw_clk_held[i], false);
+			mtk_vcodec_dec_clks_disable_hw(pm, i);
+		}
+	}
+	if (pm->larb_held) {
+		pm->larb_held = false;
+		for (larb_index = 0; larb_index < MTK_VDEC_MAX_LARB_COUNT; larb_index++) {
+			if (pm->larbvdecs[larb_index])
+				mtk_smi_larb_put(pm->larbvdecs[larb_index]);
+		}
+	}
+}
 
 static void mtk_vcodec_dec_larb_idle_work(struct work_struct *work)
 {
 	struct mtk_vcodec_pm *pm =
 		container_of(work, struct mtk_vcodec_pm, larb_idle_work.work);
-	int larb_index;
+	struct mtk_vcodec_dev *dev = pm->mtkdev;
+	bool do_park = false;
 
+	mutex_lock(&dev->dec_dvfs_mutex);
 	mutex_lock(&pm->larb_hold_lock);
-	if (pm->larb_held) {
-		pm->larb_held = false;
-		for (larb_index = 0; larb_index < MTK_VDEC_MAX_LARB_COUNT; larb_index++) {
-			if (pm->larbvdecs[larb_index])
-				mtk_smi_larb_put(pm->larbvdecs[larb_index]);
+	if (!mtk_vcodec_dec_any_active_locked(pm)) {
+		mtk_vcodec_dec_release_held_locked(pm);
+		if (!READ_ONCE(pm->dvfs_parked) && !list_empty(&dev->vdec_dvfs_inst)) {
+			WRITE_ONCE(pm->dvfs_parked, true);
+			do_park = true;
 		}
 	}
 	mutex_unlock(&pm->larb_hold_lock);
+	if (do_park)
+		mtk_vdec_dvfs_idle_park_locked(dev);
+	mutex_unlock(&dev->dec_dvfs_mutex);
 }
 
 void mtk_vcodec_dec_flush_larb_hold(struct mtk_vcodec_dev *dev)
 {
 	struct mtk_vcodec_pm *pm = &dev->pm;
-	int larb_index;
+	bool do_park = false;
 
+	mutex_lock(&dev->dec_dvfs_mutex);
 	mutex_lock(&pm->larb_hold_lock);
-	if (pm->larb_held) {
-		pm->larb_held = false;
-		for (larb_index = 0; larb_index < MTK_VDEC_MAX_LARB_COUNT; larb_index++) {
-			if (pm->larbvdecs[larb_index])
-				mtk_smi_larb_put(pm->larbvdecs[larb_index]);
+	if (!mtk_vcodec_dec_any_active_locked(pm)) {
+		mtk_vcodec_dec_release_held_locked(pm);
+		if (!READ_ONCE(pm->dvfs_parked) && !list_empty(&dev->vdec_dvfs_inst)) {
+			WRITE_ONCE(pm->dvfs_parked, true);
+			do_park = true;
 		}
 	}
 	mutex_unlock(&pm->larb_hold_lock);
+	if (do_park)
+		mtk_vdec_dvfs_idle_park_locked(dev);
+	mutex_unlock(&dev->dec_dvfs_mutex);
 	cancel_delayed_work_sync(&pm->larb_idle_work);
+}
+
+void mtk_vcodec_dec_irq_on(struct mtk_vcodec_pm *pm, int hw_id)
+{
+	struct mtk_vcodec_dev *dev = pm->mtkdev;
+
+	if (hw_id < 0 || hw_id >= MTK_VDEC_HW_NUM || !dev || dev->dec_irq[hw_id] <= 0)
+		return;
+
+	mutex_lock(&pm->larb_hold_lock);
+	if (pm->hw_clk_active[hw_id] > 0 && pm->hw_clk_held[hw_id] && !pm->hw_irq_held[hw_id]) {
+		enable_irq(dev->dec_irq[hw_id]);
+		pm->hw_irq_held[hw_id] = true;
+	}
+	mutex_unlock(&pm->larb_hold_lock);
 }
 
 int mtk_vcodec_init_dec_pm(struct mtk_vcodec_dev *mtkdev)
@@ -210,6 +404,11 @@ int mtk_vcodec_init_dec_pm(struct mtk_vcodec_dev *mtkdev)
 	mutex_init(&pm->larb_hold_lock);
 	INIT_DELAYED_WORK(&pm->larb_idle_work, mtk_vcodec_dec_larb_idle_work);
 	pm->larb_held = false;
+	pm->dvfs_parked = false;
+	memset(pm->hw_clk_active, 0, sizeof(pm->hw_clk_active));
+	memset(pm->hw_clk_held, 0, sizeof(pm->hw_clk_held));
+	memset(pm->hw_irq_held, 0, sizeof(pm->hw_irq_held));
+	BUILD_BUG_ON(MTK_VDEC_HW_NUM > MTK_VCODEC_MAX_HW_HOLD);
 
 	pm_runtime_enable(&pdev->dev);
 #endif
@@ -411,102 +610,50 @@ void mtk_vcodec_dec_clock_on(struct mtk_vcodec_pm *pm, int hw_id)
 #endif
 
 #ifndef FPGA_PWRCLK_API_DISABLE
-	int j, ret;
+	int j, ret = 0;
 	struct mtk_vcodec_dev *dev;
 	void __iomem *vdec_racing_addr;
 	int larb_index;
-	int clk_id;
-	struct mtk_vdec_clks_data *clks_data;
 	unsigned long flags;
 
 	time_check_start(MTK_FMT_DEC, hw_id);
 
-	clks_data = &pm->vdec_clks_data;
-
-	if (!READ_ONCE(pm->mtkdev->is_codec_suspending)) {
-		mutex_lock(&pm->larb_hold_lock);
-		if (!pm->larb_held && !READ_ONCE(pm->mtkdev->is_codec_suspending)) {
-			bool ok = true;
-
-			for (larb_index = 0; larb_index < MTK_VDEC_MAX_LARB_COUNT; larb_index++) {
-				if (!pm->larbvdecs[larb_index])
-					continue;
-				if (mtk_smi_larb_get(pm->larbvdecs[larb_index])) {
-					while (--larb_index >= 0) {
-						if (pm->larbvdecs[larb_index])
-							mtk_smi_larb_put(pm->larbvdecs[larb_index]);
-					}
-					ok = false;
-					break;
-				}
-			}
-			if (ok)
-				pm->larb_held = true;
-		}
-		if (pm->larb_held && !READ_ONCE(pm->mtkdev->is_codec_suspending))
-			mod_delayed_work(system_wq, &pm->larb_idle_work,
-					 msecs_to_jiffies(MTK_VDEC_LARB_IDLE_MS));
-		mutex_unlock(&pm->larb_hold_lock);
-	}
-
-	for (larb_index = 0; larb_index < MTK_VDEC_MAX_LARB_COUNT; larb_index++) {
-		if (pm->larbvdecs[larb_index]) {
-			ret = mtk_smi_larb_get(pm->larbvdecs[larb_index]);
-			if (ret)
-				mtk_v4l2_err("Failed to get vdec larb. index: %d, hw_id: %d",
-					larb_index, hw_id);
-		}
-	}
-
-	for (j = 0; j < clks_data->main_clks_len; j++) {
-		clk_id = clks_data->main_clks[j].clk_id;
-		if (clk_id >= 0) {
-			ret = clk_prepare_enable(pm->vdec_clks[clk_id]);
-			if (ret)
-				mtk_v4l2_err("clk_prepare_enable id: %d, name: %s fail %d",
-					clk_id, clks_data->main_clks[j].clk_name, ret);
-		}
-	}
-
-	if (hw_id == MTK_VDEC_CORE || hw_id == MTK_VDEC_LAT) {
-
-		for (j = 0; j < clks_data->soc_clks_len; j++) {
-			clk_id = clks_data->soc_clks[j].clk_id;
-			if (clk_id >= 0) {
-				ret = clk_prepare_enable(pm->vdec_clks[clk_id]);
-				if (ret)
-					mtk_v4l2_err("clk_prepare_enable id: %d, name: %s fail %d",
-						clk_id, clks_data->soc_clks[j].clk_name, ret);
-			}
-		}
-	}
-	if (hw_id == MTK_VDEC_CORE) {
-
-		for (j = 0; j < clks_data->core_clks_len; j++) {
-			clk_id = clks_data->core_clks[j].clk_id;
-			if (clk_id >= 0) {
-				ret = clk_prepare_enable(pm->vdec_clks[clk_id]);
-				if (ret)
-					mtk_v4l2_err("clk_prepare_enable id: %d, name: %s fail %d",
-						clk_id, clks_data->core_clks[j].clk_name, ret);
-			}
-		}
-	} else if (hw_id == MTK_VDEC_LAT) {
-
-		for (j = 0; j < clks_data->lat_clks_len; j++) {
-			clk_id = clks_data->lat_clks[j].clk_id;
-			if (clk_id >= 0) {
-				ret = clk_prepare_enable(pm->vdec_clks[clk_id]);
-				if (ret)
-					mtk_v4l2_err("clk_prepare_enable id: %d, name: %s fail %d",
-						clk_id, clks_data->lat_clks[j].clk_name, ret);
-			}
-		}
-	} else {
+	if (hw_id != MTK_VDEC_CORE && hw_id != MTK_VDEC_LAT) {
 		mtk_v4l2_err("invalid hw_id %d", hw_id);
 		time_check_end(MTK_FMT_DEC, hw_id, 50);
 		return;
 	}
+
+	mutex_lock(&pm->larb_hold_lock);
+	if (!pm->larb_held) {
+		for (larb_index = 0; larb_index < MTK_VDEC_MAX_LARB_COUNT; larb_index++) {
+			if (!pm->larbvdecs[larb_index])
+				continue;
+			ret = mtk_smi_larb_get(pm->larbvdecs[larb_index]);
+			if (ret) {
+				mtk_v4l2_err("Failed to get vdec larb. index: %d, hw_id: %d",
+					larb_index, hw_id);
+				while (--larb_index >= 0) {
+					if (pm->larbvdecs[larb_index])
+						mtk_smi_larb_put(pm->larbvdecs[larb_index]);
+				}
+				break;
+			}
+		}
+		if (!ret)
+			pm->larb_held = true;
+	}
+
+	if (!ret && !pm->hw_clk_held[hw_id]) {
+		ret = mtk_vcodec_dec_clks_enable_hw(pm, hw_id);
+		if (!ret)
+			WRITE_ONCE(pm->hw_clk_held[hw_id], true);
+	}
+	if (!ret)
+		pm->hw_clk_active[hw_id]++;
+	else if (!mtk_vcodec_dec_any_active_locked(pm))
+		mtk_vcodec_dec_release_held_locked(pm);
+	mutex_unlock(&pm->larb_hold_lock);
 
 	dev = container_of(pm, struct mtk_vcodec_dev, pm);
 	if (!ret) {
@@ -570,12 +717,12 @@ void mtk_vcodec_dec_clock_off(struct mtk_vcodec_pm *pm, int hw_id)
 	struct mtk_vcodec_dev *dev;
 	void __iomem *vdec_racing_addr;
 	int i;
-	int larb_index;
-	int clk_id;
-	struct mtk_vdec_clks_data *clks_data;
 	unsigned long flags;
 
-	clks_data = &pm->vdec_clks_data;
+	if (hw_id != MTK_VDEC_CORE && hw_id != MTK_VDEC_LAT) {
+		mtk_v4l2_err("invalid hw_id %d", hw_id);
+		return;
+	}
 
 	dev = container_of(pm, struct mtk_vcodec_dev, pm);
 	if (pm->mtkdev->vdec_hw_ipm == VCODEC_IPM_V2) {
@@ -596,54 +743,16 @@ void mtk_vcodec_dec_clock_off(struct mtk_vcodec_pm *pm, int hw_id)
 	dev->dec_is_power_on[hw_id] = false;
 	spin_unlock_irqrestore(&dev->dec_power_lock[hw_id], flags);
 
-	if (hw_id == MTK_VDEC_CORE || hw_id == MTK_VDEC_LAT) {
-
-		if (clks_data->soc_clks_len > 0) {
-			for (i = clks_data->soc_clks_len - 1; i >= 0; i--) {
-				clk_id = clks_data->soc_clks[i].clk_id;
-				if (clk_id >= 0)
-					clk_disable_unprepare(pm->vdec_clks[clk_id]);
-			}
-		}
-	}
-	if (hw_id == MTK_VDEC_CORE) {
-
-		if (clks_data->core_clks_len > 0) {
-			for (i = clks_data->core_clks_len - 1; i >= 0; i--) {
-				clk_id = clks_data->core_clks[i].clk_id;
-				if (clk_id >= 0)
-					clk_disable_unprepare(pm->vdec_clks[clk_id]);
-			}
-		}
-	} else if (hw_id == MTK_VDEC_LAT) {
-
-		if (clks_data->lat_clks_len > 0) {
-			for (i = clks_data->lat_clks_len - 1; i >= 0; i--) {
-				clk_id = clks_data->lat_clks[i].clk_id;
-				if (clk_id >= 0)
-					clk_disable_unprepare(pm->vdec_clks[clk_id]);
-			}
-		}
-	} else
-		mtk_v4l2_err("invalid hw_id %d", hw_id);
-
-	if (clks_data->main_clks_len > 0) {
-		for (i = clks_data->main_clks_len - 1; i >= 0; i--) {
-			clk_id = clks_data->main_clks[i].clk_id;
-			if (clk_id >= 0)
-				clk_disable_unprepare(pm->vdec_clks[clk_id]);
-		}
-	}
-
-	for (larb_index = 0; larb_index < MTK_VDEC_MAX_LARB_COUNT; larb_index++) {
-		if (pm->larbvdecs[larb_index])
-			mtk_smi_larb_put(pm->larbvdecs[larb_index]);
-	}
-
 	mutex_lock(&pm->larb_hold_lock);
-	if (pm->larb_held && !READ_ONCE(pm->mtkdev->is_codec_suspending))
-		mod_delayed_work(system_wq, &pm->larb_idle_work,
-				 msecs_to_jiffies(MTK_VDEC_LARB_IDLE_MS));
+	if (pm->hw_clk_active[hw_id] > 0)
+		pm->hw_clk_active[hw_id]--;
+	if (!mtk_vcodec_dec_any_active_locked(pm)) {
+		if (pm->larb_held && !READ_ONCE(pm->mtkdev->is_codec_suspending))
+			mod_delayed_work(system_wq, &pm->larb_idle_work,
+					 msecs_to_jiffies(MTK_VDEC_LARB_IDLE_MS));
+		else if (pm->larb_held)
+			mtk_vcodec_dec_release_held_locked(pm);
+	}
 	mutex_unlock(&pm->larb_hold_lock);
 
 #endif

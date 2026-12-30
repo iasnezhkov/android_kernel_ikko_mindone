@@ -379,6 +379,11 @@ void mtk_vdec_dvfs_begin_inst(struct mtk_vcodec_ctx *ctx)
 		update_freq(ctx->dev, MTK_INST_DECODER);
 		mtk_v4l2_debug(4, "[VDEC] freq %u", ctx->dev->vdec_dvfs_params.target_freq);
 		set_vdec_opp(ctx->dev, ctx->dev->vdec_dvfs_params.target_freq);
+		WRITE_ONCE(ctx->dev->pm.dvfs_parked, false);
+	} else if (READ_ONCE(ctx->dev->pm.dvfs_parked)) {
+		if (!list_empty(&ctx->dev->vdec_dvfs_inst))
+			set_vdec_opp(ctx->dev, ctx->dev->vdec_dvfs_params.target_freq);
+		WRITE_ONCE(ctx->dev->pm.dvfs_parked, false);
 	}
 }
 
@@ -389,7 +394,12 @@ void mtk_vdec_dvfs_end_inst(struct mtk_vcodec_ctx *ctx)
 	if (remove_update(ctx)) {
 		update_freq(ctx->dev, MTK_INST_DECODER);
 		mtk_v4l2_debug(4, "[VDEC] freq %u", ctx->dev->vdec_dvfs_params.target_freq);
-		set_vdec_opp(ctx->dev, ctx->dev->vdec_dvfs_params.target_freq);
+		if (list_empty(&ctx->dev->vdec_dvfs_inst)) {
+			set_vdec_opp(ctx->dev, ctx->dev->vdec_dvfs_params.target_freq);
+			WRITE_ONCE(ctx->dev->pm.dvfs_parked, false);
+		} else if (!READ_ONCE(ctx->dev->pm.dvfs_parked)) {
+			set_vdec_opp(ctx->dev, ctx->dev->vdec_dvfs_params.target_freq);
+		}
 	}
 }
 
@@ -439,7 +449,7 @@ void mtk_vdec_pmqos_end_inst(struct mtk_vcodec_ctx *ctx)
 			(u64)dev->vdec_port_bw[i].port_base_bw * dev->vdec_dvfs_params.target_freq,
 			dev->vdec_dvfs_params.min_freq);
 
-		if (list_empty(&dev->vdec_dvfs_inst))
+		if (list_empty(&dev->vdec_dvfs_inst) || READ_ONCE(dev->pm.dvfs_parked))
 			target_bw = 0;
 
 		if (dev->vdec_port_bw[i].port_type < VCODEC_PORT_LARB_SUM) {
@@ -457,6 +467,28 @@ void mtk_vdec_pmqos_end_inst(struct mtk_vcodec_ctx *ctx)
 	}
 }
 
+void mtk_vdec_dvfs_idle_park_locked(struct mtk_vcodec_dev *dev)
+{
+	int i;
+
+	if (!dev || dev->vdec_reg == 0)
+		return;
+	if (list_empty(&dev->vdec_dvfs_inst))
+		return;
+
+	if (dev->vdec_dvfs_params.min_freq &&
+	    dev->vdec_dvfs_params.target_freq != dev->vdec_dvfs_params.min_freq)
+		set_vdec_opp(dev, dev->vdec_dvfs_params.min_freq);
+
+	for (i = 0; i < dev->vdec_port_cnt; i++) {
+		if (dev->vdec_port_bw[i].port_type < VCODEC_PORT_LARB_SUM) {
+			mtk_icc_set_bw_not_update(dev->vdec_qos_req[i], 0, 0);
+		} else if (dev->vdec_port_bw[i].port_type == VCODEC_PORT_LARB_SUM) {
+			mtk_icc_set_bw(dev->vdec_qos_req[i], 0, 0);
+		}
+	}
+}
+
 void mtk_vdec_dvfs_begin_frame(struct mtk_vcodec_ctx *ctx, int hw_id)
 {
 	struct mtk_vcodec_dev *dev = 0;
@@ -464,6 +496,18 @@ void mtk_vdec_dvfs_begin_frame(struct mtk_vcodec_ctx *ctx, int hw_id)
 	dev = ctx->dev;
 	if (dev->vdec_reg == 0)
 		return;
+
+	if (unlikely(READ_ONCE(dev->pm.dvfs_parked))) {
+		mutex_lock(&dev->dec_dvfs_mutex);
+		if (READ_ONCE(dev->pm.dvfs_parked)) {
+			if (!list_empty(&dev->vdec_dvfs_inst)) {
+				set_vdec_opp(dev, dev->vdec_dvfs_params.target_freq);
+				mtk_vdec_pmqos_begin_inst(ctx);
+			}
+			WRITE_ONCE(dev->pm.dvfs_parked, false);
+		}
+		mutex_unlock(&dev->dec_dvfs_mutex);
+	}
 
 	dev->vdec_dvfs_params.frame_need_update = 1;
 

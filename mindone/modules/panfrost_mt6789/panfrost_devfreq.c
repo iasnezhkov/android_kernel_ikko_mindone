@@ -15,7 +15,6 @@
 #include "panfrost_device.h"
 #include "panfrost_devfreq.h"
 
-#define PANFROST_BOOST_FREQ_HZ		790000000UL
 #define PANFROST_BOOST_FREQ_KHZ		790000
 #define PANFROST_PERF_BW_FREQ_HZ	900000000UL
 #define PANFROST_MID_BW_FREQ_HZ		545000000UL
@@ -26,8 +25,8 @@
 #define PANFROST_GPU_MID_BW_KBPS	7600000U
 #define PANFROST_GPU_PERF_BW_KBPS	10200000U
 
-static void panfrost_devfreq_update_bw_locked(struct panfrost_devfreq *pfdevfreq,
-					      unsigned long freq, u32 util)
+void panfrost_devfreq_update_bw_locked(struct panfrost_devfreq *pfdevfreq,
+				       unsigned long freq, u32 util)
 {
 	bool boosted = READ_ONCE(pfdevfreq->boost_active);
 	u32 want_bw = 0;
@@ -400,6 +399,15 @@ void panfrost_devfreq_resume(struct panfrost_device *pfdev)
 	spin_lock_irqsave(&pfdevfreq->lock, irqflags);
 	panfrost_devfreq_reset(pfdevfreq);
 	spin_unlock_irqrestore(&pfdevfreq->lock, irqflags);
+
+	if (pfdevfreq->boost_req_added) {
+		mutex_lock(&pfdevfreq->boost_lock);
+		WRITE_ONCE(pfdevfreq->boost_active, true);
+		dev_pm_qos_update_request(&pfdevfreq->boost_req, PANFROST_BOOST_FREQ_KHZ);
+		mod_delayed_work(system_highpri_wq, &pfdevfreq->boost_release_work,
+				 msecs_to_jiffies(PANFROST_BOOST_HOLD_MS));
+		mutex_unlock(&pfdevfreq->boost_lock);
+	}
 
 	devfreq_resume_device(pfdevfreq->devfreq);
 }
