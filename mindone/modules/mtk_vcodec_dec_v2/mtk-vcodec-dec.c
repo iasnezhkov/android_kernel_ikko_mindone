@@ -2361,33 +2361,35 @@ static int vb2ops_vdec_buf_prepare(struct vb2_buffer *vb)
 		!(mtkbuf->flags & NO_CAHCE_CLEAN) &&
 		!(ctx->dec_params.svp_mode)) {
 		if (vb->vb2_queue->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
-			struct mtk_vcodec_mem src_mem;
+			if (vb->planes[0].bytesused > 0) {
+				struct mtk_vcodec_mem src_mem;
 
-			mtk_v4l2_debug(4, "[%d] Cache sync+", ctx->id);
+				mtk_v4l2_debug(4, "[%d] Cache sync+", ctx->id);
 
-			buf_att = dma_buf_attach(vb->planes[0].dbuf,
-				&ctx->dev->plat_dev->dev);
+				buf_att = dma_buf_attach(vb->planes[0].dbuf,
+					&ctx->dev->plat_dev->dev);
 
-			sgt = dma_buf_map_attachment_unlocked(buf_att, DMA_TO_DEVICE);
-			if (IS_ERR_OR_NULL(sgt)) {
-				mtk_v4l2_err("dma_buf_map_attachment fail %ld.\n", PTR_ERR(sgt));
+				sgt = dma_buf_map_attachment_unlocked(buf_att, DMA_TO_DEVICE);
+				if (IS_ERR_OR_NULL(sgt)) {
+					mtk_v4l2_err("dma_buf_map_attachment fail %ld.\n", PTR_ERR(sgt));
+					dma_buf_detach(vb->planes[0].dbuf, buf_att);
+					return -EINVAL;
+				}
+				mtk_dma_sync_sg_range(sgt, &ctx->dev->plat_dev->dev,
+					vb->planes[0].bytesused, DMA_TO_DEVICE);
+				dma_buf_unmap_attachment_unlocked(buf_att, sgt, DMA_TO_DEVICE);
+
+				src_mem.dma_addr = vb2_dma_contig_plane_dma_addr(vb, 0);
+				src_mem.size = (size_t)vb->planes[0].bytesused;
 				dma_buf_detach(vb->planes[0].dbuf, buf_att);
-				return -EINVAL;
+
+				mtk_v4l2_debug(4,
+				   "[%d] Cache sync- TD for %lx sz=%d dev %p",
+				   ctx->id,
+				   (unsigned long)src_mem.dma_addr,
+				   (unsigned int)src_mem.size,
+				   &ctx->dev->plat_dev->dev);
 			}
-			mtk_dma_sync_sg_range(sgt, &ctx->dev->plat_dev->dev,
-				vb->planes[0].bytesused, DMA_TO_DEVICE);
-			dma_buf_unmap_attachment_unlocked(buf_att, sgt, DMA_TO_DEVICE);
-
-			src_mem.dma_addr = vb2_dma_contig_plane_dma_addr(vb, 0);
-			src_mem.size = (size_t)vb->planes[0].bytesused;
-			dma_buf_detach(vb->planes[0].dbuf, buf_att);
-
-			mtk_v4l2_debug(4,
-			   "[%d] Cache sync- TD for %lx sz=%d dev %p",
-			   ctx->id,
-			   (unsigned long)src_mem.dma_addr,
-			   (unsigned int)src_mem.size,
-			   &ctx->dev->plat_dev->dev);
 		} else {
 			for (plane = 0; plane < vb->num_planes; plane++) {
 				struct vdec_fb dst_mem;
@@ -3517,6 +3519,7 @@ int mtk_vcodec_dec_ctrls_setup(struct mtk_vcodec_ctx *ctx)
 	}
 
 	v4l2_ctrl_handler_setup(&ctx->ctrl_hdl);
+	ctx->dec_param_change = MTK_DEC_HOST_PARAM_NONE;
 	return 0;
 }
 

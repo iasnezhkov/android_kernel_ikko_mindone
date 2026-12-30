@@ -17,27 +17,33 @@
 
 #define PANFROST_BOOST_FREQ_HZ		790000000UL
 #define PANFROST_BOOST_FREQ_KHZ		790000
+#define PANFROST_MID_BW_FREQ_HZ		545000000UL
 #define PANFROST_BOOST_IDLE_GAP_NS	(12ULL * NSEC_PER_MSEC)
 #define PANFROST_BOOST_HOLD_MS		32U
+#define PANFROST_GPU_MID_BW_KBPS	5100000U
 #define PANFROST_GPU_PERF_BW_KBPS	10200000U
 
 static void panfrost_devfreq_update_bw_locked(struct panfrost_devfreq *pfdevfreq,
 					      unsigned long freq, u32 util)
 {
-	bool want_boost;
+	u32 want_bw = 0;
 
 	if (!pfdevfreq->icc_path)
 		return;
 
-	want_boost = !pfdevfreq->opp_suspended &&
-		     freq >= PANFROST_BOOST_FREQ_HZ &&
-		     util >= pfdevfreq->gov_data.upthreshold;
-	if (want_boost == pfdevfreq->bw_boosted)
+	if (!pfdevfreq->opp_suspended) {
+		if (freq >= PANFROST_BOOST_FREQ_HZ &&
+		    util >= pfdevfreq->gov_data.upthreshold)
+			want_bw = PANFROST_GPU_PERF_BW_KBPS;
+		else if (freq >= PANFROST_MID_BW_FREQ_HZ &&
+			 util >= (pfdevfreq->gov_data.upthreshold / 2U))
+			want_bw = PANFROST_GPU_MID_BW_KBPS;
+	}
+	if (want_bw == pfdevfreq->cur_bw_kbps)
 		return;
 
-	if (!icc_set_bw(pfdevfreq->icc_path, 0,
-			want_boost ? PANFROST_GPU_PERF_BW_KBPS : 0))
-		pfdevfreq->bw_boosted = want_boost;
+	if (!icc_set_bw(pfdevfreq->icc_path, 0, want_bw))
+		pfdevfreq->cur_bw_kbps = want_bw;
 }
 
 static void panfrost_devfreq_boost_work(struct work_struct *work)
@@ -329,7 +335,7 @@ void panfrost_devfreq_fini(struct panfrost_device *pfdev)
 
 	if (pfdevfreq->icc_path) {
 		icc_set_bw(pfdevfreq->icc_path, 0, 0);
-		pfdevfreq->bw_boosted = false;
+		pfdevfreq->cur_bw_kbps = 0;
 	}
 
 	if (pfdevfreq->boost_req_added) {
@@ -363,17 +369,10 @@ void panfrost_devfreq_suspend(struct panfrost_device *pfdev)
 	if (!pfdevfreq->devfreq)
 		return;
 
+	devfreq_suspend_device(pfdevfreq->devfreq);
+
 	cancel_work_sync(&pfdevfreq->boost_work);
 	cancel_delayed_work_sync(&pfdevfreq->boost_release_work);
-	if (pfdevfreq->boost_req_added)
-		dev_pm_qos_update_request(&pfdevfreq->boost_req, 0);
-
-	mutex_lock(&pfdevfreq->opp_lock);
-	if (pfdevfreq->icc_path && pfdevfreq->bw_boosted) {
-		icc_set_bw(pfdevfreq->icc_path, 0, 0);
-		pfdevfreq->bw_boosted = false;
-	}
-	mutex_unlock(&pfdevfreq->opp_lock);
 
 	spin_lock_irqsave(&pfdevfreq->lock, irqflags);
 	pfdevfreq->ewma_util = 0;
@@ -382,7 +381,15 @@ void panfrost_devfreq_suspend(struct panfrost_device *pfdev)
 	WRITE_ONCE(pfdevfreq->last_util, 0);
 	spin_unlock_irqrestore(&pfdevfreq->lock, irqflags);
 
-	devfreq_suspend_device(pfdevfreq->devfreq);
+	if (pfdevfreq->boost_req_added)
+		dev_pm_qos_update_request(&pfdevfreq->boost_req, 0);
+
+	mutex_lock(&pfdevfreq->opp_lock);
+	if (pfdevfreq->icc_path && pfdevfreq->cur_bw_kbps) {
+		icc_set_bw(pfdevfreq->icc_path, 0, 0);
+		pfdevfreq->cur_bw_kbps = 0;
+	}
+	mutex_unlock(&pfdevfreq->opp_lock);
 }
 
 void panfrost_devfreq_record_busy(struct panfrost_devfreq *pfdevfreq)

@@ -2158,7 +2158,8 @@ static void vb2ops_venc_buf_finish(struct vb2_buffer *vb)
 
 	if (vb->vb2_queue->memory == VB2_MEMORY_DMABUF &&
 		!(mtkbuf->flags & NO_CAHCE_INVALIDATE)) {
-		if (vb->vb2_queue->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
+		if (vb->vb2_queue->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE &&
+			vb->planes[0].bytesused > 0) {
 			struct mtk_vcodec_mem dst_mem;
 			struct dma_buf_attachment *buf_att;
 			struct sg_table *sgt;

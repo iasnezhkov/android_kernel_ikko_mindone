@@ -667,6 +667,19 @@ static void case_vb2_state_machine(void)
 	assert(bufs[0].vb.vb2_buf.done_count == 0);
 	assert(isp->raw_node.drop_count == drops_before + 1);
 
+	init_buf(&bufs[1], &isp->raw_node, 0x221000000ULL);
+	assert(isp->raw_node.active == &bufs[0] && bufs[0].latched && isp->raw_node.next == NULL);
+	assert(readl(psim.camsv2_mem + CAMSV_REG_IMGO_BASE_ADDR) == lower_32_bits(bufs[0].dma_addr));
+	writel(CAMSV_INT_SOF, psim.camsv2_mem + CAMSV_REG_INT_STATUS);
+	assert(camsv_irq_handler(359, &isp->raw_node) == IRQ_HANDLED);
+	assert(bufs[0].vb.vb2_buf.done_count == 0);
+	assert(isp->raw_node.active == &bufs[0] && bufs[0].latched && isp->raw_node.next == &bufs[1]);
+	assert(readl(psim.camsv2_mem + CAMSV_REG_IMGO_BASE_ADDR) == lower_32_bits(bufs[1].dma_addr));
+	writel(CAMSV_INT_HW_PASS1_DONE, psim.camsv2_mem + CAMSV_REG_INT_STATUS);
+	assert(camsv_irq_handler(359, &isp->raw_node) == IRQ_HANDLED);
+	assert(bufs[0].vb.vb2_buf.done_count == 1 && bufs[0].vb.vb2_buf.last_state == VB2_BUF_STATE_DONE);
+	assert(isp->raw_node.active == &bufs[1] && !bufs[1].latched && isp->raw_node.next == NULL);
+
 	for (int e = 0; e < 4; e++) {
 		writel(CAMSV_INT_TG_ERR, psim.camsv2_mem + CAMSV_REG_INT_STATUS);
 		assert(camsv_irq_handler(359, &isp->raw_node) == IRQ_HANDLED);
@@ -674,10 +687,10 @@ static void case_vb2_state_machine(void)
 	assert(isp->raw_node.recovery_work.scheduled == 1);
 	isp6s_recovery_work(&isp->raw_node.recovery_work);
 	assert(isp->raw_node.recovery_count == 1 && isp->raw_node.consecutive_errors == 0);
-	assert(isp->raw_node.active == &bufs[0]);
+	assert(isp->raw_node.active == &bufs[1]);
 
 	isp6s_stop_streaming(&isp->raw_node.queue);
-	assert(bufs[0].vb.vb2_buf.done_count == 1);
+	assert(bufs[1].vb.vb2_buf.done_count == 1);
 	u32 rec_before = isp->raw_node.recovery_count;
 	isp6s_recovery_work(&isp->raw_node.recovery_work);
 	assert(isp->raw_node.recovery_count == rec_before);

@@ -30,7 +30,7 @@ struct panfrost_devfreq {
 	bool opp_of_table_added;
 	bool opp_suspended;
 	bool boost_req_added;
-	bool bw_boosted;
+	u32 cur_bw_kbps;
 	struct mutex opp_lock;
 
 	unsigned long current_frequency;
