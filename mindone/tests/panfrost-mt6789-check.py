@@ -214,7 +214,10 @@ REQUIRED_EXPORTS = ('__pm_runtime_suspend', 'dev_pm_domain_detach', 'device_link
                     'drm_gem_dmabuf_vmap', 'drm_gem_dmabuf_vunmap',
                     'drm_gem_dmabuf_export', 'drm_gem_prime_import',
                     'shmem_read_folio_gfp', '__folio_put',
-                    'pid_task', 'drm_debugfs_create_files')
+                    'pid_task', 'drm_debugfs_create_files',
+                    'dev_pm_qos_add_request', 'dev_pm_qos_update_request',
+                    'dev_pm_qos_remove_request', 'devm_of_icc_get',
+                    'icc_set_bw')
 
 SYMVERS_BUILD = 'ci-17093686'
 
@@ -227,8 +230,6 @@ DTBO_PROPERTIES = (
     ('&mfg1 {', 'domain-supply = <&mt6358_vgpu_reg>;'),
     ('dynamic-power-coefficient = <1229>;',),
     ('/delete-property/ ged-supply;',),
-    ('/delete-property/ interconnects;',),
-    ('/delete-property/ interconnect-names;',),
     ('/delete-property/ required-opps;',),
 )
 
@@ -267,6 +268,8 @@ SOURCE_INVARIANTS = (
         'panfrost_sched_debugfs_init(minor);',
         '.minor\t\t\t= 6,',
         'static const struct panfrost_compatible mediatek_mt6789_data = {',
+        'DRIVER_SYNCOBJ_TIMELINE',
+        'pm_runtime_set_autosuspend_delay(pfdev->dev, 100);',
         '.num_supplies = ARRAY_SIZE(default_supplies) - 1,',
         '.num_pm_domains = 2,',
         '.pm_domain_names = mediatek_pm_domains,',
@@ -290,7 +293,9 @@ SOURCE_INVARIANTS = (
         'panfrost_jm_ctx_create(',
         'panfrost_jm_ctx_destroy(',
         'panfrost_jm_ctx_from_handle(',
-        'panfrost_mmu_ctx_put(job->mmu);')),
+        'panfrost_mmu_ctx_put(job->mmu);',
+        'JS_CONFIG_END_FLUSH_CLEAN :',
+        '"panfrost-submit",')),
     ('panfrost_mmu.c', (
         'int panfrost_mmu_as_get(',
         'as = -EBUSY;',
@@ -338,7 +343,10 @@ SOURCE_INVARIANTS = (
         '.polling_ms = 8,',
         'status->total_time >= 100 ? status->busy_time / (status->total_time / 100) : 0,',
         'pfdevfreq->gov_data.upthreshold = 40;',
-        'pfdevfreq->gov_data.downdifferential = 10;')),
+        'pfdevfreq->gov_data.downdifferential = 10;',
+        'DEV_PM_QOS_MIN_FREQUENCY',
+        'devm_of_icc_get(dev, "gpu-perf-bw")',
+        'PANFROST_GPU_PERF_BW_KBPS')),
     ('panfrost_gki_compat.h', (
         '#define drm_gem_objects_lookup\t\tpanfrost_compat_gem_objects_lookup',
         '#define drm_timeout_abs_to_jiffies\tpanfrost_compat_timeout_abs_to_jiffies',

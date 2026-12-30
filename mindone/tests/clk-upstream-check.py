@@ -41,16 +41,25 @@ BRINGUP_CRITICAL_CLKS = frozenset({
 MT6789_PATCHES = [
     ('clk-mux.c', 'mux update on every enable', 'if (mux->reparent && mux->data->upd_shift >= 0) {',
      'if (mux->data->upd_shift >= 0) {'),
-    ('clk-pll.c', 'FHCTL rate hook',
+    ('clk-pll.c', 'FHCTL rate hook with postdiv sync',
      'int mtk_pll_set_rate(struct clk_hw *hw, unsigned long rate, unsigned long parent_rate) { '
      'struct mtk_clk_pll *pll = to_mtk_clk_pll(hw); u32 pcw = 0; u32 postdiv; '
      'mtk_pll_calc_values(pll, &pcw, &postdiv, rate, parent_rate); mtk_pll_set_rate_regs(pll, pcw, postdiv);',
      'bool (*mtk_fh_set_rate)(const char *name, unsigned long dds, int postdiv); '
      'EXPORT_SYMBOL_GPL(mtk_fh_set_rate); '
+     'static void mtk_pll_set_postdiv_reg(struct mtk_clk_pll *pll, u32 postdiv) { '
+     'u32 val; val = readl(pll->pd_addr); val &= ~(POSTDIV_MASK << pll->data->pd_shift); '
+     'val |= (ffs(postdiv) - 1) << pll->data->pd_shift; writel(val, pll->pd_addr); udelay(20); } '
      'int mtk_pll_set_rate(struct clk_hw *hw, unsigned long rate, unsigned long parent_rate) { '
-     'struct mtk_clk_pll *pll = to_mtk_clk_pll(hw); u32 pcw = 0; u32 postdiv; '
+     'struct mtk_clk_pll *pll = to_mtk_clk_pll(hw); u32 pcw = 0; u32 postdiv; u32 cur_postdiv; '
      'mtk_pll_calc_values(pll, &pcw, &postdiv, rate, parent_rate); '
-     'if (!mtk_fh_set_rate || !mtk_fh_set_rate(pll->data->name, pcw, postdiv)) '
+     'if (mtk_fh_set_rate) { '
+     'cur_postdiv = 1U << ((readl(pll->pd_addr) >> pll->data->pd_shift) & POSTDIV_MASK); '
+     'if (postdiv == cur_postdiv) { if (mtk_fh_set_rate(pll->data->name, pcw, postdiv)) return 0; } '
+     'else if (postdiv < cur_postdiv) { if (mtk_fh_set_rate(pll->data->name, pcw, postdiv)) { '
+     'mtk_pll_set_postdiv_reg(pll, postdiv); return 0; } } '
+     'else { mtk_pll_set_postdiv_reg(pll, postdiv); '
+     'if (mtk_fh_set_rate(pll->data->name, pcw, postdiv)) return 0; } } '
      'mtk_pll_set_rate_regs(pll, pcw, postdiv);'),
     ('clk-pll.h', 'FHCTL rate hook declaration', 'extern const struct clk_ops mtk_pll_fenc_clr_set_ops;',
      'extern const struct clk_ops mtk_pll_fenc_clr_set_ops; '
@@ -115,6 +124,26 @@ def pwr_gate_disable_guard(fork, ack):
     return i > 0 and atrace[i:] == ftrace and afinal == ffinal
 
 
+def fhctl_postdiv_sync(fork, ack):
+    fhead, ftrace, _ = split_trace(fork)
+    ahead, atrace, afinal = split_trace(ack)
+    if fhead != ahead or ' set_rate_hop ' not in fhead or len(ftrace) != 1 or not ftrace[0].startswith('H'):
+        return False
+    parts = ftrace[0].split(':')
+    if len(parts) != 3:
+        return False
+    postdiv = int(parts[2])
+    if postdiv == 1:
+        return len(atrace) == 2 and atrace[0].startswith('R') and atrace[1] == ftrace[0] and not afinal
+    if len(atrace) != 5 or atrace[4] != ftrace[0] or atrace[3] != 'D20':
+        return False
+    if not (atrace[0].startswith('R') and atrace[1].startswith('R') and atrace[2].startswith('W')):
+        return False
+    pd_bit = postdiv.bit_length() - 1
+    expected_val = '%x' % (pd_bit << 24)
+    return atrace[2].endswith('=' + expected_val) and afinal == [atrace[2][1:].replace('=', ':')]
+
+
 ALLOWED = [
     ('PLL div-enable order', pll_div_enable_order,
      'fork sets en_mask before BIT(pll_en_bit) in prepare and clears it after in unprepare; ACK sets it after '
@@ -125,6 +154,8 @@ ALLOWED = [
      'infracfg_ao registers are always-on; CLK_OPS_PARENT_ENABLE broke clk_sync_state on fixed-factor parents (15 INFRA_0..3 clocks blocking bus26m/syspll/dram LPM)'),
     ('power-domain gate disable guard', pwr_gate_disable_guard,
      'MT6789_PWR_GATE_OPS checks SPM power-domain status before disable so clk_sync_state skips powered-down blocks'),
+    ('FHCTL postdiv sync', fhctl_postdiv_sync,
+     'clk-fhctl hops DDS only and ignores postdiv; clk-pll updates pd_addr before/after hop so PLL output matches target rate'),
 ]
 MUTATIONS = [
     ('clk_mt6789_bus', 'infra gate set_ofs', '\t.set_ofs = 0x80,', '\t.set_ofs = 0x84,'),
@@ -205,9 +236,18 @@ MUTATIONS = [
      'BIT(mux->data->gate_shift));\n\n\tif (mux->data->upd_shift >= 0) {',
      'BIT(mux->data->gate_shift));\n\n\tif (mux->reparent && mux->data->upd_shift >= 0) {'),
     ('clk_mtk_ack/clk-pll.c', 'PLL set_rate bypasses the FHCTL hook',
-     'if (!mtk_fh_set_rate || !mtk_fh_set_rate(pll->data->name, pcw, postdiv))', 'if (true)'),
+     '\tif (mtk_fh_set_rate) {', '\tif (false) {'),
     ('clk_mtk_ack/clk-pll.c', 'FHCTL hook gets the postdiv shift',
-     '!mtk_fh_set_rate(pll->data->name, pcw, postdiv)', '!mtk_fh_set_rate(pll->data->name, pcw, ffs(postdiv) - 1)'),
+     'mtk_fh_set_rate(pll->data->name, pcw, postdiv)', 'mtk_fh_set_rate(pll->data->name, pcw, ffs(postdiv) - 1)', 'all'),
+    ('clk_mtk_ack/clk-pll.c', 'FHCTL postdiv not updated on scale up',
+     '\t\t\tif (mtk_fh_set_rate(pll->data->name, pcw, postdiv)) {\n\t\t\t\tmtk_pll_set_postdiv_reg(pll, postdiv);\n\t\t\t\treturn 0;\n\t\t\t}',
+     '\t\t\tif (mtk_fh_set_rate(pll->data->name, pcw, postdiv))\n\t\t\t\treturn 0;'),
+    ('clk_mtk_ack/clk-pll.c', 'FHCTL postdiv written before hop on scale up',
+     '\t\t} else if (postdiv < cur_postdiv) {\n\t\t\tif (mtk_fh_set_rate(pll->data->name, pcw, postdiv)) {\n\t\t\t\tmtk_pll_set_postdiv_reg(pll, postdiv);\n\t\t\t\treturn 0;\n\t\t\t}',
+     '\t\t} else if (postdiv < cur_postdiv) {\n\t\t\tmtk_pll_set_postdiv_reg(pll, postdiv);\n\t\t\tif (mtk_fh_set_rate(pll->data->name, pcw, postdiv))\n\t\t\t\treturn 0;'),
+    ('clk_mtk_ack/clk-pll.c', 'FHCTL postdiv written after hop on scale down',
+     '\t\t} else {\n\t\t\tmtk_pll_set_postdiv_reg(pll, postdiv);\n\t\t\tif (mtk_fh_set_rate(pll->data->name, pcw, postdiv))\n\t\t\t\treturn 0;\n\t\t}',
+     '\t\t} else {\n\t\t\tif (mtk_fh_set_rate(pll->data->name, pcw, postdiv)) {\n\t\t\t\tmtk_pll_set_postdiv_reg(pll, postdiv);\n\t\t\t\treturn 0;\n\t\t\t}\n\t\t}'),
 ]
 
 
@@ -309,7 +349,7 @@ class Side:
             return None, err
         environment = dict(os.environ, ASAN_OPTIONS='detect_leaks=0', UBSAN_OPTIONS='print_stacktrace=1')
         out = []
-        for mode in ('full', 'nospm', 'disable-guard'):
+        for mode in ('full', 'nospm', 'disable-guard', 'fhctl-postdiv'):
             result = subprocess.run([str(binary), mode], capture_output=True, text=True, env=environment, timeout=600)
             if result.returncode:
                 return None, '%s exit %d: %s' % (mode, result.returncode, result.stderr.strip()[-300:])

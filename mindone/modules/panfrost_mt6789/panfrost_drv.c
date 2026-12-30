@@ -963,7 +963,8 @@ static void panfrost_debugfs_init(struct drm_minor *minor)
 #endif
 
 static const struct drm_driver panfrost_drm_driver = {
-	.driver_features	= DRIVER_RENDER | DRIVER_GEM | DRIVER_SYNCOBJ,
+	.driver_features	= DRIVER_RENDER | DRIVER_GEM | DRIVER_SYNCOBJ |
+				  DRIVER_SYNCOBJ_TIMELINE,
 	.open			= panfrost_open,
 	.postclose		= panfrost_postclose,
 	.show_fdinfo		= panfrost_show_fdinfo,
@@ -1024,7 +1025,7 @@ static int panfrost_probe(struct platform_device *pdev)
 	pm_runtime_set_active(pfdev->dev);
 	pm_runtime_mark_last_busy(pfdev->dev);
 	pm_runtime_enable(pfdev->dev);
-	pm_runtime_set_autosuspend_delay(pfdev->dev, 30);
+	pm_runtime_set_autosuspend_delay(pfdev->dev, 100);
 	pm_runtime_use_autosuspend(pfdev->dev);
 
 	err = drm_dev_register(ddev, 0);

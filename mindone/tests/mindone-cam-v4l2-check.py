@@ -53,10 +53,18 @@ LEGACY_DISABLED_NODES = (
     'gpio_flashled',
     'lm3643',
     'seninf_top',
+    'seninf_n3d_top',
     'camisp_legacy',
     'cam1_legacy',
+    'cam2_legacy',
+    'imgsys_config',
     'camsv2_legacy',
     'camsv3_legacy',
+)
+
+LEGACY_DISABLED_PATHS = (
+    '/soc/aie-bus/aie@1b001000',
+    '/soc/rsc-bus/rsc@1b003000',
 )
 
 C_FLAGS = [
@@ -323,9 +331,16 @@ def check_dtbo(compiler, tree, mindone, dtso_text, work_dir):
                     got_ph = fdtget(merged, imx_p, prop)
                     if not want_ph or got_ph != want_ph:
                         errors.append(f'mindone_imx766 {prop} phandle {got_ph} != {target} {want_ph}')
+            if fdtget(merged, imx_p, 'nvmem-cells') is not None:
+                errors.append('mindone_imx766 must not depend on nvmem-cells (at24 is absent in GKI)')
+        if sym_path('mindone_cam_eeprom') is not None:
+            errors.append('unbound at24 eeprom@50 must not be present in open camera DTBO')
 
         if 'mtk_seninf_isp6s_v4l2' in paths:
             sp = paths['mtk_seninf_isp6s_v4l2']
+            sreg = fdtget(merged, sp, 'reg')
+            if not sreg or len(sreg) < 4 or sreg[1] != 0x1a004000 or sreg[3] > 0x8000:
+                errors.append(f'seninf reg must stay within 0x1a004000..0x1a00bfff (got {sreg})')
             if fdtget(merged, sp, 'mediatek,csi-port') != [1]:
                 errors.append('seninf csi-port must be 1')
             if fdtget(merged, sp, 'mediatek,seninf-port') != [2]:
@@ -351,6 +366,9 @@ def check_dtbo(compiler, tree, mindone, dtso_text, work_dir):
             lp = sym_path(legacy)
             if not lp or fdtget(merged, lp, 'status', 's') != 'disabled':
                 errors.append(f'legacy node {legacy} must be disabled in merged open DT')
+        for lp in LEGACY_DISABLED_PATHS:
+            if fdtget(merged, lp, 'status', 's') != 'disabled':
+                errors.append(f'legacy path {lp} must be disabled in merged open DT')
     else:
         for expected in (
             'compatible = "sony,imx766-mindone";',
@@ -364,6 +382,8 @@ def check_dtbo(compiler, tree, mindone, dtso_text, work_dir):
         ):
             if expected not in dtso_text:
                 errors.append(f'mindone-camera-open.dtso missing {expected!r}')
+        if 'nvmem-cells' in dtso_text or 'atmel,24c128' in dtso_text:
+            errors.append('mindone-camera-open.dtso must not reference unbound at24 nvmem-cells')
 
     return errors
 
@@ -429,6 +449,12 @@ MUTANTS = (
     ('dtbo-disable-ois', OPEN_DTSO,
      '&camera_main_ois {\n\tstatus = "okay";\n};',
      '&camera_main_ois {\n\tstatus = "disabled";\n};'),
+    ('dtbo-seninf-overlap-smi', OPEN_DTSO,
+     '\t\treg = <0x00 0x1a004000 0x00 0x8000>,\n',
+     '\t\treg = <0x00 0x1a004000 0x00 0xa000>,\n'),
+    ('dtbo-imx766-nvmem-supplier', OPEN_DTSO,
+     '\t\tmindone,ois = <&camera_main_ois>;\n\t\tstatus = "okay";',
+     '\t\tmindone,ois = <&camera_main_ois>;\n\t\tnvmem-cells = <&camera_main_ois>;\n\t\tstatus = "okay";'),
 )
 
 

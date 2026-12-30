@@ -153,19 +153,21 @@ struct drm_crtc *_get_context(void)
 static void mtk_drm_crtc_finish_page_flip(struct mtk_drm_crtc *mtk_crtc)
 {
 	struct drm_crtc *crtc = &mtk_crtc->base;
+	struct drm_pending_vblank_event *ev = NULL;
 	unsigned long flags;
 	bool sent = false;
 
 	spin_lock_irqsave(&crtc->dev->event_lock, flags);
 	if (mtk_crtc->pending_needs_vblank) {
 		mtk_crtc->pending_needs_vblank = false;
-		if (mtk_crtc->event) {
-			drm_crtc_send_vblank_event(crtc, mtk_crtc->event);
+		ev = mtk_crtc->event;
+		if (ev) {
+			WRITE_ONCE(mtk_crtc->event, NULL);
+			drm_crtc_send_vblank_event(crtc, ev);
 			if (mtk_crtc->event_has_vblank_ref) {
 				drm_crtc_vblank_put(crtc);
 				mtk_crtc->event_has_vblank_ref = false;
 			}
-			mtk_crtc->event = NULL;
 			sent = true;
 		}
 	}
@@ -179,23 +181,26 @@ static void mtk_crtc_flush_pending_event(struct drm_crtc *crtc,
 					 struct drm_crtc_state *crtc_state)
 {
 	struct mtk_drm_crtc *mtk_crtc = to_mtk_crtc(crtc);
+	struct drm_pending_vblank_event *ev = NULL;
 	unsigned long flags;
 	bool sent = false;
 
 	spin_lock_irqsave(&crtc->dev->event_lock, flags);
 	if (crtc_state && crtc_state->event) {
-		drm_crtc_send_vblank_event(crtc, crtc_state->event);
+		ev = crtc_state->event;
 		crtc_state->event = NULL;
+		drm_crtc_send_vblank_event(crtc, ev);
 		sent = true;
 	}
-	if (mtk_crtc->event) {
-		drm_crtc_send_vblank_event(crtc, mtk_crtc->event);
+	ev = mtk_crtc->event;
+	if (ev) {
+		WRITE_ONCE(mtk_crtc->event, NULL);
+		mtk_crtc->pending_needs_vblank = false;
+		drm_crtc_send_vblank_event(crtc, ev);
 		if (mtk_crtc->event_has_vblank_ref) {
 			drm_crtc_vblank_put(crtc);
 			mtk_crtc->event_has_vblank_ref = false;
 		}
-		mtk_crtc->event = NULL;
-		mtk_crtc->pending_needs_vblank = false;
 		sent = true;
 	}
 	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
@@ -1552,8 +1557,25 @@ bool mtk_crtc_get_vblank_timestamp(struct drm_crtc *crtc,
 				 bool in_vblank_irq)
 {
 	struct mtk_drm_crtc *mtk_crtc = to_mtk_crtc(crtc);
+	ktime_t ts = timespec64_to_ktime(mtk_crtc->vblank_time);
 
-	*vblank_time = timespec64_to_ktime(mtk_crtc->vblank_time);
+	if (!in_vblank_irq) {
+		ktime_t now = ktime_get();
+		s64 max_age_ns = 40000000LL;
+		unsigned int pipe = drm_crtc_index(crtc);
+
+		if (crtc->dev && crtc->dev->vblank &&
+		    pipe < crtc->dev->num_crtcs &&
+		    crtc->dev->vblank[pipe].framedur_ns > 0)
+			max_age_ns = (s64)crtc->dev->vblank[pipe].framedur_ns * 2;
+
+		if (ts <= 0 || ktime_to_ns(ktime_sub(now, ts)) > max_age_ns) {
+			*vblank_time = now;
+			return true;
+		}
+	}
+
+	*vblank_time = ts;
 	return true;
 }
 
@@ -4388,15 +4410,18 @@ static void mtk_crtc_update_ddp_state(struct drm_crtc *crtc,
 			mtk_crtc_atmoic_ddp_config(crtc, lyeblob_ids, cmdq_handle);
 			{
 				int sid = mtk_get_session_id(crtc);
-				int li;
 
-				for (li = 0; li < to_mtk_crtc(crtc)->layer_nr; li++)
-					mtk_release_layer_fence(sid, li);
-				mtk_drm_suspend_release_present_fence(crtc->dev->dev, index);
-				mtk_drm_suspend_release_sf_present_fence(crtc->dev->dev, index);
-				mindone_fence_wd_kick_all(sid);
-				mindone_pf_wd_kick(crtc->dev, index, false);
-				mindone_pf_wd_kick(crtc->dev, index, true);
+				if (sid != -1) {
+					int li;
+
+					for (li = 0; li < to_mtk_crtc(crtc)->layer_nr; li++)
+						mtk_release_layer_fence(sid, li);
+					mtk_drm_suspend_release_present_fence(crtc->dev->dev, index);
+					mtk_drm_suspend_release_sf_present_fence(crtc->dev->dev, index);
+					mindone_fence_wd_kick_all(sid);
+					mindone_pf_wd_kick(crtc->dev, index, false);
+					mindone_pf_wd_kick(crtc->dev, index, true);
+				}
 			}
 			break;
 		} else if (lyeblob_ids->lye_idx == prop_lye_idx) {
@@ -5395,7 +5420,7 @@ static void ddp_cmdq_cb(struct cmdq_cb_data data)
 
 	id = drm_crtc_index(crtc);
 
-	if (id == 0 && cb_data->hrt_idx == 0) {
+	if (id == 0 && cb_data->hrt_idx == 0 && session_id != -1) {
 		mtk_release_present_fence(session_id,
 			atomic_read(&priv->crtc_present[id]), 0);
 		mtk_release_sf_present_fence(session_id,
@@ -5413,7 +5438,7 @@ static void ddp_cmdq_cb(struct cmdq_cb_data data)
 
 	CRTC_MMP_EVENT_START(id, frame_cfg, (unsigned long)cb_data->cmdq_handle, 0);
 
-	if ((drm_crtc_index(crtc) != 2) && (priv->power_state)) {
+	if (session_id != -1 && (drm_crtc_index(crtc) != 2) && (priv->power_state)) {
 		// only VDO mode panel use CMDQ call
 		if (!mtk_crtc_is_frame_trigger_mode(&mtk_crtc->base) &&
 				!cb_data->msync2_enable) {
@@ -5464,10 +5489,11 @@ static void ddp_cmdq_cb(struct cmdq_cb_data data)
 	}
 	CRTC_MMP_MARK(id, frame_cfg, ovl_status, ktime_to_us(pf_time));
 
-	mtk_crtc_release_input_layer_fence(crtc, session_id);
+	if (session_id != -1)
+		mtk_crtc_release_input_layer_fence(crtc, session_id);
 
 	// release present fence
-	if ((drm_crtc_index(crtc) != 2) && (priv->power_state)) {
+	if (session_id != -1 && (drm_crtc_index(crtc) != 2) && (priv->power_state)) {
 		unsigned int fence_idx = readl(mtk_get_gce_backup_slot_va(mtk_crtc,
 				DISP_SLOT_PRESENT_FENCE(drm_crtc_index(crtc))));
 
@@ -8328,7 +8354,8 @@ static void mtk_drm_crtc_release_fence(struct drm_crtc *crtc)
 	}
 
 	if (session_id == -1) {
-		DDPPR_ERR("%s no session for CRTC%u\n", __func__, id);
+		if (!mtk_crtc_is_standard_kms(crtc))
+			DDPPR_ERR("%s no session for CRTC%u\n", __func__, id);
 		return;
 	}
 

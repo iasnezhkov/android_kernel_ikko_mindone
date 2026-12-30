@@ -40,6 +40,7 @@ struct panfrost_queue_state {
 
 struct panfrost_job_slot {
 	struct panfrost_queue_state queue[NUM_JOB_SLOTS];
+	struct workqueue_struct *submit_wq;
 	spinlock_t job_lock;
 	int irq;
 };
@@ -226,10 +227,30 @@ static int panfrost_job_hw_submit(struct panfrost_job *job, int js)
 
 	panfrost_job_write_affinity(pfdev, job->requirements, js);
 
-	cfg |= JS_CONFIG_THREAD_PRI(8) |
-		JS_CONFIG_START_FLUSH_CLEAN_INVALIDATE |
-		JS_CONFIG_END_FLUSH_CLEAN_INVALIDATE |
-		panfrost_get_job_chain_flag(job);
+	{
+		u32 thread_pri = 8;
+
+		if (job->jm_ctx) {
+			switch (job->jm_ctx->sched_entity[js].priority) {
+			case DRM_SCHED_PRIORITY_LOW:
+				thread_pri = 1;
+				break;
+			case DRM_SCHED_PRIORITY_HIGH:
+			case DRM_SCHED_PRIORITY_KERNEL:
+				thread_pri = 15;
+				break;
+			default:
+				thread_pri = 8;
+				break;
+			}
+		}
+		cfg |= JS_CONFIG_THREAD_PRI(thread_pri) |
+			JS_CONFIG_START_FLUSH_CLEAN_INVALIDATE |
+			(panfrost_has_hw_feature(pfdev, HW_FEATURE_CLEAN_ONLY_SAFE) ?
+			 JS_CONFIG_END_FLUSH_CLEAN :
+			 JS_CONFIG_END_FLUSH_CLEAN_INVALIDATE) |
+			panfrost_get_job_chain_flag(job);
+	}
 
 	if (panfrost_has_hw_feature(pfdev, HW_FEATURE_FLUSH_REDUCTION))
 		cfg |= JS_CONFIG_ENABLE_FLUSH_REDUCTION;
@@ -822,6 +843,14 @@ int panfrost_job_init(struct panfrost_device *pfdev)
 		return -ENOMEM;
 	args.timeout_wq = pfdev->reset.wq;
 
+	js->submit_wq = alloc_ordered_workqueue("panfrost-submit",
+						WQ_MEM_RECLAIM | WQ_HIGHPRI);
+	if (!js->submit_wq) {
+		destroy_workqueue(pfdev->reset.wq);
+		return -ENOMEM;
+	}
+	args.submit_wq = js->submit_wq;
+
 	for (j = 0; j < NUM_JOB_SLOTS; j++) {
 		js->queue[j].fence_context = dma_fence_context_alloc(1);
 
@@ -840,6 +869,7 @@ err_sched:
 	for (j--; j >= 0; j--)
 		drm_sched_fini(&js->queue[j].sched);
 
+	destroy_workqueue(js->submit_wq);
 	destroy_workqueue(pfdev->reset.wq);
 	return ret;
 }
@@ -855,6 +885,7 @@ void panfrost_job_fini(struct panfrost_device *pfdev)
 		drm_sched_fini(&js->queue[j].sched);
 	}
 
+	destroy_workqueue(js->submit_wq);
 	cancel_work_sync(&pfdev->reset.work);
 	destroy_workqueue(pfdev->reset.wq);
 }

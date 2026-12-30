@@ -590,7 +590,8 @@ static int mtk_drm_idlemgr_monitor_thread(void *data)
 			if (mtk_crtc_is_frame_trigger_mode(crtc) == 0 &&
 				((mtk_drm_idlemgr_get_rsz_ratio(mtk_state) >=
 				MAX_ENTER_IDLE_RSZ_RATIO) ||
-				mtk_planes_is_yuv_fmt(crtc))) {
+				(!mtk_crtc_is_standard_kms(crtc) &&
+				 mtk_planes_is_yuv_fmt(crtc)))) {
 				DDP_MUTEX_UNLOCK(&mtk_crtc->lock, __func__,
 						__LINE__);
 				continue;

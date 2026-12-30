@@ -64,7 +64,7 @@ static int wait_ready(struct panfrost_device *pfdev, u32 as_nr)
 	u32 val;
 
 	ret = readl_relaxed_poll_timeout_atomic(pfdev->iomem + AS_STATUS(as_nr),
-		val, !(val & AS_STATUS_AS_ACTIVE), 10, 100000);
+		val, !(val & AS_STATUS_AS_ACTIVE), 1, 100000);
 
 	if (ret) {
 

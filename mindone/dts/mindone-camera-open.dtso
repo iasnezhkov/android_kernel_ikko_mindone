@@ -37,11 +37,31 @@
 	status = "disabled";
 };
 
+&seninf_n3d_top {
+	status = "disabled";
+};
+
 &camisp_legacy {
 	status = "disabled";
 };
 
 &cam1_legacy {
+	status = "disabled";
+};
+
+&cam2_legacy {
+	status = "disabled";
+};
+
+&imgsys_config {
+	status = "disabled";
+};
+
+&{/soc/aie-bus/aie@1b001000} {
+	status = "disabled";
+};
+
+&{/soc/rsc-bus/rsc@1b003000} {
 	status = "disabled";
 };
 
@@ -96,24 +116,6 @@
 	#address-cells = <1>;
 	#size-cells = <0>;
 
-	mindone_cam_eeprom: eeprom@50 {
-		compatible = "atmel,24c128";
-		reg = <0x50>;
-		pagesize = <64>;
-		read-only;
-		vcc-supply = <&mindone_vcamio_reg>;
-		#address-cells = <1>;
-		#size-cells = <1>;
-
-		imx766_otp_valid: otp-valid@0 {
-			reg = <0x0000 0x0001>;
-		};
-
-		imx766_qsc: qsc@109b {
-			reg = <0x109b 0x0c01>;
-		};
-	};
-
 	mindone_dw9800w: lens@c {
 		compatible = "dongwoon,dw9800w-mindone";
 		reg = <0x0c>;
@@ -140,8 +142,6 @@
 		lens-focus = <&mindone_dw9800w>;
 		flash-leds = <&mindone_flash>;
 		mindone,ois = <&camera_main_ois>;
-		nvmem-cells = <&imx766_otp_valid>, <&imx766_qsc>;
-		nvmem-cell-names = "otp_valid", "qsc";
 		status = "okay";
 
 		port {
@@ -160,7 +160,7 @@
 
 	mtk_seninf_isp6s_v4l2: seninf-v4l2@1a004000 {
 		compatible = "mediatek,mt6789-seninf-isp6s-v4l2";
-		reg = <0x00 0x1a004000 0x00 0xa000>,
+		reg = <0x00 0x1a004000 0x00 0x8000>,
 		      <0x00 0x11c80000 0x00 0x10000>;
 		power-domains = <&spm MT6789_POWER_DOMAIN_CAM>;
 		operating-points-v2 = <&opp_table_cam>;

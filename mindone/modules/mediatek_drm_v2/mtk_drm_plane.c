@@ -9,6 +9,7 @@
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_blend.h>
 #include <drm/drm_color_mgmt.h>
+#include <drm/drm_gem_atomic_helper.h>
 #include <drm/drm_plane_helper.h>
 #include <drm/drm_fourcc.h>
 #include <linux/mailbox_controller.h>
@@ -883,7 +884,18 @@ static void mtk_plane_atomic_disable(struct drm_plane *plane,
 static int mtk_plane_prepare_fb(struct drm_plane *plane,
 				struct drm_plane_state *new_state)
 {
-	return 0;
+	struct drm_crtc_state *crtc_state;
+
+	if (!new_state->fb || !new_state->fb->obj[0] || !new_state->crtc)
+		return 0;
+
+	crtc_state = drm_atomic_get_new_crtc_state(new_state->state,
+						   new_state->crtc);
+	if (!crtc_state ||
+	    !mtk_crtc_state_is_standard_kms(new_state->crtc, crtc_state))
+		return 0;
+
+	return drm_gem_plane_helper_prepare_fb(plane, new_state);
 }
 
 static const struct drm_plane_helper_funcs mtk_plane_helper_funcs = {

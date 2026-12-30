@@ -79,6 +79,14 @@ struct vb2_queue {
 };
 
 struct file { void *drvdata; };
+struct v4l2_fh { int dummy; };
+#define V4L2_EVENT_FRAME_SYNC 5U
+struct v4l2_event_frame_sync { u32 frame_sequence; };
+struct v4l2_event {
+	u32 type;
+	union { struct v4l2_event_frame_sync frame_sync; } u;
+};
+struct v4l2_event_subscription { u32 type; };
 struct v4l2_capability { char driver[16]; char card[32]; char bus_info[32]; };
 struct v4l2_fmtdesc { u32 index; u32 pixelformat; };
 struct v4l2_pix_format {
@@ -108,6 +116,8 @@ struct v4l2_ioctl_ops {
 	int (*vidioc_prepare_buf)(void);
 	int (*vidioc_streamon)(void);
 	int (*vidioc_streamoff)(void);
+	int (*vidioc_subscribe_event)(struct v4l2_fh *, const struct v4l2_event_subscription *);
+	int (*vidioc_unsubscribe_event)(struct v4l2_fh *, const struct v4l2_event_subscription *);
 };
 
 struct v4l2_file_operations {
@@ -195,7 +205,33 @@ static struct {
 	int seninf_stream_calls;
 	int seninf_route_calls;
 	int sysfs_created;
+	int v4l2_frame_sync_events;
+	u32 last_frame_sync_seq;
 } psim;
+
+static inline int v4l2_event_subscribe(struct v4l2_fh *fh,
+				       const struct v4l2_event_subscription *sub,
+				       unsigned int elems, const void *ops)
+{
+	(void)fh; (void)sub; (void)elems; (void)ops;
+	return 0;
+}
+
+static inline int v4l2_event_unsubscribe(struct v4l2_fh *fh,
+					 const struct v4l2_event_subscription *sub)
+{
+	(void)fh; (void)sub;
+	return 0;
+}
+
+static inline void v4l2_event_queue(struct video_device *vdev, const struct v4l2_event *ev)
+{
+	(void)vdev;
+	if (ev && ev->type == V4L2_EVENT_FRAME_SYNC) {
+		psim.v4l2_frame_sync_events++;
+		psim.last_frame_sync_seq = ev->u.frame_sync.frame_sequence;
+	}
+}
 
 static void psim_reset(void)
 {
@@ -589,6 +625,15 @@ static void case_vb2_state_machine(void)
 	assert(isp->last_sync.sof_boottime_ns == 95000000000ULL);
 	assert(isp->last_sync.vcm_code == 333);
 	assert(psim.flash_sof_calls == 1 && psim.last_flash_boot_ns == 95000000000ULL);
+	assert(psim.v4l2_frame_sync_events == 1 && psim.last_frame_sync_seq == 0);
+	{
+		struct v4l2_fh fh = { 0 };
+		struct v4l2_event_subscription sub_ok = { .type = V4L2_EVENT_FRAME_SYNC };
+		struct v4l2_event_subscription sub_bad = { .type = 99U };
+
+		assert(isp6s_raw_ioctl_ops.vidioc_subscribe_event(&fh, &sub_ok) == 0);
+		assert(isp6s_raw_ioctl_ops.vidioc_subscribe_event(&fh, &sub_bad) == -EINVAL);
+	}
 	assert(readl(psim.camsv2_mem + CAMSV_REG_IMGO_BASE_ADDR) == lower_32_bits(bufs[1].dma_addr));
 
 	stub_mono_ns = 5033000000ULL;

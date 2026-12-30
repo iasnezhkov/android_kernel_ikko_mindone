@@ -353,6 +353,9 @@ static int mtk_atomic_wait_for_fences(struct drm_device *drm,
 	if (pre_lock)
 		return drm_atomic_helper_wait_for_fences(drm, state, true);
 
+	if (mtk_atomic_is_standard_kms(state))
+		return 0;
+
 	for_each_old_plane_in_state(state, plane, plane_state, i)
 		mtk_fb_wait(plane->state->fb);
 
@@ -7147,7 +7150,7 @@ static int mtk_drm_probe(struct platform_device *pdev)
 	mutex_init(&private->commit.lock);
 	INIT_WORK(&private->commit.work, mtk_atomic_work);
 	private->nonblock_wq = alloc_ordered_workqueue("mtk_drm_nonblock",
-						      WQ_MEM_RECLAIM);
+						      WQ_MEM_RECLAIM | WQ_HIGHPRI);
 	if (!private->nonblock_wq)
 		DDPPR_ERR("%s: no nonblock workqueue, commits stay blocking\n",
 			__func__);

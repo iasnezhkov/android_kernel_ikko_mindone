@@ -21,6 +21,7 @@
 #include <media/media-device.h>
 #include <media/v4l2-async.h>
 #include <media/v4l2-device.h>
+#include <media/v4l2-event.h>
 #include <media/v4l2-ioctl.h>
 #include <media/videobuf2-dma-contig.h>
 #include <media/videobuf2-v4l2.h>
@@ -386,8 +387,15 @@ static void isp6s_handle_irq_events(struct isp6s_video_node *node,
 		seq_for_sync = node->sequence;
 	spin_unlock_irqrestore(&node->buf_lock, flags);
 
-	if (got_sof)
+	if (got_sof) {
+		struct v4l2_event ev = {
+			.type = V4L2_EVENT_FRAME_SYNC,
+			.u.frame_sync.frame_sequence = seq_for_sync,
+		};
+
+		v4l2_event_queue(&node->vdev, &ev);
 		isp6s_notify_sync(node, MINDONE_V4L2_CMD_SOF, now_boot_ns, seq_for_sync);
+	}
 	if (got_expdon)
 		isp6s_notify_sync(node, MINDONE_V4L2_CMD_EXPDON, now_boot_ns, seq_for_sync);
 	if (need_recovery && READ_ONCE(node->hw_active)) {
@@ -959,6 +967,14 @@ static int isp6s_s_fmt_meta(struct file *file, void *priv, struct v4l2_format *f
 	return 0;
 }
 
+static int isp6s_subscribe_event(struct v4l2_fh *fh,
+				 const struct v4l2_event_subscription *sub)
+{
+	if (sub->type == V4L2_EVENT_FRAME_SYNC)
+		return v4l2_event_subscribe(fh, sub, 8, NULL);
+	return -EINVAL;
+}
+
 static const struct v4l2_ioctl_ops isp6s_raw_ioctl_ops = {
 	.vidioc_querycap = isp6s_querycap,
 	.vidioc_enum_fmt_vid_cap = isp6s_enum_fmt_vid,
@@ -974,6 +990,8 @@ static const struct v4l2_ioctl_ops isp6s_raw_ioctl_ops = {
 	.vidioc_prepare_buf = vb2_ioctl_prepare_buf,
 	.vidioc_streamon = vb2_ioctl_streamon,
 	.vidioc_streamoff = vb2_ioctl_streamoff,
+	.vidioc_subscribe_event = isp6s_subscribe_event,
+	.vidioc_unsubscribe_event = v4l2_event_unsubscribe,
 };
 
 static const struct v4l2_ioctl_ops isp6s_meta_ioctl_ops = {
@@ -989,6 +1007,8 @@ static const struct v4l2_ioctl_ops isp6s_meta_ioctl_ops = {
 	.vidioc_expbuf = vb2_ioctl_expbuf,
 	.vidioc_streamon = vb2_ioctl_streamon,
 	.vidioc_streamoff = vb2_ioctl_streamoff,
+	.vidioc_subscribe_event = isp6s_subscribe_event,
+	.vidioc_unsubscribe_event = v4l2_event_unsubscribe,
 };
 
 static const struct v4l2_file_operations isp6s_fops = {

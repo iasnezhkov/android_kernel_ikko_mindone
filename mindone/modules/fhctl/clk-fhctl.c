@@ -71,13 +71,11 @@ static bool _mtk_fh_set_rate(const char *pll_name, unsigned long dds, int postdi
 		}
 	}
 
-	if (hdlr && (array->perms & PERM_DRV_HOP)) {
-		hdlr->ops->hopping(hdlr->data,
+	if (hdlr && (array->perms & PERM_DRV_HOP))
+		return hdlr->ops->hopping(hdlr->data,
 				array->domain,
 				array->fh_id,
-				dds, 9999);
-		return true;
-	}
+				dds, 9999) == 0;
 	return false;
 }
 

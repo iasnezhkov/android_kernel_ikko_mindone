@@ -164,16 +164,44 @@ void mtk_pll_calc_values(struct mtk_clk_pll *pll, u32 *pcw, u32 *postdiv,
 bool (*mtk_fh_set_rate)(const char *name, unsigned long dds, int postdiv);
 EXPORT_SYMBOL_GPL(mtk_fh_set_rate);
 
+static void mtk_pll_set_postdiv_reg(struct mtk_clk_pll *pll, u32 postdiv)
+{
+	u32 val;
+
+	val = readl(pll->pd_addr);
+	val &= ~(POSTDIV_MASK << pll->data->pd_shift);
+	val |= (ffs(postdiv) - 1) << pll->data->pd_shift;
+	writel(val, pll->pd_addr);
+	udelay(20);
+}
+
 int mtk_pll_set_rate(struct clk_hw *hw, unsigned long rate,
 		     unsigned long parent_rate)
 {
 	struct mtk_clk_pll *pll = to_mtk_clk_pll(hw);
 	u32 pcw = 0;
 	u32 postdiv;
+	u32 cur_postdiv;
 
 	mtk_pll_calc_values(pll, &pcw, &postdiv, rate, parent_rate);
-	if (!mtk_fh_set_rate || !mtk_fh_set_rate(pll->data->name, pcw, postdiv))
-		mtk_pll_set_rate_regs(pll, pcw, postdiv);
+	if (mtk_fh_set_rate) {
+		cur_postdiv = 1U << ((readl(pll->pd_addr) >> pll->data->pd_shift) &
+				     POSTDIV_MASK);
+		if (postdiv == cur_postdiv) {
+			if (mtk_fh_set_rate(pll->data->name, pcw, postdiv))
+				return 0;
+		} else if (postdiv < cur_postdiv) {
+			if (mtk_fh_set_rate(pll->data->name, pcw, postdiv)) {
+				mtk_pll_set_postdiv_reg(pll, postdiv);
+				return 0;
+			}
+		} else {
+			mtk_pll_set_postdiv_reg(pll, postdiv);
+			if (mtk_fh_set_rate(pll->data->name, pcw, postdiv))
+				return 0;
+		}
+	}
+	mtk_pll_set_rate_regs(pll, pcw, postdiv);
 
 	return 0;
 }

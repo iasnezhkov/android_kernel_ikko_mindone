@@ -5,8 +5,10 @@
 
 #include <linux/cdev.h>
 #include <linux/dma-buf.h>
+#include <linux/dma-mapping.h>
 #include <linux/errno.h>
 #include <linux/fs.h>
+#include <linux/kref.h>
 #include <linux/platform_device.h>
 #include <linux/sched.h>
 #include <linux/sched/clock.h>
@@ -52,6 +54,8 @@ struct mdpsys_con_context mdpsys_con_ctx;
 
 static u64 job_mapping_idx = 1;
 static struct list_head job_mapping_list;
+struct mdp_iova_cache_entry;
+
 struct mdp_job_mapping {
 	u64 id;
 	struct cmdqRecStruct *job;
@@ -60,6 +64,7 @@ struct mdp_job_mapping {
 	struct dma_buf *dma_bufs[MAX_HANDLE_NUM];
 	struct dma_buf_attachment *attaches[MAX_HANDLE_NUM];
 	struct sg_table *sgts[MAX_HANDLE_NUM];
+	struct mdp_iova_cache_entry *cache_entries[MAX_HANDLE_NUM];
 
 	int fds[MAX_HANDLE_NUM];
 	unsigned long mvas[MAX_HANDLE_NUM];
@@ -72,11 +77,13 @@ static DEFINE_MUTEX(mdp_job_mapping_list_mutex);
 
 struct mdp_iova_cache_entry {
 	struct list_head list_entry;
+	struct kref refcount;
 	void *node;
 	struct dma_buf *buf;
 	struct dma_buf_attachment *attach;
 	struct sg_table *sgt;
 	dma_addr_t mva;
+	bool uncached;
 };
 static struct list_head mdp_iova_cache_list;
 static u32 mdp_iova_cache_count;
@@ -259,12 +266,20 @@ static struct mdp_iova_cache_entry *mdp_iova_cache_find(void *node,
 	return NULL;
 }
 
-static void mdp_iova_cache_evict_locked(struct mdp_iova_cache_entry *entry)
+static void mdp_iova_cache_release(struct kref *kref)
 {
-	list_del(&entry->list_entry);
-	mdp_iova_cache_count--;
+	struct mdp_iova_cache_entry *entry =
+		container_of(kref, struct mdp_iova_cache_entry, refcount);
+
 	mdp_ion_free_dma_buf(entry->buf, entry->attach, entry->sgt);
 	kfree(entry);
+}
+
+static void mdp_iova_cache_evict_locked(struct mdp_iova_cache_entry *entry)
+{
+	list_del_init(&entry->list_entry);
+	mdp_iova_cache_count--;
+	kref_put(&entry->refcount, mdp_iova_cache_release);
 }
 
 void mdp_ioctl_free_iova_cache_by_node(void *node)
@@ -389,6 +404,14 @@ s32 mdp_ioctl_iova_cache(struct file *pf, unsigned long param)
 	return 0;
 }
 
+static bool mdp_dma_buf_is_uncached(struct dma_buf *buf)
+{
+	if (!buf || !buf->exp_name)
+		return false;
+	return !strcmp(buf->exp_name, "mtk_mm-uncached") ||
+	       !strcmp(buf->exp_name, "system-uncached");
+}
+
 static unsigned long translate_fd(struct op_meta *meta,
 				struct mdp_job_mapping *mapping_job)
 {
@@ -431,10 +454,25 @@ static unsigned long translate_fd(struct op_meta *meta,
 
 		entry = mdp_iova_cache_find(mapping_job->node, buf);
 		if (entry) {
+			kref_get(&entry->refcount);
+			list_move_tail(&entry->list_entry, &mdp_iova_cache_list);
 			ion_addr = entry->mva;
 			mutex_unlock(&mdp_iova_cache_mutex);
 			dma_buf_put(buf);
+			if (!entry->uncached)
+				dma_sync_sgtable_for_device(mdpsys_con_ctx.dev,
+							    entry->sgt,
+							    DMA_BIDIRECTIONAL);
+			mapping_job->cache_entries[mapping_job->handle_count] = entry;
 			goto record;
+		}
+
+		if (mdp_iova_cache_count >= MDP_IOVA_CACHE_MAX &&
+		    !list_empty(&mdp_iova_cache_list)) {
+			struct mdp_iova_cache_entry *lru = list_first_entry(
+				&mdp_iova_cache_list,
+				struct mdp_iova_cache_entry, list_entry);
+			mdp_iova_cache_evict_locked(lru);
 		}
 
 		if (mdp_iova_cache_count < MDP_IOVA_CACHE_MAX) {
@@ -471,11 +509,14 @@ static unsigned long translate_fd(struct op_meta *meta,
 				return 0;
 			}
 
+			kref_init(&entry->refcount);
+			kref_get(&entry->refcount);
 			entry->node = mapping_job->node;
 			entry->buf = buf;
 			entry->attach = attach;
 			entry->sgt = sgt;
 			entry->mva = ion_addr;
+			entry->uncached = mdp_dma_buf_is_uncached(buf);
 			list_add_tail(&entry->list_entry, &mdp_iova_cache_list);
 			mdp_iova_cache_count++;
 
@@ -484,6 +525,7 @@ static unsigned long translate_fd(struct op_meta *meta,
 				mdp_iova_cache_count);
 
 			mutex_unlock(&mdp_iova_cache_mutex);
+			mapping_job->cache_entries[mapping_job->handle_count] = entry;
 			goto record;
 		}
 
@@ -996,6 +1038,31 @@ static int mdp_implement_read_v1(struct mdp_submit *user_job,
 	return status;
 }
 
+static void mdp_free_mapping_job_bufs(struct mdp_job_mapping *mapping_job)
+{
+	u32 i;
+
+	if (!mapping_job)
+		return;
+	for (i = 0; i < mapping_job->handle_count; i++) {
+		if (mapping_job->cache_entries[i]) {
+			if (mdpsys_con_ctx.dev && mapping_job->cache_entries[i]->sgt &&
+			    !mapping_job->cache_entries[i]->uncached)
+				dma_sync_sgtable_for_cpu(mdpsys_con_ctx.dev,
+							 mapping_job->cache_entries[i]->sgt,
+							 DMA_BIDIRECTIONAL);
+			kref_put(&mapping_job->cache_entries[i]->refcount,
+				 mdp_iova_cache_release);
+			mapping_job->cache_entries[i] = NULL;
+		} else if (mapping_job->dma_bufs[i]) {
+			mdp_ion_free_dma_buf(mapping_job->dma_bufs[i],
+				mapping_job->attaches[i], mapping_job->sgts[i]);
+			mapping_job->dma_bufs[i] = NULL;
+		}
+	}
+	mapping_job->handle_count = 0;
+}
+
 #define CMDQ_MAX_META_COUNT 0x100000
 
 s32 mdp_ioctl_async_exec(struct file *pf, unsigned long param)
@@ -1157,7 +1224,6 @@ void mdp_check_pending_task(struct mdp_job_mapping *mapping_job)
 {
 	struct cmdqRecStruct *handle = mapping_job->job;
 	u64 cost = div_u64(sched_clock() - handle->submit, 1000);
-	u32 i;
 
 	if (cost <= MDP_TASK_PAENDING_TIME_MAX)
 		return;
@@ -1172,10 +1238,7 @@ void mdp_check_pending_task(struct mdp_job_mapping *mapping_job)
 	cmdq_pkt_auto_release_task(handle, true);
 
 	list_del(&mapping_job->list_entry);
-	for (i = 0; i < mapping_job->handle_count; i++)
-		if (mapping_job->dma_bufs[i])
-			mdp_ion_free_dma_buf(mapping_job->dma_bufs[i],
-				mapping_job->attaches[i], mapping_job->sgts[i]);
+	mdp_free_mapping_job_bufs(mapping_job);
 	kfree(mapping_job);
 }
 
@@ -1183,8 +1246,7 @@ s32 mdp_ioctl_async_wait(unsigned long param)
 {
 	struct mdp_wait job_result;
 	struct cmdqRecStruct *handle = NULL;
-	/* backup value after task release */
-	s32 status, i;
+	s32 status;
 	u64 exec_cost = sched_clock();
 	struct mdp_job_mapping *mapping_job = NULL, *tmp = NULL;
 
@@ -1258,11 +1320,7 @@ s32 mdp_ioctl_async_wait(unsigned long param)
 		CMDQ_LOG("[warn]job wait and close cost:%lluus handle:0x%p\n",
 			exec_cost, handle);
 
-	for (i = 0; i < mapping_job->handle_count; i++)
-		if (mapping_job->dma_bufs[i])
-			mdp_ion_free_dma_buf(mapping_job->dma_bufs[i],
-				mapping_job->attaches[i], mapping_job->sgts[i]);
-
+	mdp_free_mapping_job_bufs(mapping_job);
 	kfree(mapping_job);
 	if (handle) {
 		CMDQ_SYSTRACE_BEGIN("%s destroy\n", __func__);
@@ -1674,9 +1732,7 @@ done:
 void mdp_ioctl_free_job_by_node(void *node)
 {
 	struct mdp_job_mapping *mapping_job = NULL, *tmp = NULL;
-	uint32_t i;
 
-	/* verify job handle */
 	mutex_lock(&mdp_job_mapping_list_mutex);
 	list_for_each_entry_safe(mapping_job, tmp, &job_mapping_list,
 		list_entry) {
@@ -1687,10 +1743,7 @@ void mdp_ioctl_free_job_by_node(void *node)
 			__func__, mapping_job->job);
 
 		list_del(&mapping_job->list_entry);
-		for (i = 0; i < mapping_job->handle_count; i++)
-			if (mapping_job->dma_bufs[i])
-				mdp_ion_free_dma_buf(mapping_job->dma_bufs[i],
-					mapping_job->attaches[i], mapping_job->sgts[i]);
+		mdp_free_mapping_job_bufs(mapping_job);
 		kfree(mapping_job);
 	}
 	mutex_unlock(&mdp_job_mapping_list_mutex);

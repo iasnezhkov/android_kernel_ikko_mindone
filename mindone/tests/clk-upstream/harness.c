@@ -149,9 +149,14 @@ void harness_udelay(unsigned long us)
 
 extern bool (*mtk_fh_set_rate)(const char *name, unsigned long dds, int postdiv);
 
+static u32 *hop_reg_pcw;
+static u32 hop_dds_mask;
+
 static bool harness_hop(const char *name, unsigned long dds, int postdiv)
 {
 	tr(" H%s:%lx:%d", name, dds, postdiv);
+	if (hop_reg_pcw)
+		*hop_reg_pcw = (*hop_reg_pcw & ~hop_dds_mask) | ((u32)dds & hop_dds_mask);
 	return true;
 }
 
@@ -1123,6 +1128,7 @@ int main(int argc, char **argv)
 	int i;
 	bool nospm = argc > 1 && !strcmp(argv[1], "nospm");
 	bool disable_guard = argc > 1 && !strcmp(argv[1], "disable-guard");
+	bool fhctl_postdiv = argc > 1 && !strcmp(argv[1], "fhctl-postdiv");
 
 	spm_present = !nospm;
 	spm_region();
@@ -1130,6 +1136,79 @@ int main(int argc, char **argv)
 	qsort(clks, nclks, sizeof(clks[0]), cmp_clk);
 	for (i = 0; i < nclks; i++)
 		clks[i].hw->clk->index = i;
+	if (fhctl_postdiv) {
+		struct hclk *mfg = NULL;
+		u32 *con1;
+		const char *t;
+		const char *hpos;
+		const char *wpos;
+		unsigned long actual;
+
+		for (i = 0; i < nclks; i++) {
+			if (!strcmp(clks[i].name, "mfgpll")) {
+				mfg = &clks[i];
+				break;
+			}
+		}
+		if (!mfg || !mfg->ops->set_rate || !mfg->ops->recalc_rate) {
+			fprintf(stderr, "fhctl-postdiv: mfgpll not found\n");
+			return 5;
+		}
+		con1 = &regions[mfg->region].mem[0x26c / 4];
+		fill(mfg->region, 0);
+		*con1 = (3U << 24) | 0x1e0000U;
+		hop_reg_pcw = con1;
+		hop_dds_mask = 0x3fffffU;
+		mtk_fh_set_rate = harness_hop;
+
+		trace_start();
+		mfg->ops->set_rate(mfg->hw, 545000000UL, 26000000UL);
+		t = trace_stop();
+		hpos = strstr(t, "Hmfgpll:");
+		wpos = strstr(t, "W26c=");
+		actual = mfg->ops->recalc_rate(mfg->hw, 26000000UL);
+		if (!hpos || !wpos || hpos > wpos || actual < 544000000UL || actual > 546000000UL) {
+			fprintf(stderr, "fhctl-postdiv 8->4 failed: rate=%lu trace=%s\n", actual, t);
+			return 5;
+		}
+
+		trace_start();
+		mfg->ops->set_rate(mfg->hw, 700000000UL, 26000000UL);
+		t = trace_stop();
+		hpos = strstr(t, "Hmfgpll:");
+		wpos = strstr(t, "W26c=");
+		actual = mfg->ops->recalc_rate(mfg->hw, 26000000UL);
+		if (!hpos || wpos || actual < 699000000UL || actual > 701000000UL) {
+			fprintf(stderr, "fhctl-postdiv 4->4 failed: rate=%lu trace=%s\n", actual, t);
+			return 5;
+		}
+
+		trace_start();
+		mfg->ops->set_rate(mfg->hw, 1003000000UL, 26000000UL);
+		t = trace_stop();
+		hpos = strstr(t, "Hmfgpll:");
+		wpos = strstr(t, "W26c=");
+		actual = mfg->ops->recalc_rate(mfg->hw, 26000000UL);
+		if (!hpos || !wpos || hpos > wpos || actual < 1002000000UL || actual > 1004000000UL) {
+			fprintf(stderr, "fhctl-postdiv 4->2 failed: rate=%lu trace=%s\n", actual, t);
+			return 5;
+		}
+
+		trace_start();
+		mfg->ops->set_rate(mfg->hw, 700000000UL, 26000000UL);
+		t = trace_stop();
+		hpos = strstr(t, "Hmfgpll:");
+		wpos = strstr(t, "W26c=");
+		actual = mfg->ops->recalc_rate(mfg->hw, 26000000UL);
+		if (!hpos || !wpos || wpos > hpos || actual < 699000000UL || actual > 701000000UL) {
+			fprintf(stderr, "fhctl-postdiv 2->4 failed: rate=%lu trace=%s\n", actual, t);
+			return 5;
+		}
+
+		mtk_fh_set_rate = NULL;
+		hop_reg_pcw = NULL;
+		return 0;
+	}
 	if (disable_guard) {
 		int checked = 0;
 

@@ -42,8 +42,6 @@
 
 &mali {
 	/delete-property/ ged-supply;
-	/delete-property/ interconnects;
-	/delete-property/ interconnect-names;
 	/delete-property/ required-opps;
 	compatible = "mediatek,mt6789-mali", "arm,mali-valhall-jm";
 	interrupts = <GIC_SPI 398 IRQ_TYPE_LEVEL_HIGH 0>,
