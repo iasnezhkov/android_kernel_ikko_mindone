@@ -11,6 +11,7 @@
 #include <linux/time.h>
 #include <linux/delay.h>
 #include <linux/wait.h>
+#include <linux/workqueue.h>
 #if IS_ENABLED(CONFIG_DEBUG_FS)
 #include <linux/debugfs.h>
 #include <mt-plat/mrdump.h>
@@ -482,6 +483,7 @@ int mtk_dprec_logger_get_buf(enum DPREC_LOGGER_PR_TYPE type, char *stringbuf,
 }
 
 extern int mtk_drm_setbacklight(struct drm_crtc *crtc, unsigned int level);
+extern int mtk_drm_setbacklight_commit_locked(struct drm_crtc *crtc, unsigned int level);
 int mtkfb_set_backlight_level(unsigned int level)
 {
 	struct drm_crtc *crtc;
@@ -536,6 +538,9 @@ int mtk_drm_set_conn_backlight_level(unsigned int conn_id, unsigned int level)
 
 	mtk_dsi = container_of(conn, struct mtk_dsi, conn);
 
+	if (priv->nonblock_wq && atomic_read(&priv->nonblock_inflight))
+		flush_workqueue(priv->nonblock_wq);
+
 	mutex_lock(&priv->commit.lock);
 	mtk_crtc = mtk_dsi->ddp_comp.mtk_crtc;
 	crtc = (mtk_crtc) ? &mtk_crtc->base : NULL;
@@ -546,7 +551,7 @@ int mtk_drm_set_conn_backlight_level(unsigned int conn_id, unsigned int level)
 		goto out;
 	}
 
-	ret = mtk_drm_setbacklight(crtc, level);
+	ret = mtk_drm_setbacklight_commit_locked(crtc, level);
 out:
 	drm_connector_put(conn);
 	mutex_unlock(&priv->commit.lock);

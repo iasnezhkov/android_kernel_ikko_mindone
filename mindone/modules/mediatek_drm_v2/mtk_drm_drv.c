@@ -309,6 +309,7 @@ struct mtk_atomic_nonblock {
 	struct work_struct work;
 	struct mtk_drm_private *private;
 	struct drm_atomic_state *state;
+	bool wake_only;
 };
 
 static bool mtk_atomic_skip_config(struct drm_atomic_state *state)
@@ -1712,6 +1713,43 @@ static bool mtk_atomic_nonblock_ready(struct drm_atomic_state *state)
 	return count == 1;
 }
 
+static bool mtk_atomic_nonblock_wake_only(struct drm_atomic_state *state)
+{
+	struct drm_plane *plane;
+	struct drm_plane_state *plane_state;
+	struct drm_crtc *crtc;
+	struct drm_crtc_state *old_crtc_state, *crtc_state;
+	int i, n_crtc = 0;
+
+	for_each_new_plane_in_state(state, plane, plane_state, i)
+		return false;
+
+	for_each_oldnew_crtc_in_state(state, crtc, old_crtc_state, crtc_state, i) {
+		struct mtk_crtc_state *old_m = to_mtk_crtc_state(old_crtc_state);
+		struct mtk_crtc_state *new_m = to_mtk_crtc_state(crtc_state);
+
+		if (drm_crtc_index(crtc) != 0 || to_mtk_crtc(crtc)->is_dual_pipe)
+			return false;
+		if (!mtk_crtc_state_is_standard_kms(crtc, crtc_state))
+			return false;
+		if (!crtc_state->active_changed || !crtc_state->active ||
+		    old_crtc_state->active)
+			return false;
+		if (crtc_state->mode_changed || crtc_state->connectors_changed ||
+		    crtc_state->color_mgmt_changed)
+			return false;
+		if (old_m->prop_val[CRTC_PROP_DISP_MODE_IDX] !=
+		    new_m->prop_val[CRTC_PROP_DISP_MODE_IDX] ||
+		    old_m->lye_state.scn[0] != new_m->lye_state.scn[0] ||
+		    old_m->prop_val[CRTC_PROP_DOZE_ACTIVE] !=
+		    new_m->prop_val[CRTC_PROP_DOZE_ACTIVE])
+			return false;
+		n_crtc++;
+	}
+
+	return n_crtc == 1;
+}
+
 static bool mtk_atomic_event_pending(struct drm_atomic_state *state)
 {
 	struct drm_crtc *crtc;
@@ -1732,6 +1770,8 @@ static void mtk_atomic_nonblock_work(struct work_struct *work)
 	struct mtk_drm_private *private = job->private;
 	struct drm_atomic_state *state = job->state;
 	struct drm_device *drm = state->dev;
+	struct drm_pending_vblank_event *wake_event = NULL;
+	struct drm_crtc *wake_crtc = NULL;
 	struct mtk_drm_crtc *mtk_crtc;
 	uint32_t crtc_mask;
 	int i, ret;
@@ -1751,6 +1791,21 @@ static void mtk_atomic_nonblock_work(struct work_struct *work)
 		DDP_MUTEX_LOCK_NESTED(&mtk_crtc->lock, i, __func__, __LINE__);
 	}
 
+	if (job->wake_only && private->crtc[0]) {
+		struct drm_crtc_state *new_cs =
+			drm_atomic_get_new_crtc_state(state, private->crtc[0]);
+
+		if (new_cs && new_cs->event) {
+			unsigned long ev_flags;
+
+			wake_crtc = private->crtc[0];
+			spin_lock_irqsave(&drm->event_lock, ev_flags);
+			wake_event = new_cs->event;
+			new_cs->event = NULL;
+			spin_unlock_irqrestore(&drm->event_lock, ev_flags);
+		}
+	}
+
 	drm_atomic_state_get(state);
 	mtk_atomic_complete(private, state);
 
@@ -1764,12 +1819,22 @@ static void mtk_atomic_nonblock_work(struct work_struct *work)
 
 	atomic_set_release(&private->nonblock_inflight, 0);
 
+	if (wake_event) {
+		unsigned long ev_flags;
+
+		spin_lock_irqsave(&drm->event_lock, ev_flags);
+		drm_crtc_send_vblank_event(wake_crtc, wake_event);
+		spin_unlock_irqrestore(&drm->event_lock, ev_flags);
+		wake_up_all(&to_mtk_crtc(wake_crtc)->event_wq);
+	}
+
 	drm_atomic_state_put(state);
 	kfree(job);
 }
 
 static int mtk_atomic_commit_nonblock(struct drm_device *drm,
-				      struct drm_atomic_state *state)
+				      struct drm_atomic_state *state,
+				      bool wake_only)
 {
 	struct mtk_drm_private *private = drm->dev_private;
 	struct mtk_atomic_nonblock *job;
@@ -1797,8 +1862,16 @@ static int mtk_atomic_commit_nonblock(struct drm_device *drm,
 		return ret;
 	}
 
+	if (wake_only && private->crtc[0]) {
+		struct mtk_drm_crtc *mtk_crtc = to_mtk_crtc(private->crtc[0]);
+
+		if (mtk_crtc && mtk_crtc->wk_lock)
+			__pm_stay_awake(mtk_crtc->wk_lock);
+	}
+
 	job->private = private;
 	job->state = state;
+	job->wake_only = wake_only;
 	INIT_WORK(&job->work, mtk_atomic_nonblock_work);
 	drm_atomic_state_get(state);
 	queue_work(private->nonblock_wq, &job->work);
@@ -1814,6 +1887,7 @@ static int mtk_atomic_commit(struct drm_device *drm,
 	struct drm_crtc *crtc;
 	struct mtk_drm_crtc *mtk_crtc;
 	bool standard_kms;
+	bool wake_only = false;
 	int ret, i = 0;
 	int index;
 
@@ -1825,10 +1899,12 @@ static int mtk_atomic_commit(struct drm_device *drm,
 
 	standard_kms = mtk_atomic_is_standard_kms(state);
 
-	if (async && standard_kms && private->nonblock_wq &&
-	    mtk_atomic_nonblock_ready(state)) {
-		DDP_PROFILE("[PROFILE] %s nonblock\n", __func__);
-		return mtk_atomic_commit_nonblock(drm, state);
+	if (async && standard_kms && private->nonblock_wq) {
+		wake_only = mtk_atomic_nonblock_wake_only(state);
+		if (wake_only || mtk_atomic_nonblock_ready(state)) {
+			DDP_PROFILE("[PROFILE] %s nonblock\n", __func__);
+			return mtk_atomic_commit_nonblock(drm, state, wake_only);
+		}
 	}
 
 	if (standard_kms) {
@@ -7514,6 +7590,9 @@ static int mtk_drm_sys_suspend(struct device *dev)
 	struct mtk_drm_crtc *mtk_crtc;
 	int i;
 	bool wake_state = false;
+
+	if (private->nonblock_wq)
+		flush_workqueue(private->nonblock_wq);
 
 	/* check each CRTC suspend already */
 	for (i = 0; i < 3; i++) {

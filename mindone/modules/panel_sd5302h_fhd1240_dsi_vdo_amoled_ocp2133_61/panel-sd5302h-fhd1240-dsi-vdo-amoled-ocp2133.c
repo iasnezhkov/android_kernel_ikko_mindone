@@ -169,7 +169,16 @@ u8 mindone_panel_has_gpio(void *context, u32 pin)
 
 void mindone_panel_sleep(void *context, u32 milliseconds)
 {
-	msleep(milliseconds);
+	if (!milliseconds)
+		return;
+	if (milliseconds <= 200U) {
+		unsigned long us = (unsigned long)milliseconds * 1000UL;
+		unsigned long slack = milliseconds >= 20U ? 1000UL : 500UL;
+
+		usleep_range(us, us + slack);
+	} else {
+		msleep(milliseconds);
+	}
 }
 
 long mindone_panel_write(void *context, u8 generic, const u8 *data, size_t length)

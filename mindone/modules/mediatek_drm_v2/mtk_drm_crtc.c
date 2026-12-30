@@ -1271,7 +1271,7 @@ static void bl_cmdq_cb(struct cmdq_cb_data data)
 	kfree(cb_data);
 }
 
-int mtk_drm_setbacklight(struct drm_crtc *crtc, unsigned int level)
+int mtk_drm_setbacklight_commit_locked(struct drm_crtc *crtc, unsigned int level)
 {
 	struct mtk_drm_crtc *mtk_crtc = to_mtk_crtc(crtc);
 	struct cmdq_pkt *cmdq_handle;
@@ -1376,9 +1376,23 @@ int mtk_drm_setbacklight(struct drm_crtc *crtc, unsigned int level)
 	return ret;
 }
 
+int mtk_drm_setbacklight(struct drm_crtc *crtc, unsigned int level)
+{
+	struct mtk_drm_crtc *mtk_crtc = to_mtk_crtc(crtc);
+	struct mtk_drm_private *private = crtc->dev->dev_private;
+
+	if (private && private->nonblock_wq &&
+	    atomic_read(&private->nonblock_inflight) &&
+	    !READ_ONCE(mtk_crtc->enabled))
+		flush_workqueue(private->nonblock_wq);
+
+	return mtk_drm_setbacklight_commit_locked(crtc, level);
+}
+
 int mtk_drm_setbacklight_grp(struct drm_crtc *crtc, unsigned int level)
 {
 	struct mtk_drm_crtc *mtk_crtc = to_mtk_crtc(crtc);
+	struct mtk_drm_private *private = crtc->dev->dev_private;
 	struct cmdq_pkt *cmdq_handle;
 	struct mtk_ddp_comp *comp = mtk_ddp_comp_request_output(mtk_crtc);
 	bool is_frame_mode;
@@ -1386,6 +1400,11 @@ int mtk_drm_setbacklight_grp(struct drm_crtc *crtc, unsigned int level)
 
 	CRTC_MMP_EVENT_START(index, backlight_grp, (unsigned long)crtc,
 			level);
+
+	if (private && private->nonblock_wq &&
+	    atomic_read(&private->nonblock_inflight) &&
+	    !READ_ONCE(mtk_crtc->enabled))
+		flush_workqueue(private->nonblock_wq);
 
 	DDP_MUTEX_LOCK(&mtk_crtc->lock, __func__, __LINE__);
 
@@ -6519,7 +6538,7 @@ bool mtk_crtc_set_status(struct drm_crtc *crtc, bool status)
 	struct mtk_drm_crtc *mtk_crtc = to_mtk_crtc(crtc);
 	bool old_status = mtk_crtc->enabled;
 
-	mtk_crtc->enabled = status;
+	WRITE_ONCE(mtk_crtc->enabled, status);
 	wake_up(&mtk_crtc->crtc_status_wq);
 
 	return old_status;
