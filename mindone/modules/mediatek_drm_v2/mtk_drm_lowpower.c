@@ -258,8 +258,9 @@ static void mtk_drm_vdo_mode_enter_idle(struct drm_crtc *crtc)
 		int en = 0;
 		bool vfp_applied = false;
 
-		mtk_ddp_comp_io_cmd(comp, handle, DSI_VFP_IDLE_MODE,
-				    &vfp_applied);
+		if (!standard_kms)
+			mtk_ddp_comp_io_cmd(comp, handle, DSI_VFP_IDLE_MODE,
+					    &vfp_applied);
 		if (mtk_crtc->idlemgr && mtk_crtc->idlemgr->idlemgr_ctx)
 			mtk_crtc->idlemgr->idlemgr_ctx->vfp_idle_applied =
 				vfp_applied;

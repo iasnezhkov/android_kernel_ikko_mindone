@@ -1271,7 +1271,7 @@ static void bl_cmdq_cb(struct cmdq_cb_data data)
 	kfree(cb_data);
 }
 
-int mtk_drm_setbacklight_commit_locked(struct drm_crtc *crtc, unsigned int level)
+static int __mtk_drm_setbacklight_locked(struct drm_crtc *crtc, unsigned int level)
 {
 	struct mtk_drm_crtc *mtk_crtc = to_mtk_crtc(crtc);
 	struct cmdq_pkt *cmdq_handle;
@@ -1289,11 +1289,8 @@ int mtk_drm_setbacklight_commit_locked(struct drm_crtc *crtc, unsigned int level
 	if (m_new_pq_persist_property[DISP_PQ_CCORR_SILKY_BRIGHTNESS])
 		sb_backlight = level;
 
-	DDP_MUTEX_LOCK(&mtk_crtc->lock, __func__, __LINE__);
-
 	if (!(mtk_crtc->enabled)) {
 		DDPINFO("Sleep State set backlight stop --crtc not ebable\n");
-		DDP_MUTEX_UNLOCK(&mtk_crtc->lock, __func__, __LINE__);
 		CRTC_MMP_EVENT_END(index, backlight, 0, 0);
 
 		return 0;
@@ -1301,7 +1298,6 @@ int mtk_drm_setbacklight_commit_locked(struct drm_crtc *crtc, unsigned int level
 
 	if (!(comp && mtk_ddp_comp_get_type(comp->id) == MTK_DSI)) {
 		DDPINFO("%s no output comp\n", __func__);
-		DDP_MUTEX_UNLOCK(&mtk_crtc->lock, __func__, __LINE__);
 		CRTC_MMP_EVENT_END(index, backlight, 0, 1);
 
 		return 0;
@@ -1311,7 +1307,6 @@ int mtk_drm_setbacklight_commit_locked(struct drm_crtc *crtc, unsigned int level
 
 	cb_data = kmalloc(sizeof(*cb_data), GFP_KERNEL);
 	if (!cb_data) {
-		DDP_MUTEX_UNLOCK(&mtk_crtc->lock, __func__, __LINE__);
 		DDPPR_ERR("cb data creation failed\n");
 		CRTC_MMP_EVENT_END(index, backlight, 0, 2);
 		return -EINVAL;
@@ -1319,13 +1314,11 @@ int mtk_drm_setbacklight_commit_locked(struct drm_crtc *crtc, unsigned int level
 
 	is_frame_mode = mtk_crtc_is_frame_trigger_mode(&mtk_crtc->base);
 
-	/* SILKY BRIGHTNESS control flow only support CRTC0 */
 	if (index == 0 && m_new_pq_persist_property[DISP_PQ_CCORR_SILKY_BRIGHTNESS] &&
 		sb_cmdq_handle != NULL) {
 		cmdq_handle = sb_cmdq_handle;
 		sb_cmdq_handle = NULL;
 	} else {
-		/* setbacklight would use VM CMD in  DSI VDO mode only */
 		client = (is_frame_mode) ? mtk_crtc->gce_obj.client[CLIENT_CFG] :
 						mtk_crtc->gce_obj.client[CLIENT_DSI_CFG];
 		cmdq_handle = cmdq_pkt_create(client);
@@ -1346,7 +1339,6 @@ int mtk_drm_setbacklight_commit_locked(struct drm_crtc *crtc, unsigned int level
 
 	}
 
-	/* set backlight */
 	if (comp->funcs && comp->funcs->io_cmd)
 		comp->funcs->io_cmd(comp, cmdq_handle, DSI_SET_BL, &level);
 
@@ -1368,10 +1360,57 @@ int mtk_drm_setbacklight_commit_locked(struct drm_crtc *crtc, unsigned int level
 		ret = -EINVAL;
 	}
 
-	DDP_MUTEX_UNLOCK(&mtk_crtc->lock, __func__, __LINE__);
-
 	CRTC_MMP_EVENT_END(index, backlight, (unsigned long)crtc,
 			level);
+
+	return ret;
+}
+
+bool mtk_drm_try_defer_backlight(struct mtk_drm_private *private,
+				 struct mtk_drm_crtc *mtk_crtc,
+				 unsigned int level)
+{
+	int encoded;
+
+	if (!private || !mtk_crtc || !private->nonblock_worker ||
+	    !private->crtc[0] || mtk_crtc != to_mtk_crtc(private->crtc[0]) ||
+	    level > (unsigned int)(INT_MAX - 1))
+		return false;
+
+	if (atomic_read(&private->nonblock_inflight) != 2 ||
+	    READ_ONCE(mtk_crtc->enabled))
+		return false;
+
+	encoded = (int)level + 1;
+	atomic_set(&mtk_crtc->pending_bl_level, encoded);
+	smp_mb();
+	if (!READ_ONCE(mtk_crtc->enabled) &&
+	    atomic_read(&private->nonblock_inflight) == 2)
+		return true;
+
+	return atomic_cmpxchg(&mtk_crtc->pending_bl_level, encoded, 0) != encoded;
+}
+
+void mtk_drm_flush_pending_backlight_locked(struct drm_crtc *crtc)
+{
+	struct mtk_drm_crtc *mtk_crtc = to_mtk_crtc(crtc);
+	int pending;
+
+	smp_mb();
+	pending = atomic_xchg(&mtk_crtc->pending_bl_level, 0);
+	if (pending > 0)
+		__mtk_drm_setbacklight_locked(crtc, (unsigned int)(pending - 1));
+}
+
+int mtk_drm_setbacklight_commit_locked(struct drm_crtc *crtc, unsigned int level)
+{
+	struct mtk_drm_crtc *mtk_crtc = to_mtk_crtc(crtc);
+	int ret;
+
+	DDP_MUTEX_LOCK(&mtk_crtc->lock, __func__, __LINE__);
+	atomic_set(&mtk_crtc->pending_bl_level, 0);
+	ret = __mtk_drm_setbacklight_locked(crtc, level);
+	DDP_MUTEX_UNLOCK(&mtk_crtc->lock, __func__, __LINE__);
 
 	return ret;
 }
@@ -1381,10 +1420,8 @@ int mtk_drm_setbacklight(struct drm_crtc *crtc, unsigned int level)
 	struct mtk_drm_crtc *mtk_crtc = to_mtk_crtc(crtc);
 	struct mtk_drm_private *private = crtc->dev->dev_private;
 
-	if (private && private->nonblock_worker &&
-	    atomic_read(&private->nonblock_inflight) &&
-	    !READ_ONCE(mtk_crtc->enabled))
-		kthread_flush_worker(private->nonblock_worker);
+	if (mtk_drm_try_defer_backlight(private, mtk_crtc, level))
+		return 0;
 
 	return mtk_drm_setbacklight_commit_locked(crtc, level);
 }
@@ -1392,7 +1429,6 @@ int mtk_drm_setbacklight(struct drm_crtc *crtc, unsigned int level)
 int mtk_drm_setbacklight_grp(struct drm_crtc *crtc, unsigned int level)
 {
 	struct mtk_drm_crtc *mtk_crtc = to_mtk_crtc(crtc);
-	struct mtk_drm_private *private = crtc->dev->dev_private;
 	struct cmdq_pkt *cmdq_handle;
 	struct mtk_ddp_comp *comp = mtk_ddp_comp_request_output(mtk_crtc);
 	bool is_frame_mode;
@@ -1400,11 +1436,6 @@ int mtk_drm_setbacklight_grp(struct drm_crtc *crtc, unsigned int level)
 
 	CRTC_MMP_EVENT_START(index, backlight_grp, (unsigned long)crtc,
 			level);
-
-	if (private && private->nonblock_worker &&
-	    atomic_read(&private->nonblock_inflight) &&
-	    !READ_ONCE(mtk_crtc->enabled))
-		kthread_flush_worker(private->nonblock_worker);
 
 	DDP_MUTEX_LOCK(&mtk_crtc->lock, __func__, __LINE__);
 
@@ -1416,6 +1447,8 @@ int mtk_drm_setbacklight_grp(struct drm_crtc *crtc, unsigned int level)
 
 		return -EINVAL;
 	}
+
+	atomic_set(&mtk_crtc->pending_bl_level, 0);
 
 	mtk_drm_idlemgr_kick(__func__, crtc, 0);
 
@@ -8497,6 +8530,7 @@ void mtk_drm_crtc_disable(struct drm_crtc *crtc, bool need_wait, bool skip_esd)
 
 	/* 11. set CRTC SW status */
 	mtk_crtc_set_status(crtc, false);
+	atomic_set(&mtk_crtc->pending_bl_level, 0);
 
 end:
 	CRTC_MMP_EVENT_END(crtc_id, disable,

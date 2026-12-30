@@ -16,7 +16,7 @@
 #ifndef DRM_CMDQ_DISABLE
 #include <linux/soc/mediatek/mtk-cmdq-ext.h>
 #else
-#include <linux/soc/mediatek/mtk-cmdq-ext.h>
+#include "mtk-cmdq-ext.h"
 #endif
 
 #include "mtk_drm_ddp_comp.h"
@@ -865,6 +865,7 @@ struct mtk_drm_crtc {
 	wait_queue_head_t event_wq;
 	bool std_kms_vblank_defer;
 	ktime_t std_kms_vblank_handled_time;
+	atomic_t pending_bl_level;
 };
 
 struct mtk_crtc_state {
@@ -1067,6 +1068,10 @@ unsigned int mtk_drm_dump_wk_lock(struct mtk_drm_private *priv,
 char *mtk_crtc_index_spy(int crtc_index);
 bool mtk_drm_get_hdr_property(void);
 int mtk_drm_aod_setbacklight(struct drm_crtc *crtc, unsigned int level);
+bool mtk_drm_try_defer_backlight(struct mtk_drm_private *private,
+				 struct mtk_drm_crtc *mtk_crtc,
+				 unsigned int level);
+void mtk_drm_flush_pending_backlight_locked(struct drm_crtc *crtc);
 
 int mtk_drm_crtc_wait_blank(struct mtk_drm_crtc *mtk_crtc);
 void mtk_drm_crtc_init_para(struct drm_crtc *crtc);

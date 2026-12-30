@@ -85,7 +85,7 @@ MUTANTS = (
                                     '\t\t\tcmdq_pkt_wait_no_clear(handle,\n'
                                     '\t\t\t\tcrtc->gce_obj.event[EVENT_DSI_SOF]);\n', '')),
     ('idle-entry-dropped', 'lowpower', ('mtk_ddp_comp_io_cmd(comp, handle, DSI_VFP_IDLE_MODE,\n'
-                                        '\t\t\t\t    &vfp_applied);',
+                                        '\t\t\t\t\t    &vfp_applied);',
                                         '(void)handle;')),
     ('idle-manager-off', 'dtsi', ('"MTK_DRM_OPT_IDLE_MGR"', '"MTK_DRM_OPT_IDLE_MGR_UNUSED"')),
 )

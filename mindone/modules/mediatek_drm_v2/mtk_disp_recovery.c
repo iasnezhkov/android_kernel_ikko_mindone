@@ -630,6 +630,7 @@ static int mtk_drm_esd_check_worker_kthread(void *data)
 	int recovery_flg = 0;
 	bool check_te = false, te_timeout = false;
 	unsigned int crtc_idx;
+	unsigned int defer_ms = 0;
 
 	sched_setscheduler(current, SCHED_RR, &param);
 
@@ -646,8 +647,10 @@ static int mtk_drm_esd_check_worker_kthread(void *data)
 
 	while (1) {
 		msleep(ESD_CHECK_PERIOD);
-		if (esd_ctx->chk_en == 0 || mtk_dsi_lk_esd_hold())
+		if (esd_ctx->chk_en == 0 || mtk_dsi_lk_esd_hold()) {
+			defer_ms = 0;
 			continue;
+		}
 
 		if (mtk_crtc_is_frame_trigger_mode(crtc) &&
 			esd_ctx->chk_mode == READ_LCM)
@@ -702,29 +705,44 @@ static int mtk_drm_esd_check_worker_kthread(void *data)
 					READ_ONCE(esd_ctx->resume_jiffies) +
 					msecs_to_jiffies(ESD_CHECK_PERIOD))) {
 				atomic_set(&esd_ctx->target_time, 0);
+				defer_ms = 0;
 				continue;
 			}
-			{
-				unsigned int defer_ms = 0;
-
-				while (READ_ONCE(esd_ctx->chk_active) && defer_ms < 8000 &&
-				       !kthread_should_stop() &&
-				       time_before(jiffies,
-						   READ_ONCE(esd_ctx->last_commit_jiffies) +
-						   msecs_to_jiffies(150))) {
-					atomic_set(&esd_ctx->target_time, 0);
-					msleep(500);
-					defer_ms += 500;
-				}
-				if (kthread_should_stop())
-					break;
-				if (!READ_ONCE(esd_ctx->chk_active))
-					continue;
+			while (READ_ONCE(esd_ctx->chk_active) && defer_ms < 30000 &&
+			       !kthread_should_stop() &&
+			       (atomic_read(&private->nonblock_inflight) ||
+				(!mtk_drm_is_idle(crtc) &&
+				 time_before(jiffies,
+					     READ_ONCE(esd_ctx->last_commit_jiffies) +
+					     msecs_to_jiffies(150))))) {
+				msleep(500);
+				defer_ms += 500;
+			}
+			if (kthread_should_stop())
+				break;
+			if (!READ_ONCE(esd_ctx->chk_active)) {
+				defer_ms = 0;
+				continue;
 			}
 		}
 
 		mutex_lock(&private->commit.lock);
 		DDP_MUTEX_LOCK(&mtk_crtc->lock, __func__, __LINE__);
+		if (!check_te && !te_timeout && READ_ONCE(esd_ctx->chk_active) &&
+		    defer_ms < 30000 &&
+		    (atomic_read(&private->nonblock_inflight) ||
+		     (!mtk_drm_is_idle(crtc) &&
+		      time_before(jiffies,
+				  READ_ONCE(esd_ctx->last_commit_jiffies) +
+				  msecs_to_jiffies(150))))) {
+			DDP_MUTEX_UNLOCK(&mtk_crtc->lock, __func__, __LINE__);
+			mutex_unlock(&private->commit.lock);
+			if (kthread_should_stop())
+				break;
+			defer_ms += ESD_CHECK_PERIOD;
+			continue;
+		}
+		defer_ms = 0;
 		mtk_drm_trace_begin("esd");
 		if (!mtk_drm_is_idle(crtc))
 			atomic_set(&esd_ctx->target_time, 0);

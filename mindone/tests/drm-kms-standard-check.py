@@ -63,6 +63,7 @@ HEADER_FIELDS = (
     (CRTC_H, "struct mtk_drm_crtc", "wait_queue_head_t event_wq;"),
     (CRTC_H, "struct mtk_drm_crtc", "bool std_kms_vblank_defer;"),
     (CRTC_H, "struct mtk_drm_crtc", "ktime_t std_kms_vblank_handled_time;"),
+    (CRTC_H, "struct mtk_drm_crtc", "atomic_t pending_bl_level;"),
     (DRIVER_H, "struct mtk_drm_private", "struct kthread_worker *nonblock_worker;"),
     (DRIVER_H, "struct mtk_drm_private", "atomic_t nonblock_inflight;"),
     (LOWPOWER_H, "struct mtk_drm_idlemgr_context", "bool vfp_idle_applied;"),
@@ -76,7 +77,8 @@ HEADER_TAILS = (
      "\tbool event_has_vblank_ref;\n"
      "\twait_queue_head_t event_wq;\n"
      "\tbool std_kms_vblank_defer;\n"
-     "\tktime_t std_kms_vblank_handled_time;\n}"),
+     "\tktime_t std_kms_vblank_handled_time;\n"
+     "\tatomic_t pending_bl_level;\n}"),
     (CRTC_H, "struct mtk_crtc_state",
      "\tbool doze_changed;\n\tbool mode_idx_set;\n}"),
     (DRIVER_H, "struct mtk_drm_private",
@@ -111,7 +113,7 @@ HEADER_SYNC_MUTATIONS = (
     ("drift-shared-include-copy", "include/drivers/gpu/drm/mediatek/mediatek_v2", DRIVER_H,
      "\tstruct drm_file *mtk_hwc_file;\n};", "};"),
     ("drift-disp-sec-copy", "mtk_disp_sec", CRTC_H,
-     "\tktime_t std_kms_vblank_handled_time;\n};", "};"),
+     "\tatomic_t pending_bl_level;\n};", "};"),
     ("drift-disp-sec-lowpower-copy", "mtk_disp_sec", LOWPOWER_H,
      "\tbool vfp_idle_applied;\n};", "};"),
     ("drift-panel-ext-copy", "mtk_panel_ext", CRTC_H,
@@ -240,6 +242,7 @@ REQUIRED = (
         "job->wake_only = wake_only;",
         "kthread_init_work(&job->work, mtk_atomic_nonblock_work);",
         "drm_atomic_state_get(state);",
+        "if (wake_only)\n\t\tatomic_set_release(&private->nonblock_inflight, 2);",
         "kthread_queue_work(private->nonblock_worker, &job->work);")),
     (DRIVER, "mtk_atomic_commit", (
         "standard_kms = mtk_atomic_is_standard_kms(state);",
@@ -257,19 +260,36 @@ REQUIRED = (
         "kthread_flush_worker(private->nonblock_worker);",
         "wake_state |= mtk_crtc->wk_lock->active;")),
     (DEBUG, "mtk_drm_set_conn_backlight_level", (
-        "if (priv->nonblock_worker && atomic_read(&priv->nonblock_inflight))",
-        "kthread_flush_worker(priv->nonblock_worker);",
+        "mtk_crtc = READ_ONCE(mtk_dsi->ddp_comp.mtk_crtc);",
+        "if (mtk_drm_try_defer_backlight(priv, mtk_crtc, level)) {",
+        "drm_connector_put(conn);",
         "mutex_lock(&priv->commit.lock);",
         "ret = mtk_drm_setbacklight_commit_locked(crtc, level);")),
+    (CRTC, "mtk_drm_try_defer_backlight", (
+        "mtk_crtc != to_mtk_crtc(private->crtc[0])",
+        "atomic_read(&private->nonblock_inflight) != 2",
+        "atomic_set(&mtk_crtc->pending_bl_level, encoded);",
+        "smp_mb();",
+        "if (!READ_ONCE(mtk_crtc->enabled) &&",
+        "atomic_read(&private->nonblock_inflight) == 2",
+        "return atomic_cmpxchg(&mtk_crtc->pending_bl_level, encoded, 0) != encoded;")),
+    (CRTC, "mtk_drm_flush_pending_backlight_locked", (
+        "smp_mb();",
+        "pending = atomic_xchg(&mtk_crtc->pending_bl_level, 0);",
+        "if (pending > 0)",
+        "__mtk_drm_setbacklight_locked(crtc, (unsigned int)(pending - 1));")),
     (CRTC, "mtk_drm_setbacklight", (
-        "atomic_read(&private->nonblock_inflight) &&",
-        "!READ_ONCE(mtk_crtc->enabled)",
-        "kthread_flush_worker(private->nonblock_worker);",
+        "if (mtk_drm_try_defer_backlight(private, mtk_crtc, level))",
         "return mtk_drm_setbacklight_commit_locked(crtc, level);")),
+    (CRTC, "mtk_drm_setbacklight_commit_locked", (
+        "atomic_set(&mtk_crtc->pending_bl_level, 0);",
+        "ret = __mtk_drm_setbacklight_locked(crtc, level);")),
     (CRTC, "mtk_crtc_set_status", (
         "WRITE_ONCE(mtk_crtc->enabled, status);")),
     (DRIVER, "mtk_atomic_complete_locked", (
-        "if (wait_fences)\n\t\tmtk_atomic_wait_for_fences(drm, state, false);",)),
+        "if (wait_fences)\n\t\tmtk_atomic_wait_for_fences(drm, state, false);",
+        "if (!std_kms_wake_only &&",
+        "drm_atomic_helper_wait_for_vblanks(drm, state);")),
     (DRIVER, "mtk_atomic_complete", (
         "mtk_atomic_complete_locked(private, state, true);",)),
     (DRIVER, "mtk_drm_probe", (
@@ -399,8 +419,7 @@ REQUIRED = (
         "bool standard_kms = mtk_crtc_is_standard_kms(crtc);",
         "if (!standard_kms &&",
         "bool vfp_applied = false;",
-        "mtk_ddp_comp_io_cmd(comp, handle, DSI_VFP_IDLE_MODE,",
-        "&vfp_applied);",
+        "if (!standard_kms)\n\t\t\tmtk_ddp_comp_io_cmd(comp, handle, DSI_VFP_IDLE_MODE,\n\t\t\t\t\t    &vfp_applied);",
         "mtk_crtc->idlemgr->idlemgr_ctx->vfp_idle_applied =",
         "vfp_applied;")),
     (LOWPOWER, "mtk_drm_vdo_mode_leave_idle", (
@@ -853,6 +872,8 @@ ORDERED = (
      ("wake_event = new_cs->event;",
       "new_cs->event = NULL;",
       "mtk_atomic_complete_locked(private, state, false);",
+      "if (job->wake_only && private->crtc[0] && (crtc_mask & 0x1))",
+      "mtk_drm_flush_pending_backlight_locked(private->crtc[0]);",
       "mutex_unlock(&private->commit.lock);",
       "atomic_set_release(&private->nonblock_inflight, 0);",
       "drm_crtc_send_vblank_event(wake_crtc, wake_event);",
@@ -862,15 +883,25 @@ ORDERED = (
       "kthread_flush_worker(private->nonblock_worker);",
       "wake_state |= mtk_crtc->wk_lock->active;")),
     (DEBUG, "mtk_drm_set_conn_backlight_level",
-     ("if (priv->nonblock_worker && atomic_read(&priv->nonblock_inflight))",
-      "kthread_flush_worker(priv->nonblock_worker);",
+     ("mtk_crtc = READ_ONCE(mtk_dsi->ddp_comp.mtk_crtc);",
+      "if (mtk_drm_try_defer_backlight(priv, mtk_crtc, level)) {",
+      "drm_connector_put(conn);",
       "mutex_lock(&priv->commit.lock);",
       "ret = mtk_drm_setbacklight_commit_locked(crtc, level);")),
     (RECOVERY, "mtk_drm_esd_check_worker_kthread",
      ("READ_ONCE(esd_ctx->resume_jiffies)",
-      "while (READ_ONCE(esd_ctx->chk_active) && defer_ms < 8000 &&",
+      "while (READ_ONCE(esd_ctx->chk_active) && defer_ms < 30000 &&",
+      "atomic_read(&private->nonblock_inflight) ||",
+      "(!mtk_drm_is_idle(crtc) &&",
       "if (kthread_should_stop())",
-      "if (!READ_ONCE(esd_ctx->chk_active))")),
+      "if (!READ_ONCE(esd_ctx->chk_active))",
+      "mutex_lock(&private->commit.lock);",
+      "DDP_MUTEX_LOCK(&mtk_crtc->lock, __func__, __LINE__);",
+      "if (!check_te && !te_timeout && READ_ONCE(esd_ctx->chk_active) &&",
+      "DDP_MUTEX_UNLOCK(&mtk_crtc->lock, __func__, __LINE__);",
+      "mutex_unlock(&private->commit.lock);",
+      "defer_ms += ESD_CHECK_PERIOD;",
+      "if (!mtk_drm_is_idle(crtc))\n\t\t\tatomic_set(&esd_ctx->target_time, 0);")),
     (RECOVERY, "mtk_disp_esd_check_switch",
      ("WRITE_ONCE(esd_ctx->chk_active, enable);",
       "WRITE_ONCE(esd_ctx->resume_jiffies, jiffies);")),
@@ -913,6 +944,9 @@ SINGLE = (
     (DRIVER, "mtk_drm_mark_hwc_session_locked", "lockdep_assert_held(&private->lyeblob_list_mutex)", 1),
     (DRIVER, "mtk_drm_mark_hwc_session_locked", "mutex_lock(&private->lyeblob_list_mutex)", 0),
     (DRIVER, "mtk_drm_mark_hwc_session_locked", "mutex_unlock(&private->lyeblob_list_mutex)", 0),
+    (RECOVERY, "mtk_drm_esd_check_worker_kthread", "atomic_set(&esd_ctx->target_time, 0);", 2),
+    (RECOVERY, "mtk_drm_esd_check_worker_kthread", "atomic_read(&private->nonblock_inflight)", 2),
+    (RECOVERY, "mtk_drm_esd_check_worker_kthread", "!mtk_drm_is_idle(crtc)", 3),
     (DRIVER, "mtk_drm_mark_hwc_session_locked", "drm_is_current_master", 0),
     (DRIVER, "mtk_drm_mark_hwc_session_locked", "smp_store_release(&private->mtk_hwc_file, file_priv)", 1),
     (DRIVER, "mtk_drm_mark_hwc_session_locked", "WRITE_ONCE", 0),
@@ -1100,8 +1134,11 @@ MUTATIONS = (
     ("nonblock-many-crtcs", DRIVER,
      "	return count == 1;\n", "	return count >= 1;\n"),
     ("nonblock-without-state-ref", DRIVER,
-     "	drm_atomic_state_get(state);\n	kthread_queue_work(private->nonblock_worker, &job->work);\n",
-     "	kthread_queue_work(private->nonblock_worker, &job->work);\n"),
+     "	drm_atomic_state_get(state);\n	if (wake_only)\n		atomic_set_release(&private->nonblock_inflight, 2);\n	kthread_queue_work(private->nonblock_worker, &job->work);\n",
+     "	if (wake_only)\n		atomic_set_release(&private->nonblock_inflight, 2);\n	kthread_queue_work(private->nonblock_worker, &job->work);\n"),
+    ("wake-only-missing-inflight-mark", DRIVER,
+     "	if (wake_only)\n		atomic_set_release(&private->nonblock_inflight, 2);\n",
+     ""),
     ("nonblock-leaks-state", DRIVER,
      "	drm_atomic_state_put(state);\n	kfree(job);\n", "	kfree(job);\n"),
     ("nonblock-fences-under-lock", DRIVER,
@@ -1165,16 +1202,30 @@ MUTATIONS = (
     ("sys-suspend-skips-nonblock-flush", DRIVER,
      "	bool wake_state = false;\n\n	if (private->nonblock_worker)\n		kthread_flush_worker(private->nonblock_worker);\n",
      "	bool wake_state = false;\n"),
-    ("conn-backlight-flushes-under-commit-lock", DEBUG,
-     "	if (priv->nonblock_worker && atomic_read(&priv->nonblock_inflight))\n"
-     "		kthread_flush_worker(priv->nonblock_worker);\n\n"
+    ("conn-backlight-defers-under-commit-lock", DEBUG,
+     "	if (mtk_drm_try_defer_backlight(priv, mtk_crtc, level)) {\n"
+     "		drm_connector_put(conn);\n"
+     "		return 0;\n"
+     "	}\n\n"
      "	mutex_lock(&priv->commit.lock);\n",
      "	mutex_lock(&priv->commit.lock);\n"
-     "	if (priv->nonblock_worker && atomic_read(&priv->nonblock_inflight))\n"
-     "		kthread_flush_worker(priv->nonblock_worker);\n"),
+     "	if (mtk_drm_try_defer_backlight(priv, mtk_crtc, level)) {\n"
+     "		drm_connector_put(conn);\n"
+     "		return 0;\n"
+     "	}\n"),
     ("conn-backlight-calls-flushing-setbacklight", DEBUG,
      "	ret = mtk_drm_setbacklight_commit_locked(crtc, level);\n",
      "	ret = mtk_drm_setbacklight(crtc, level);\n"),
+    ("wake-nonblock-drops-pending-bl-flush", DRIVER,
+     "	if (job->wake_only && private->crtc[0] && (crtc_mask & 0x1))\n"
+     "		mtk_drm_flush_pending_backlight_locked(private->crtc[0]);\n",
+     ""),
+    ("wake-only-waits-vblanks", DRIVER,
+     "		if (!std_kms_wake_only &&\n"
+     "		    !mtk_drm_helper_get_opt(private->helper_opt,\n"
+     "					    MTK_DRM_OPT_COMMIT_NO_WAIT_VBLANK)) {\n",
+     "		if (!mtk_drm_helper_get_opt(private->helper_opt,\n"
+     "					    MTK_DRM_OPT_COMMIT_NO_WAIT_VBLANK)) {\n"),
     ("drop-nonblock-workqueue", DRIVER,
      "		struct kthread_worker *worker =\n			kthread_create_worker(0, \"mtk_drm_commit\");\n",
      "		struct kthread_worker *worker = ERR_PTR(-ENOMEM);\n"),
@@ -1690,8 +1741,8 @@ MUTATIONS = (
      "	atomic_t nonblock_inflight;\n	struct drm_file *mtk_hwc_file;\n};",
      "	struct drm_file *mtk_hwc_file;\n	atomic_t nonblock_inflight;\n};"),
     ("event-fields-mid-crtc-struct", CRTC_H,
-     "	bool resume_frame;\n	unsigned int hwvsync_en;\n	struct drm_file *hwvsync_owner;\n	bool event_has_vblank_ref;\n	wait_queue_head_t event_wq;\n	bool std_kms_vblank_defer;\n	ktime_t std_kms_vblank_handled_time;\n};",
-     "	bool event_has_vblank_ref;\n	wait_queue_head_t event_wq;\n	bool std_kms_vblank_defer;\n	ktime_t std_kms_vblank_handled_time;\n	bool resume_frame;\n	unsigned int hwvsync_en;\n	struct drm_file *hwvsync_owner;\n};"),
+     "	bool resume_frame;\n	unsigned int hwvsync_en;\n	struct drm_file *hwvsync_owner;\n	bool event_has_vblank_ref;\n	wait_queue_head_t event_wq;\n	bool std_kms_vblank_defer;\n	ktime_t std_kms_vblank_handled_time;\n	atomic_t pending_bl_level;\n};",
+     "	bool event_has_vblank_ref;\n	wait_queue_head_t event_wq;\n	bool std_kms_vblank_defer;\n	ktime_t std_kms_vblank_handled_time;\n	atomic_t pending_bl_level;\n	bool resume_frame;\n	unsigned int hwvsync_en;\n	struct drm_file *hwvsync_owner;\n};"),
     ("vblank-irq-ignores-handle-return", CRTC,
      "	if (drm_crtc_handle_vblank(&mtk_crtc->base))\n		mtk_drm_crtc_on_vblank_handled(mtk_crtc, ktime);",
      "	drm_crtc_handle_vblank(&mtk_crtc->base);\n	mtk_drm_crtc_on_vblank_handled(mtk_crtc, ktime);"),
@@ -1707,6 +1758,33 @@ MUTATIONS = (
     ("drop-nonblock-worker-wakeup", DRIVER,
      "\t\t\tsched_set_fifo_low(worker->task);\n\t\t\twake_up_process(worker->task);\n",
      "\t\t\tsched_set_fifo_low(worker->task);\n"),
+    ("drop-standard-kms-vfp-idle-guard", LOWPOWER,
+     "\t\tif (!standard_kms)\n\t\t\tmtk_ddp_comp_io_cmd(comp, handle, DSI_VFP_IDLE_MODE,\n\t\t\t\t\t    &vfp_applied);\n",
+     "\t\tmtk_ddp_comp_io_cmd(comp, handle, DSI_VFP_IDLE_MODE,\n\t\t\t\t    &vfp_applied);\n"),
+    ("drop-esd-toctou-defer", RECOVERY,
+     "\t\tif (!check_te && !te_timeout && READ_ONCE(esd_ctx->chk_active) &&\n"
+     "\t\t    defer_ms < 30000 &&\n"
+     "\t\t    (atomic_read(&private->nonblock_inflight) ||\n"
+     "\t\t     (!mtk_drm_is_idle(crtc) &&\n"
+     "\t\t      time_before(jiffies,\n"
+     "\t\t\t\t  READ_ONCE(esd_ctx->last_commit_jiffies) +\n"
+     "\t\t\t\t  msecs_to_jiffies(150))))) {\n"
+     "\t\t\tDDP_MUTEX_UNLOCK(&mtk_crtc->lock, __func__, __LINE__);\n"
+     "\t\t\tmutex_unlock(&private->commit.lock);\n"
+     "\t\t\tif (kthread_should_stop())\n"
+     "\t\t\t\tbreak;\n"
+     "\t\t\tdefer_ms += ESD_CHECK_PERIOD;\n"
+     "\t\t\tcontinue;\n"
+     "\t\t}\n",
+     ""),
+    ("esd-defer-clears-target-time-idle", RECOVERY,
+     "\t\t\t\tmsleep(500);\n\t\t\t\tdefer_ms += 500;\n",
+     "\t\t\t\tatomic_set(&esd_ctx->target_time, 0);\n\t\t\t\tmsleep(500);\n\t\t\t\tdefer_ms += 500;\n"),
+    ("esd-defer-skips-idle-gate", RECOVERY,
+     "\t\t\t       (atomic_read(&private->nonblock_inflight) ||\n"
+     "\t\t\t\t(!mtk_drm_is_idle(crtc) &&\n",
+     "\t\t\t       (atomic_read(&private->nonblock_inflight) ||\n"
+     "\t\t\t\t(\n"),
 )
 
 

@@ -338,7 +338,7 @@ SOURCE_INVARIANTS = (
         '.minor\t\t\t= 6,',
         'static const struct panfrost_compatible mediatek_mt6789_data = {',
         'DRIVER_SYNCOBJ_TIMELINE',
-        'pm_runtime_set_autosuspend_delay(pfdev->dev, 100);',
+        'pm_runtime_set_autosuspend_delay(pfdev->dev, 250);',
         '.num_supplies = ARRAY_SIZE(default_supplies) - 1,',
         '.num_pm_domains = 2,',
         '.pm_domain_names = mediatek_pm_domains,',
@@ -424,7 +424,7 @@ SOURCE_INVARIANTS = (
         'u64 total_busy_ns;',
         'u64 panfrost_devfreq_get_busy_time_ns(struct panfrost_device *pfdev);')),
     ('panfrost_devfreq.c', (
-        '#define PANFROST_PERF_BW_FREQ_HZ\t850000000UL',
+        '#define PANFROST_PERF_BW_FREQ_HZ\t700000000UL',
         '#define PANFROST_MID_BW_FREQ_HZ\t\t545000000UL',
         '#define PANFROST_BOOST_IDLE_GAP_NS\t(12ULL * NSEC_PER_MSEC)',
         '.polling_ms = 8,',

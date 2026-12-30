@@ -1049,7 +1049,7 @@ static int panfrost_probe(struct platform_device *pdev)
 	pm_runtime_set_active(pfdev->dev);
 	pm_runtime_mark_last_busy(pfdev->dev);
 	pm_runtime_enable(pfdev->dev);
-	pm_runtime_set_autosuspend_delay(pfdev->dev, 100);
+	pm_runtime_set_autosuspend_delay(pfdev->dev, 250);
 	pm_runtime_use_autosuspend(pfdev->dev);
 
 	err = drm_dev_register(ddev, 0);
