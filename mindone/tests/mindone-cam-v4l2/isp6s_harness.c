@@ -67,6 +67,7 @@ static const struct vb2_mem_ops vb2_dma_contig_memops = { 0 };
 struct vb2_queue {
 	u32 type;
 	u32 io_modes;
+	unsigned int allow_cache_hints;
 	void *drv_priv;
 	u32 buf_struct_size;
 	const struct vb2_ops *ops;
@@ -203,6 +204,10 @@ static struct {
 	u64 last_flash_boot_ns;
 	int vcm_pos;
 	int seninf_stream_calls;
+	int seninf_stream_on_calls;
+	int seninf_stream_off_calls;
+	int seninf_stream_on;
+	int seninf_stream_fail_rc;
 	int seninf_route_calls;
 	int sysfs_created;
 	int v4l2_frame_sync_events;
@@ -511,8 +516,18 @@ static long mock_seninf_cmd(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 
 static int mock_seninf_stream(struct v4l2_subdev *sd, int enable)
 {
-	(void)sd; (void)enable;
+	int want = enable ? 1 : 0;
+
+	(void)sd;
+	assert(psim.seninf_stream_on != want);
+	if (want && psim.seninf_stream_fail_rc)
+		return psim.seninf_stream_fail_rc;
+	psim.seninf_stream_on = want;
 	psim.seninf_stream_calls++;
+	if (want)
+		psim.seninf_stream_on_calls++;
+	else
+		psim.seninf_stream_off_calls++;
 	return 0;
 }
 
@@ -565,6 +580,9 @@ static void case_irq_and_fbc_lifecycle(void)
 	struct isp6s_buffer b0, b1;
 
 	assert(psim.dma_mask == DMA_BIT_MASK(34));
+	assert(isp->raw_node.queue.allow_cache_hints == 1);
+	assert(isp->pdaf_node.queue.allow_cache_hints == 1);
+	assert(isp->cama_node.queue.allow_cache_hints == 1);
 	for (int i = 0; i < 3; i++) {
 		assert(psim.irqs[i].requested == 1);
 		assert((psim.irqs[i].flags & IRQF_NO_AUTOEN) != 0);
@@ -718,16 +736,45 @@ static void case_mutual_exclusion_and_pm(void)
 	assert(isp6s_start_streaming(&isp->raw_node.queue, 1) == 0);
 	assert(psim.pd_cam.pm_usage == 1 && psim.larb13.pm_usage == 1 && psim.camsv_clks_on == 1);
 	assert(psim.pd_cama.pm_usage == 0 && psim.larb16.pm_usage == 0 && psim.cama_clks_on == 0);
+	assert(psim.seninf_stream_on == 1 && psim.seninf_stream_on_calls == 1 &&
+	       psim.seninf_stream_off_calls == 0);
+	assert(isp->seninf_stream_nodes == BIT(ISP6S_NODE_CAMSV_RAW));
 
 	assert(isp6s_start_streaming(&isp->pdaf_node.queue, 1) == 0);
 	assert(psim.pd_cam.pm_usage == 2 && psim.larb13.pm_usage == 2);
+	assert(psim.seninf_stream_on == 1 && psim.seninf_stream_on_calls == 1 &&
+	       psim.seninf_stream_off_calls == 0);
+	assert(isp->seninf_stream_nodes == (BIT(ISP6S_NODE_CAMSV_RAW) | BIT(ISP6S_NODE_CAMSV_PDAF)));
 
 	assert(isp6s_start_streaming(&isp->cama_node.queue, 1) == -EBUSY);
 	assert(ba.vb.vb2_buf.done_count == 1 && ba.vb.vb2_buf.last_state == VB2_BUF_STATE_QUEUED);
 
 	isp6s_stop_streaming(&isp->pdaf_node.queue);
+	assert(psim.seninf_stream_on == 1 && psim.seninf_stream_off_calls == 0);
+	assert(isp->seninf_stream_nodes == BIT(ISP6S_NODE_CAMSV_RAW));
 	isp6s_stop_streaming(&isp->raw_node.queue);
+	assert(psim.seninf_stream_on == 0 && psim.seninf_stream_off_calls == 1);
+	assert(isp->seninf_stream_nodes == 0);
 	assert(psim.pd_cam.pm_usage == 0 && psim.larb13.pm_usage == 0 && psim.camsv_clks_on == 0);
+
+	init_buf(&br, &isp->raw_node, 0x230000000ULL);
+	psim.seninf_stream_fail_rc = -EIO;
+	assert(isp6s_start_streaming(&isp->raw_node.queue, 1) == -EIO);
+	psim.seninf_stream_fail_rc = 0;
+	assert(psim.seninf_stream_on == 0 && isp->seninf_stream_nodes == 0 && isp->active_nodes == 0);
+	assert(psim.pd_cam.pm_usage == 0 && psim.larb13.pm_usage == 0 && psim.camsv_clks_on == 0);
+	assert(br.vb.vb2_buf.last_state == VB2_BUF_STATE_QUEUED);
+
+	init_buf(&br, &isp->raw_node, 0x230000000ULL);
+	assert(isp6s_start_streaming(&isp->raw_node.queue, 1) == 0);
+	assert(psim.seninf_stream_on == 1 && isp->seninf_stream_nodes == BIT(ISP6S_NODE_CAMSV_RAW));
+	isp6s_async_unbind(&isp->notifier, &seninf_sd, NULL);
+	assert(isp->seninf_sd == NULL && isp->seninf_stream_nodes == 0);
+	assert(isp6s_async_bound(&isp->notifier, &seninf_sd, NULL) == 0);
+	psim.seninf_stream_on = 0;
+	int off_before = psim.seninf_stream_off_calls;
+	isp6s_stop_streaming(&isp->raw_node.queue);
+	assert(psim.seninf_stream_off_calls == off_before && isp->seninf_stream_nodes == 0);
 
 	init_buf(&ba, &isp->cama_node, 0x232000000ULL);
 	assert(isp6s_start_streaming(&isp->cama_node.queue, 1) == 0);

@@ -216,6 +216,7 @@ static int mtk_vcodec_enc_suspend(struct device *pDev)
 		up(&dev->enc_sem[i]);
 	}
 
+	mtk_vcodec_enc_flush_larb_hold(dev);
 	mtk_v4l2_debug(1, "done");
 	return 0;
 }
@@ -238,7 +239,7 @@ static int mtk_vcodec_enc_suspend_notifier(struct notifier_block *nb,
 	mtk_v4l2_debug(1, "action = %ld", action);
 	switch (action) {
 	case PM_SUSPEND_PREPARE:
-		dev->is_codec_suspending = 1;
+		WRITE_ONCE(dev->is_codec_suspending, 1);
 		for (i = 0; i < MTK_VENC_HW_NUM; i++) {
 			val = down_trylock(&dev->enc_sem[i]);
 			while (val == 1) {
@@ -247,15 +248,17 @@ static int mtk_vcodec_enc_suspend_notifier(struct notifier_block *nb,
 
 				if (wait_cnt > 5) {
 					mtk_v4l2_err("waiting fail");
+					mtk_vcodec_enc_flush_larb_hold(dev);
 					return NOTIFY_DONE;
 				}
 				val = down_trylock(&dev->enc_sem[i]);
 			}
 			up(&dev->enc_sem[i]);
 		}
+		mtk_vcodec_enc_flush_larb_hold(dev);
 		return NOTIFY_OK;
 	case PM_POST_SUSPEND:
-		dev->is_codec_suspending = 0;
+		WRITE_ONCE(dev->is_codec_suspending, 0);
 		return NOTIFY_OK;
 	default:
 		return NOTIFY_DONE;
@@ -472,6 +475,7 @@ static int mtk_vcodec_enc_probe(struct platform_device *pdev)
 
 	dev->encode_workqueue =
 		alloc_ordered_workqueue(MTK_VCODEC_ENC_NAME,
+								WQ_HIGHPRI |
 								WQ_MEM_RECLAIM |
 								WQ_FREEZABLE);
 	if (!dev->encode_workqueue) {

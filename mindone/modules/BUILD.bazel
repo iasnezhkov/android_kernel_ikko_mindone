@@ -5970,7 +5970,10 @@ ddk_module(
     kernel_build = "//common/mindone:mindone",
     includes = ["mindone_cam_v4l2"],
     copts = _MINDONE_COPTS,
-    deps = [":mindone_headers"],
+    deps = [
+        ":mindone_batch_l0_4",
+        ":mindone_headers",
+    ],
 )
 
 ddk_module(
@@ -6015,7 +6018,10 @@ ddk_module(
     kernel_build = "//common/mindone:mindone",
     includes = ["mindone_cam_v4l2"],
     copts = _MINDONE_COPTS,
-    deps = [":mindone_headers"],
+    deps = [
+        ":mindone_headers",
+        ":mtk_icc_core",
+    ],
 )
 
 ddk_module(

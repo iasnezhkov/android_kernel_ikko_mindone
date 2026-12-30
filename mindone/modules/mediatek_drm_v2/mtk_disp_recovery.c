@@ -698,6 +698,29 @@ static int mtk_drm_esd_check_worker_kthread(void *data)
 				DDPINFO("[ESD]check thread waked up accidently\n");
 				continue;
 			}
+			if (time_before(jiffies,
+					READ_ONCE(esd_ctx->resume_jiffies) +
+					msecs_to_jiffies(ESD_CHECK_PERIOD))) {
+				atomic_set(&esd_ctx->target_time, 0);
+				continue;
+			}
+			{
+				unsigned int defer_ms = 0;
+
+				while (READ_ONCE(esd_ctx->chk_active) && defer_ms < 8000 &&
+				       !kthread_should_stop() &&
+				       time_before(jiffies,
+						   READ_ONCE(esd_ctx->last_commit_jiffies) +
+						   msecs_to_jiffies(150))) {
+					atomic_set(&esd_ctx->target_time, 0);
+					msleep(500);
+					defer_ms += 500;
+				}
+				if (kthread_should_stop())
+					break;
+				if (!READ_ONCE(esd_ctx->chk_active))
+					continue;
+			}
 		}
 
 		mutex_lock(&private->commit.lock);
@@ -707,10 +730,12 @@ static int mtk_drm_esd_check_worker_kthread(void *data)
 			atomic_set(&esd_ctx->target_time, 0);
 
 		/* 1. esd check & recovery */
-		if (!esd_ctx->chk_active) {
+		if (!READ_ONCE(esd_ctx->chk_active)) {
 			DDPMSG("%s, %d, esd recover is disabled\n", __func__, __LINE__);
 			DDP_MUTEX_UNLOCK(&mtk_crtc->lock, __func__, __LINE__);
 			mutex_unlock(&private->commit.lock);
+			if (kthread_should_stop())
+				break;
 			continue;
 		}
 
@@ -776,7 +801,11 @@ void mtk_disp_esd_check_switch(struct drm_crtc *crtc, bool enable)
 		return;
 	}
 	DDPINFO("%s %u, esd chk active: %d\n", __func__, drm_crtc_index(crtc), enable);
-	esd_ctx->chk_active = enable;
+	WRITE_ONCE(esd_ctx->chk_active, enable);
+	if (enable) {
+		WRITE_ONCE(esd_ctx->resume_jiffies, jiffies);
+		atomic_set(&esd_ctx->target_time, 0);
+	}
 
 	/* release eint for connector switch; crtc might check differrent eint irq */
 	if (esd_ctx->need_release_eint == 1) {

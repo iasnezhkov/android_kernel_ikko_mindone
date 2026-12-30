@@ -206,6 +206,14 @@ void mtk_drm_leave_share_sram(struct drm_crtc *crtc,
 }
 #endif
 
+static void mtk_drm_vfp_leave_idle_cb(struct cmdq_cb_data data)
+{
+	struct cmdq_pkt *pkt = data.data;
+
+	if (pkt)
+		cmdq_pkt_destroy(pkt);
+}
+
 static void mtk_drm_vdo_mode_enter_idle(struct drm_crtc *crtc)
 {
 	struct mtk_drm_private *priv = crtc->dev->dev_private;
@@ -216,6 +224,17 @@ static void mtk_drm_vdo_mode_enter_idle(struct drm_crtc *crtc)
 	struct cmdq_client *client = mtk_crtc->gce_obj.client[CLIENT_CFG];
 	struct mtk_ddp_comp *comp;
 	bool standard_kms = mtk_crtc_is_standard_kms(crtc);
+
+	if (mtk_crtc->gce_obj.client[CLIENT_DSI_CFG]) {
+		struct cmdq_pkt *drain_pkt = NULL;
+
+		mtk_crtc_pkt_create(&drain_pkt, crtc,
+				    mtk_crtc->gce_obj.client[CLIENT_DSI_CFG]);
+		if (!IS_ERR_OR_NULL(drain_pkt)) {
+			cmdq_pkt_flush(drain_pkt);
+			cmdq_pkt_destroy(drain_pkt);
+		}
+	}
 
 	mtk_crtc_pkt_create(&handle, crtc, client);
 
@@ -263,22 +282,29 @@ static void mtk_drm_vdo_mode_leave_idle(struct drm_crtc *crtc)
 	int i, j;
 	struct cmdq_pkt *handle;
 	struct cmdq_client *client = mtk_crtc->gce_obj.client[CLIENT_CFG];
+	struct cmdq_client *dsi_client = mtk_crtc->gce_obj.client[CLIENT_DSI_CFG];
+	struct mtk_ddp_comp *output_comp;
 	struct mtk_ddp_comp *comp;
+	bool restore_vfp = false;
 
 	mtk_crtc_pkt_create(&handle, crtc, client);
 
-	comp = mtk_ddp_comp_request_output(mtk_crtc);
-	if (comp) {
+	output_comp = mtk_ddp_comp_request_output(mtk_crtc);
+	if (output_comp) {
 		int en = 1;
 
 		if (mtk_crtc->idlemgr && mtk_crtc->idlemgr->idlemgr_ctx &&
 		    mtk_crtc->idlemgr->idlemgr_ctx->vfp_idle_applied) {
-			mtk_ddp_comp_io_cmd(comp, handle, DSI_VFP_DEFAULT_MODE,
-					    NULL);
-			mtk_crtc->idlemgr->idlemgr_ctx->vfp_idle_applied =
-				false;
+			if (dsi_client) {
+				restore_vfp = true;
+			} else {
+				mtk_crtc->idlemgr->idlemgr_ctx->vfp_idle_applied =
+					false;
+				mtk_ddp_comp_io_cmd(output_comp, handle,
+						    DSI_VFP_DEFAULT_MODE, NULL);
+			}
 		}
-		mtk_ddp_comp_io_cmd(comp, handle, DSI_LFR_SET, &en);
+		mtk_ddp_comp_io_cmd(output_comp, handle, DSI_LFR_SET, &en);
 	}
 
 	if (mtk_drm_helper_get_opt(priv->helper_opt,
@@ -290,6 +316,23 @@ static void mtk_drm_vdo_mode_leave_idle(struct drm_crtc *crtc)
 
 	cmdq_pkt_flush(handle);
 	cmdq_pkt_destroy(handle);
+
+	if (restore_vfp && output_comp) {
+		struct cmdq_pkt *vfp_handle = NULL;
+
+		mtk_crtc_pkt_create(&vfp_handle, crtc, dsi_client);
+		if (!IS_ERR_OR_NULL(vfp_handle)) {
+			mtk_ddp_comp_io_cmd(output_comp, vfp_handle,
+					    DSI_VFP_DEFAULT_MODE, NULL);
+			if (cmdq_pkt_flush_threaded(vfp_handle,
+						    mtk_drm_vfp_leave_idle_cb,
+						    vfp_handle) < 0)
+				cmdq_pkt_destroy(vfp_handle);
+			else
+				mtk_crtc->idlemgr->idlemgr_ctx->vfp_idle_applied =
+					false;
+		}
+	}
 }
 
 static void mtk_drm_cmd_mode_leave_idle(struct drm_crtc *crtc)

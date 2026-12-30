@@ -51,6 +51,42 @@ void mtk_venc_init_ctx_pm(struct mtk_vcodec_ctx *ctx)
 	ctx->use_slbc, ctx->slbc_addr, (unsigned long long)ctx->sram_data.paddr);
 }
 
+#define MTK_VENC_LARB_IDLE_MS 50U
+
+static void mtk_vcodec_enc_larb_idle_work(struct work_struct *work)
+{
+	struct mtk_vcodec_pm *pm =
+		container_of(work, struct mtk_vcodec_pm, larb_idle_work.work);
+	int larb_index;
+
+	mutex_lock(&pm->larb_hold_lock);
+	if (pm->larb_held) {
+		pm->larb_held = false;
+		for (larb_index = 0; larb_index < MTK_VENC_MAX_LARB_COUNT; larb_index++) {
+			if (pm->larbvencs[larb_index])
+				mtk_smi_larb_put(pm->larbvencs[larb_index]);
+		}
+	}
+	mutex_unlock(&pm->larb_hold_lock);
+}
+
+void mtk_vcodec_enc_flush_larb_hold(struct mtk_vcodec_dev *dev)
+{
+	struct mtk_vcodec_pm *pm = &dev->pm;
+	int larb_index;
+
+	mutex_lock(&pm->larb_hold_lock);
+	if (pm->larb_held) {
+		pm->larb_held = false;
+		for (larb_index = 0; larb_index < MTK_VENC_MAX_LARB_COUNT; larb_index++) {
+			if (pm->larbvencs[larb_index])
+				mtk_smi_larb_put(pm->larbvencs[larb_index]);
+		}
+	}
+	mutex_unlock(&pm->larb_hold_lock);
+	cancel_delayed_work_sync(&pm->larb_idle_work);
+}
+
 int mtk_vcodec_init_enc_pm(struct mtk_vcodec_dev *mtkdev)
 {
 	int ret = 0;
@@ -109,6 +145,10 @@ int mtk_vcodec_init_enc_pm(struct mtk_vcodec_dev *mtkdev)
 		clk_id++;
 	}
 
+	mutex_init(&pm->larb_hold_lock);
+	INIT_DELAYED_WORK(&pm->larb_idle_work, mtk_vcodec_enc_larb_idle_work);
+	pm->larb_held = false;
+
 	pm_runtime_enable(&pdev->dev);
 #endif
 	return ret;
@@ -116,6 +156,7 @@ int mtk_vcodec_init_enc_pm(struct mtk_vcodec_dev *mtkdev)
 
 void mtk_vcodec_release_enc_pm(struct mtk_vcodec_dev *mtkdev)
 {
+	mtk_vcodec_enc_flush_larb_hold(mtkdev);
 #if ENC_EMI_BW
 
 #endif
@@ -164,6 +205,32 @@ void mtk_vcodec_enc_clock_on(struct mtk_vcodec_ctx *ctx, int core_id)
 	time_check_start(MTK_FMT_ENC, core_id);
 
 	clks_data = &pm->venc_clks_data;
+
+	if (!READ_ONCE(dev->is_codec_suspending)) {
+		mutex_lock(&pm->larb_hold_lock);
+		if (!pm->larb_held && !READ_ONCE(dev->is_codec_suspending)) {
+			bool ok = true;
+
+			for (larb_index = 0; larb_index < MTK_VENC_MAX_LARB_COUNT; larb_index++) {
+				if (!pm->larbvencs[larb_index])
+					continue;
+				if (mtk_smi_larb_get(pm->larbvencs[larb_index])) {
+					while (--larb_index >= 0) {
+						if (pm->larbvencs[larb_index])
+							mtk_smi_larb_put(pm->larbvencs[larb_index]);
+					}
+					ok = false;
+					break;
+				}
+			}
+			if (ok)
+				pm->larb_held = true;
+		}
+		if (pm->larb_held && !READ_ONCE(dev->is_codec_suspending))
+			mod_delayed_work(system_wq, &pm->larb_idle_work,
+					 msecs_to_jiffies(MTK_VENC_LARB_IDLE_MS));
+		mutex_unlock(&pm->larb_hold_lock);
+	}
 
 	for (larb_index = 0; larb_index < MTK_VENC_MAX_LARB_COUNT; larb_index++) {
 		if (pm->larbvencs[larb_index]) {
@@ -285,6 +352,12 @@ void mtk_vcodec_enc_clock_off(struct mtk_vcodec_ctx *ctx, int core_id)
 		if (pm->larbvencs[larb_index])
 			mtk_smi_larb_put(pm->larbvencs[larb_index]);
 	}
+
+	mutex_lock(&pm->larb_hold_lock);
+	if (pm->larb_held && !READ_ONCE(dev->is_codec_suspending))
+		mod_delayed_work(system_wq, &pm->larb_idle_work,
+				 msecs_to_jiffies(MTK_VENC_LARB_IDLE_MS));
+	mutex_unlock(&pm->larb_hold_lock);
 #endif
 }
 

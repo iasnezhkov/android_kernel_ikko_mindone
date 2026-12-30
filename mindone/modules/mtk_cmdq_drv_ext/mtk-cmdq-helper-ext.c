@@ -266,7 +266,8 @@ struct cmdq_client *cmdq_mbox_create(struct device *dev, int index)
 	}
 
 	priv->pool_limit = CMDQ_MBOX_BUF_LIMIT;
-	priv->flushq = create_singlethread_workqueue("cmdq_flushq");
+	priv->flushq = alloc_ordered_workqueue("cmdq_flushq",
+					       WQ_HIGHPRI | WQ_MEM_RECLAIM);
 	client->cl_priv = (void *)priv;
 
 	mutex_init(&client->chan_mutex);

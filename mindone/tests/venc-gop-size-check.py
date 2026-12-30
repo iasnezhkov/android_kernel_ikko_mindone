@@ -61,7 +61,28 @@ def main():
     if 'vsi->config.gop_size = enc_prm->gop_size;' not in common:
         fail('VENC_SET_PARAM_ENC in venc_common_if.c must preserve raw enc_prm->gop_size (0 = infinite GOP)')
 
-    print(f'{CHECK}: PASS (ctrl_handler_setup clears param_change, buf_queue gated on both queues streaming, VCU GOP_SIZE 0->~0U)')
+    for req in ('venc_dma_buf_is_uncached(', 'dc_buf->dma_sgt', 'DMA_ATTR_SKIP_CPU_SYNC', '&venc_dma_contig_memops'):
+        if req not in enc:
+            fail(f'mtk-vcodec-enc.c missing {req!r}')
+
+    enc_pm = (tree / 'mindone/modules/mtk_vcodec_enc_v2/mtk_vcodec_enc_pm.c').read_text()
+    m_flush = re.search(r'void mtk_vcodec_enc_flush_larb_hold\(.*?\n\}', enc_pm, re.S)
+    if not m_flush:
+        fail('mtk_vcodec_enc_flush_larb_hold not found')
+    fb = m_flush.group(0)
+    if fb.index('mutex_unlock(&pm->larb_hold_lock);') > fb.index('cancel_delayed_work_sync(&pm->larb_idle_work);'):
+        fail('mtk_vcodec_enc_flush_larb_hold must clear larb_held under lock before cancel_delayed_work_sync')
+    if 'if (pm->larb_held && !READ_ONCE(dev->is_codec_suspending))' not in enc_pm:
+        fail('mtk_vcodec_enc_pm.c must guard mod_delayed_work with !READ_ONCE(is_codec_suspending)')
+
+    enc_drv = (tree / 'mindone/modules/mtk_vcodec_enc_v2/mtk_vcodec_enc_drv.c').read_text()
+    if 'WQ_HIGHPRI' not in enc_drv:
+        fail('mtk_vcodec_enc_drv.c missing WQ_HIGHPRI on encode_workqueue')
+    m_not = re.search(r'static int mtk_vcodec_enc_suspend_notifier\(.*?\n\}', enc_drv, re.S)
+    if not m_not or m_not.group(0).count('mtk_vcodec_enc_flush_larb_hold(dev);') < 2:
+        fail('mtk_vcodec_enc_suspend_notifier must flush larb_hold on both normal and wait_cnt>5 paths')
+
+    print(f'{CHECK}: PASS (ctrl_handler_setup, buf_queue, GOP_SIZE, zero-attach DMA sync, larb_hold suspend safety)')
 
 
 if __name__ == '__main__':

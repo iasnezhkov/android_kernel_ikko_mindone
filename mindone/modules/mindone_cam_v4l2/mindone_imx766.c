@@ -21,6 +21,7 @@
 #include <media/v4l2-event.h>
 #include <media/v4l2-fwnode.h>
 #include <media/v4l2-subdev.h>
+#include <mindone/i2c-mt65xx.h>
 
 #include "mindone_cam_v4l2.h"
 #include "mindone_imx766_regs.h"
@@ -58,6 +59,9 @@
 #define IMX766_MAX_CIT_LSHIFT		7
 #define IMX766_QSC_SIZE			3072
 #define IMX766_BURST_CHUNK		128
+#define IMX766_BUS_HZ			1000000U
+#define IMX766_I2C_BATCH_MAX		64U
+#define IMX766_BURST_MIN_LEN		12U
 #define IMX766_AUTOSUSPEND_MS		1500
 #define IMX766_AUTOSUSPEND_MAX_MS	3000
 
@@ -68,7 +72,7 @@ MODULE_PARM_DESC(autosuspend_ms, "runtime PM warm standby delay in ms (0..3000)"
 #define IMX766_EEPROM_SIZE		8192
 #define IMX766_EEPROM_OTP_VALID_OFF	0x0000
 #define IMX766_EEPROM_QSC_OFF		0x109b
-#define IMX766_EEPROM_READ_CHUNK	64
+#define IMX766_EEPROM_READ_CHUNK	255
 
 struct imx766_mode {
 	u32 width;
@@ -234,6 +238,8 @@ struct mindone_imx766 {
 	bool ois_linked;
 	struct i2c_client *lens_client;
 	bool lens_linked;
+	struct i2c_msg i2c_msgs[IMX766_I2C_BATCH_MAX];
+	u8 i2c_pkt[IMX766_I2C_BATCH_MAX][3];
 	struct mutex lock;
 	const struct imx766_mode *cur_mode;
 	u8 *eeprom_data;
@@ -365,28 +371,88 @@ static int imx766_read_eeprom_i2c(struct mindone_imx766 *sensor, u16 off, u8 *bu
 	return 0;
 }
 
+static int imx766_write_burst(struct mindone_imx766 *sensor,
+			      const struct mindone_reg8 *regs, size_t chunk)
+{
+	u8 tx[2 + IMX766_BURST_CHUNK];
+	size_t k;
+	int ret;
+
+	tx[0] = regs[0].addr >> 8;
+	tx[1] = regs[0].addr & 0xff;
+	for (k = 0; k < chunk; k++)
+		tx[2 + k] = regs[k].val;
+	ret = i2c_master_send(sensor->client, tx, 2 + chunk);
+	return ret == (int)(2 + chunk) ? 0 : (ret < 0 ? ret : -EIO);
+}
+
+static int imx766_write_batch(struct mindone_imx766 *sensor,
+			      const struct mindone_reg8 *regs, size_t batch)
+{
+	struct i2c_msg *msgs = sensor->i2c_msgs;
+	u8 (*pkt)[3] = sensor->i2c_pkt;
+	size_t k;
+	int ret;
+
+	if (batch == 1) {
+		pkt[0][0] = regs[0].addr >> 8;
+		pkt[0][1] = regs[0].addr & 0xff;
+		pkt[0][2] = regs[0].val;
+		ret = i2c_master_send(sensor->client, pkt[0], 3);
+		return ret == 3 ? 0 : (ret < 0 ? ret : -EIO);
+	}
+	for (k = 0; k < batch; k++) {
+		pkt[k][0] = regs[k].addr >> 8;
+		pkt[k][1] = regs[k].addr & 0xff;
+		pkt[k][2] = regs[k].val;
+		msgs[k].addr = sensor->client->addr;
+		msgs[k].flags = 0;
+		msgs[k].len = 3;
+		msgs[k].buf = pkt[k];
+	}
+	ret = i2c_transfer(sensor->client->adapter, msgs, (int)batch);
+	return ret == (int)batch ? 0 : (ret < 0 ? ret : -EIO);
+}
+
 static int imx766_write_table(struct mindone_imx766 *sensor,
 			      const struct mindone_reg8 *regs, size_t count)
 {
-	u8 tx[2 + IMX766_BURST_CHUNK];
 	size_t i = 0;
 	int ret;
 
 	while (i < count) {
 		u16 start = regs[i].addr;
-		size_t chunk = 0;
+		size_t chunk = 1;
 
-		tx[0] = start >> 8;
-		tx[1] = start & 0xff;
 		while (i + chunk < count && chunk < IMX766_BURST_CHUNK &&
-		       regs[i + chunk].addr == start + chunk) {
-			tx[2 + chunk] = regs[i + chunk].val;
+		       regs[i + chunk].addr == start + chunk)
 			chunk++;
+		if (chunk >= IMX766_BURST_MIN_LEN) {
+			ret = imx766_write_burst(sensor, &regs[i], chunk);
+			if (ret)
+				return ret;
+			i += chunk;
+		} else {
+			size_t batch = chunk;
+
+			while (i + batch < count && batch < IMX766_I2C_BATCH_MAX) {
+				u16 next_start = regs[i + batch].addr;
+				size_t run = 1;
+
+				while (i + batch + run < count && run < IMX766_BURST_MIN_LEN &&
+				       regs[i + batch + run].addr == next_start + run)
+					run++;
+				if (run >= IMX766_BURST_MIN_LEN)
+					break;
+				if (batch + run > IMX766_I2C_BATCH_MAX)
+					break;
+				batch += run;
+			}
+			ret = imx766_write_batch(sensor, &regs[i], batch);
+			if (ret)
+				return ret;
+			i += batch;
 		}
-		ret = i2c_master_send(sensor->client, tx, 2 + chunk);
-		if (ret != (int)(2 + chunk))
-			return ret < 0 ? ret : -EIO;
-		i += chunk;
 	}
 	return 0;
 }
@@ -1626,6 +1692,8 @@ static int imx766_probe(struct i2c_client *client)
 		goto err_entity;
 
 	imx766_resolve_consumers(sensor);
+	(void)mtk_i2c_set_slow_target(client->adapter->nr, client->addr,
+				      IMX766_BUS_HZ);
 
 	ret = imx766_power_on(&client->dev);
 	if (ret)
@@ -1637,8 +1705,6 @@ static int imx766_probe(struct i2c_client *client)
 		goto err_subdev;
 	}
 
-	(void)imx766_load_eeprom_cache_locked(sensor);
-	imx766_load_qsc_nvmem(sensor);
 	ret = sysfs_create_group(&client->dev.kobj, &imx766_attr_group);
 	if (ret) {
 		imx766_power_off(&client->dev);
@@ -1670,6 +1736,7 @@ err_pm:
 		imx766_power_off(&client->dev);
 	pm_runtime_set_suspended(&client->dev);
 err_subdev:
+	mtk_i2c_set_slow_target(client->adapter->nr, client->addr, 0);
 	imx766_release_consumers(sensor);
 	v4l2_subdev_cleanup(&sensor->sd);
 err_entity:
@@ -1691,6 +1758,7 @@ static void imx766_remove(struct i2c_client *client)
 	if (!pm_runtime_status_suspended(&client->dev))
 		imx766_power_off(&client->dev);
 	pm_runtime_set_suspended(&client->dev);
+	mtk_i2c_set_slow_target(client->adapter->nr, client->addr, 0);
 	imx766_release_consumers(sensor);
 	v4l2_subdev_cleanup(&sensor->sd);
 	media_entity_cleanup(&sensor->sd.entity);
@@ -1732,6 +1800,7 @@ static struct i2c_driver mindone_imx766_driver = {
 		.name = "mindone-imx766",
 		.of_match_table = imx766_of_match,
 		.pm = &imx766_pm_ops,
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 	.probe = imx766_probe,
 	.remove = imx766_remove,

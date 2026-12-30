@@ -25,6 +25,7 @@
 #include <media/v4l2-ioctl.h>
 #include <media/videobuf2-dma-contig.h>
 #include <media/videobuf2-v4l2.h>
+#include <mtk-interconnect.h>
 
 #include "mindone_cam_v4l2.h"
 
@@ -91,6 +92,8 @@ struct mtk_isp6s_v4l2 {
 	struct device *pd_cama;
 	struct device *larb13_dev;
 	struct device *larb16_dev;
+	struct icc_path *camsv_bw;
+	struct icc_path *cama_bw;
 	bool multi_pd;
 	struct media_device mdev;
 	struct v4l2_device v4l2_dev;
@@ -104,6 +107,7 @@ struct mtk_isp6s_v4l2 {
 	int num_cama_clks;
 	struct mutex stream_lock;
 	unsigned long active_nodes;
+	unsigned long seninf_stream_nodes;
 	spinlock_t sync_lock;
 	struct mindone_frame_sync last_sync;
 	struct isp6s_video_node raw_node;
@@ -148,6 +152,33 @@ static inline bool isp6s_node_is_meta(const struct isp6s_video_node *node)
 static inline bool isp6s_node_is_raw(const struct isp6s_video_node *node)
 {
 	return node->kind == ISP6S_NODE_CAMSV_RAW || node->kind == ISP6S_NODE_CAMA_RAW;
+}
+
+static void isp6s_update_bw_locked(struct mtk_isp6s_v4l2 *isp)
+{
+	u32 camsv_avg = 0;
+	u32 camsv_peak = 0;
+	u32 cama_avg = 0;
+	u32 cama_peak = 0;
+
+	if (isp->active_nodes & BIT(ISP6S_NODE_CAMSV_RAW))
+		camsv_avg += (u32)div_u64((u64)isp->raw_node.sizeimage * 30ULL, 1000ULL);
+	if (isp->active_nodes & BIT(ISP6S_NODE_CAMSV_PDAF))
+		camsv_avg += (u32)div_u64((u64)isp->pdaf_node.sizeimage * 30ULL, 1000ULL);
+	if (camsv_avg)
+		camsv_peak = camsv_avg + (camsv_avg / 3U);
+
+	if (isp->active_nodes & BIT(ISP6S_NODE_CAMA_RAW)) {
+		cama_avg = (u32)div_u64((u64)isp->cama_node.sizeimage * 15ULL, 1000ULL);
+		cama_peak = cama_avg + (cama_avg / 3U);
+	}
+
+	if (isp->camsv_bw)
+		mtk_icc_set_bw(isp->camsv_bw, kBps_to_icc(camsv_avg),
+			       kBps_to_icc(camsv_peak));
+	if (isp->cama_bw)
+		mtk_icc_set_bw(isp->cama_bw, kBps_to_icc(cama_avg),
+			       kBps_to_icc(cama_peak));
 }
 
 static int isp6s_power_get(struct mtk_isp6s_v4l2 *isp, bool need_cama)
@@ -765,6 +796,7 @@ static int isp6s_start_streaming(struct vb2_queue *vq, unsigned int count)
 		goto err_bufs;
 	}
 	isp->active_nodes |= node_bit;
+	isp6s_update_bw_locked(isp);
 	mutex_unlock(&isp->stream_lock);
 
 	ret = isp6s_power_get(isp, is_cama);
@@ -781,9 +813,12 @@ static int isp6s_start_streaming(struct vb2_queue *vq, unsigned int count)
 	mutex_lock(&isp->stream_lock);
 	ret = isp6s_route_seninf_locked(node, true);
 	if (!ret && isp->seninf_sd) {
-		ret = v4l2_subdev_call(isp->seninf_sd, video, s_stream, 1);
+		if (!isp->seninf_stream_nodes)
+			ret = v4l2_subdev_call(isp->seninf_sd, video, s_stream, 1);
 		if (ret)
 			isp6s_route_seninf_locked(node, false);
+		else
+			isp->seninf_stream_nodes |= node_bit;
 	}
 	mutex_unlock(&isp->stream_lock);
 	if (ret)
@@ -800,6 +835,7 @@ err_hw:
 err_claim:
 	mutex_lock(&isp->stream_lock);
 	isp->active_nodes &= ~node_bit;
+	isp6s_update_bw_locked(isp);
 	mutex_unlock(&isp->stream_lock);
 err_bufs:
 	isp6s_return_buffers(node, VB2_BUF_STATE_QUEUED);
@@ -812,6 +848,8 @@ static void isp6s_stop_streaming(struct vb2_queue *vq)
 	struct mtk_isp6s_v4l2 *isp = node->isp;
 	bool is_cama = isp6s_node_is_cama(node);
 
+	unsigned long node_bit = BIT(node->kind);
+
 	WRITE_ONCE(node->streaming, false);
 	WRITE_ONCE(node->stream_gen, node->stream_gen + 1U);
 	cancel_work(&node->recovery_work);
@@ -819,7 +857,13 @@ static void isp6s_stop_streaming(struct vb2_queue *vq)
 	mutex_lock(&isp->stream_lock);
 	if (isp->seninf_sd) {
 		isp6s_route_seninf_locked(node, false);
-		v4l2_subdev_call(isp->seninf_sd, video, s_stream, 0);
+		if (isp->seninf_stream_nodes & node_bit) {
+			isp->seninf_stream_nodes &= ~node_bit;
+			if (!isp->seninf_stream_nodes)
+				v4l2_subdev_call(isp->seninf_sd, video, s_stream, 0);
+		}
+	} else {
+		isp->seninf_stream_nodes &= ~node_bit;
 	}
 	mutex_unlock(&isp->stream_lock);
 
@@ -828,7 +872,8 @@ static void isp6s_stop_streaming(struct vb2_queue *vq)
 	isp6s_power_put(isp, is_cama);
 
 	mutex_lock(&isp->stream_lock);
-	isp->active_nodes &= ~BIT(node->kind);
+	isp->active_nodes &= ~node_bit;
+	isp6s_update_bw_locked(isp);
 	mutex_unlock(&isp->stream_lock);
 }
 
@@ -1062,6 +1107,7 @@ static int isp6s_register_node(struct mtk_isp6s_v4l2 *isp, struct isp6s_video_no
 
 	q->type = is_meta ? V4L2_BUF_TYPE_META_CAPTURE : V4L2_BUF_TYPE_VIDEO_CAPTURE;
 	q->io_modes = VB2_MMAP | VB2_DMABUF;
+	q->allow_cache_hints = 1;
 	q->drv_priv = node;
 	q->buf_struct_size = sizeof(struct isp6s_buffer);
 	q->ops = &isp6s_vb2_ops;
@@ -1186,8 +1232,10 @@ static void isp6s_async_unbind(struct v4l2_async_notifier *notifier,
 	bool sync_irqs = false;
 
 	mutex_lock(&isp->stream_lock);
-	if (isp->seninf_sd == sd)
+	if (isp->seninf_sd == sd) {
 		isp->seninf_sd = NULL;
+		isp->seninf_stream_nodes = 0;
+	}
 	mutex_unlock(&isp->stream_lock);
 
 	spin_lock_irqsave(&isp->sync_lock, flags);
@@ -1455,6 +1503,21 @@ static int mtk_isp6s_v4l2_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	isp->camsv_bw = of_mtk_icc_get(&pdev->dev, "camsv-imgo-bw");
+	if (IS_ERR(isp->camsv_bw)) {
+		ret = PTR_ERR(isp->camsv_bw);
+		isp->camsv_bw = NULL;
+		if (ret == -EPROBE_DEFER)
+			goto err_larbs;
+	}
+	isp->cama_bw = of_mtk_icc_get(&pdev->dev, "cama-imgo-bw");
+	if (IS_ERR(isp->cama_bw)) {
+		ret = PTR_ERR(isp->cama_bw);
+		isp->cama_bw = NULL;
+		if (ret == -EPROBE_DEFER)
+			goto err_larbs;
+	}
+
 	ret = isp6s_attach_power_domains(isp);
 	if (ret)
 		goto err_larbs;
@@ -1539,6 +1602,14 @@ err_mdev:
 	media_device_cleanup(&isp->mdev);
 	isp6s_detach_power_domains(isp);
 err_larbs:
+	if (isp->cama_bw) {
+		mtk_icc_set_bw(isp->cama_bw, 0, 0);
+		mtk_icc_put(isp->cama_bw);
+	}
+	if (isp->camsv_bw) {
+		mtk_icc_set_bw(isp->camsv_bw, 0, 0);
+		mtk_icc_put(isp->camsv_bw);
+	}
 	isp6s_put_larbs(isp);
 	return ret;
 }
@@ -1557,6 +1628,14 @@ static void mtk_isp6s_v4l2_remove(struct platform_device *pdev)
 	v4l2_device_unregister(&isp->v4l2_dev);
 	media_device_cleanup(&isp->mdev);
 	isp6s_detach_power_domains(isp);
+	if (isp->cama_bw) {
+		mtk_icc_set_bw(isp->cama_bw, 0, 0);
+		mtk_icc_put(isp->cama_bw);
+	}
+	if (isp->camsv_bw) {
+		mtk_icc_set_bw(isp->camsv_bw, 0, 0);
+		mtk_icc_put(isp->camsv_bw);
+	}
 	isp6s_put_larbs(isp);
 }
 

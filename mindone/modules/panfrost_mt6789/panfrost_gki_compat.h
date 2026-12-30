@@ -15,6 +15,9 @@ struct drm_gem_shmem_object;
 int panfrost_compat_gem_objects_lookup(struct drm_file *filp,
 				       void __user *bo_handles, int count,
 				       struct drm_gem_object ***objs_out);
+int panfrost_compat_gem_objects_lookup_into(struct drm_file *filp,
+					    void __user *bo_handles, int count,
+					    struct drm_gem_object **objs);
 signed long panfrost_compat_timeout_abs_to_jiffies(int64_t timeout_nsec);
 int panfrost_compat_gem_shmem_madvise_locked(struct drm_gem_shmem_object *shmem,
 					     int madv);

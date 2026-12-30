@@ -863,6 +863,8 @@ struct mtk_drm_crtc {
 	struct drm_file *hwvsync_owner;
 	bool event_has_vblank_ref;
 	wait_queue_head_t event_wq;
+	bool std_kms_vblank_defer;
+	ktime_t std_kms_vblank_handled_time;
 };
 
 struct mtk_crtc_state {
@@ -904,6 +906,9 @@ struct mtk_cmdq_cb_data {
 	unsigned int hrt_idx;
 	struct drm_framebuffer *wb_fb;
 	unsigned int wb_fence_idx;
+	bool standard_kms;
+	bool frame_trigger;
+	bool wb_enable;
 };
 
 extern unsigned int disp_spr_bypass;
@@ -1027,6 +1032,8 @@ bool mtk_crtc_state_has_hwc_metadata(struct drm_crtc *crtc,
 				     struct drm_crtc_state *crtc_state);
 void mtk_crtc_drop_hwc_lyeblobs_locked(struct drm_crtc *crtc);
 void mtk_drm_crtc_wait_event_drain(struct drm_crtc *crtc);
+void mtk_drm_crtc_flush_pending_event(struct drm_crtc *crtc,
+				      struct drm_crtc_state *crtc_state);
 void mtk_drm_crtc_mode_check(struct drm_crtc *crtc,
 	struct drm_crtc_state *old_state, struct drm_crtc_state *new_state);
 struct drm_display_mode *mtk_drm_crtc_avail_disp_mode(struct drm_crtc *crtc,

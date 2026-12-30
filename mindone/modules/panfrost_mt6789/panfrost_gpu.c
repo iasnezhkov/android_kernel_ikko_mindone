@@ -229,7 +229,7 @@ static const struct panfrost_model gpu_models[] = {
 		GPU_REV(g57, 0, 0)),
 
 	GPU_MODEL(g57, 0x9003,
-		GPU_REV(g57, 0, 0)),
+		GPU_REV(g57, 0, 0), GPU_REV(g57, 0, 1)),
 
 	GPU_MODEL(g57, 0x9093,
 		GPU_REV(g57, 0, 0), GPU_REV(g57, 0, 1)),
@@ -371,24 +371,28 @@ static int panfrost_gpu_init_features(struct panfrost_device *pfdev)
 
 void panfrost_cycle_counter_get(struct panfrost_device *pfdev)
 {
+	unsigned long flags;
+
 	if (atomic_inc_not_zero(&pfdev->cycle_counter.use_count))
 		return;
 
-	spin_lock(&pfdev->cycle_counter.lock);
+	spin_lock_irqsave(&pfdev->cycle_counter.lock, flags);
 	if (atomic_inc_return(&pfdev->cycle_counter.use_count) == 1)
 		gpu_write(pfdev, GPU_CMD, GPU_CMD_CYCLE_COUNT_START);
-	spin_unlock(&pfdev->cycle_counter.lock);
+	spin_unlock_irqrestore(&pfdev->cycle_counter.lock, flags);
 }
 
 void panfrost_cycle_counter_put(struct panfrost_device *pfdev)
 {
+	unsigned long flags;
+
 	if (atomic_add_unless(&pfdev->cycle_counter.use_count, -1, 1))
 		return;
 
-	spin_lock(&pfdev->cycle_counter.lock);
+	spin_lock_irqsave(&pfdev->cycle_counter.lock, flags);
 	if (atomic_dec_return(&pfdev->cycle_counter.use_count) == 0)
 		gpu_write(pfdev, GPU_CMD, GPU_CMD_CYCLE_COUNT_STOP);
-	spin_unlock(&pfdev->cycle_counter.lock);
+	spin_unlock_irqrestore(&pfdev->cycle_counter.lock, flags);
 }
 
 unsigned long long panfrost_cycle_counter_read(struct panfrost_device *pfdev)
@@ -546,7 +550,7 @@ u32 panfrost_gpu_get_latest_flush_id(struct panfrost_device *pfdev)
 
 	if (panfrost_has_hw_feature(pfdev, HW_FEATURE_FLUSH_REDUCTION)) {
 
-		if (pm_runtime_get_if_in_use(pfdev->dev)) {
+		if (pm_runtime_get_if_in_use(pfdev->dev) > 0) {
 			flush_id = gpu_read(pfdev, GPU_LATEST_FLUSH_ID);
 			pm_runtime_mark_last_busy(pfdev->dev);
 			pm_runtime_put_autosuspend(pfdev->dev);

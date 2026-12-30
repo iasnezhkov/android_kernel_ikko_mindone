@@ -22,6 +22,8 @@ static struct {
 	u8 eeprom_mem[8192];
 	struct imx_i2c_op i2c_log[8192];
 	int i2c_log_n;
+	int i2c_batch_transfers;
+	int i2c_max_batch;
 	int i2c_fail_addr;
 	int i2c_fail_rc;
 	struct imx_pwr_ev pwr_log[64];
@@ -66,6 +68,10 @@ static void isim_reset(void)
 	memset(&isim, 0, sizeof(isim));
 	stub_mono_ns = 1000000000ULL;
 	stub_boot_ns = 90000000000ULL;
+	stub_slow_target_nr = -1;
+	stub_slow_target_addr = 0;
+	stub_slow_target_hz = 0;
+	stub_slow_target_calls = 0;
 	isim.sensor_regs[0x0016] = 0x07;
 	isim.sensor_regs[0x0017] = 0x66;
 	isim.sensor_regs[0x013a] = 0x2a;
@@ -119,6 +125,31 @@ static int i2c_transfer(struct i2c_adapter *adap, struct i2c_msg *msgs, int num)
 	size_t i;
 
 	(void)adap;
+	assert(num >= 1);
+	if (!(msgs[0].flags & I2C_M_RD) && (num == 1 || !(msgs[1].flags & I2C_M_RD))) {
+		int m;
+
+		if (num > 1) {
+			isim.i2c_batch_transfers++;
+			if (num > isim.i2c_max_batch)
+				isim.i2c_max_batch = num;
+		}
+		for (m = 0; m < num; m++) {
+			assert(!(msgs[m].flags & I2C_M_RD));
+			assert(msgs[m].len >= 3);
+			if (isim.i2c_fail_rc && (isim.i2c_fail_addr == 0 || isim.i2c_fail_addr == msgs[m].addr))
+				return isim.i2c_fail_rc;
+			off = ((u16)msgs[m].buf[0] << 8) | msgs[m].buf[1];
+			for (i = 0; i < (size_t)(msgs[m].len - 2); i++) {
+				u16 r = (u16)(off + i);
+
+				isim.sensor_regs[r] = msgs[m].buf[2 + i];
+				if (isim.i2c_log_n < 8192)
+					isim.i2c_log[isim.i2c_log_n++] = (struct imx_i2c_op){ 0, msgs[m].addr, r, msgs[m].buf[2 + i], (size_t)(msgs[m].len - 2) };
+			}
+		}
+		return num;
+	}
 	assert(num == 2 && msgs[0].len == 2 && (msgs[1].flags & I2C_M_RD));
 	addr = msgs[0].addr;
 	if (isim.i2c_fail_rc && (isim.i2c_fail_addr == 0 || isim.i2c_fail_addr == addr))
@@ -729,8 +760,17 @@ static void case_power_symmetry_and_ois(void)
 	stub_free_devm();
 
 	sensor = setup_sensor(&adap, &client);
+	assert(stub_slow_target_calls == 1);
+	assert(stub_slow_target_addr == client.addr);
+	assert(stub_slow_target_hz == 1000000);
+	assert(!sensor->eeprom_attempted);
+	assert(!sensor->qsc_attempted);
 	isim.i2c_log_n = 0;
+	isim.i2c_batch_transfers = 0;
+	isim.i2c_max_batch = 0;
 	assert(imx766_s_stream(&sensor->sd, 1) == 0);
+	assert(isim.i2c_batch_transfers > 0);
+	assert(isim.i2c_max_batch <= IMX766_I2C_BATCH_MAX);
 	assert(sensor->cold_boot_count == 1 && sensor->warm_reopen_count == 0);
 	assert(sensor->hw_initialized);
 	assert(imx766_suspend(&client.dev) == -EBUSY);
@@ -764,6 +804,7 @@ static void case_power_symmetry_and_ois(void)
 
 	client.dev.pm_active = 0;
 	imx766_remove(&client);
+	assert(stub_slow_target_hz == 0);
 	stub_free_devm();
 }
 

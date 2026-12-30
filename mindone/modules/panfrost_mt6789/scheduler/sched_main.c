@@ -227,6 +227,7 @@ static void drm_sched_job_done(struct drm_sched_job *s_job, int result)
 	dma_fence_get(&s_fence->finished);
 	drm_sched_fence_finished(s_fence, result);
 	dma_fence_put(&s_fence->finished);
+	drm_sched_run_job_queue(sched);
 	drm_sched_run_free_queue(sched);
 }
 

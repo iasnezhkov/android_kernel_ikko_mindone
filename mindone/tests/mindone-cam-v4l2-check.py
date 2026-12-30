@@ -163,6 +163,16 @@ def check_static_invariants(sources, mindone):
         errors.append('mindone_imx766.c IMX766_REG_TEMP_VAL must be 0x013a')
     if 'imx766_ois_power(sensor, true);' not in imx or 'imx766_ois_power(sensor, false);' not in imx:
         errors.append('mindone_imx766.c missing OIS power-on/off hook')
+    if 'IMX766_BUS_HZ\t\t\t1000000U' not in imx and not re.search(r'#define\s+IMX766_BUS_HZ\s+1000000', imx):
+        errors.append('mindone_imx766.c missing 1 MHz IMX766_BUS_HZ definition')
+    if 'mtk_i2c_set_slow_target(client->adapter->nr, client->addr,' not in imx or 'IMX766_BUS_HZ)' not in imx:
+        errors.append('mindone_imx766.c missing 1 MHz slow_target speed override')
+    if 'mtk_i2c_set_slow_target(client->adapter->nr, client->addr, 0)' not in imx:
+        errors.append('mindone_imx766.c missing slow_target cleanup on error/remove')
+    if '.probe_type = PROBE_PREFER_ASYNCHRONOUS,' not in imx:
+        errors.append('mindone_imx766.c missing PROBE_PREFER_ASYNCHRONOUS')
+    if 'struct i2c_msg i2c_msgs[IMX766_I2C_BATCH_MAX];' not in imx:
+        errors.append('mindone_imx766.c must keep i2c_msgs on sensor struct, not stack')
 
     flash = sources['mindone_flash_gpio.c']
     if 'devm_led_classdev_flash_register' in flash:
@@ -177,6 +187,12 @@ def check_static_invariants(sources, mindone):
         errors.append('mtk_isp6s_v4l2.c must set 34-bit DMA mask for BANK_SEL=2')
     if 'ktime_get_boottime_ns()' not in isp:
         errors.append('mtk_isp6s_v4l2.c must record CLOCK_BOOTTIME frame_sync timestamps')
+    if 'q->allow_cache_hints = 1;' not in isp:
+        errors.append('mtk_isp6s_v4l2.c must enable vb2 cache hints for non-coherent cached MMAP')
+    if isp.count('if (ret == -EPROBE_DEFER)') < 2:
+        errors.append('mtk_isp6s_v4l2.c must propagate -EPROBE_DEFER from both of_mtk_icc_get() calls')
+    if 'mtk_icc_set_bw(' not in isp:
+        errors.append('mtk_isp6s_v4l2.c missing MMQOS bandwidth voting via mtk_icc_set_bw()')
 
     ois = (mindone / OIS_SRC).read_text(encoding='utf-8')
     if 'SET_RUNTIME_PM_OPS(ois_mindone_runtime_suspend' not in ois:
@@ -502,6 +518,10 @@ MUTANTS = (
     ('isp6s-mono-instead-of-boottime', 'mtk_isp6s_v4l2.c',
      '\t\tnow_boot_ns = ktime_get_boottime_ns();\n',
      '\t\tnow_boot_ns = ktime_get_ns();\n'),
+    ('isp6s-uncounted-seninf-stream', 'mtk_isp6s_v4l2.c',
+     '\t\tif (!isp->seninf_stream_nodes)\n'
+     '\t\t\tret = v4l2_subdev_call(isp->seninf_sd, video, s_stream, 1);\n',
+     '\t\tret = v4l2_subdev_call(isp->seninf_sd, video, s_stream, 1);\n'),
     ('flash-allow-strobe-in-torch', 'mindone_flash_gpio.c',
      'if (flash->mode != V4L2_FLASH_LED_MODE_FLASH) {',
      'if (0) {'),

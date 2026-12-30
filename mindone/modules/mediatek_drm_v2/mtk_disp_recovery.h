@@ -28,6 +28,8 @@ struct mtk_drm_esd_ctx {
 	u32 chk_sta;
 	u32 chk_en;
 	int need_release_eint;
+	unsigned long resume_jiffies;
+	unsigned long last_commit_jiffies;
 };
 
 void mtk_disp_esd_check_switch(struct drm_crtc *crtc, bool enable);

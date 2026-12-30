@@ -45,7 +45,7 @@ ANCHORS = (
      'the LFR opt-in gate'),
     ('lowpower', 'mtk_ddp_comp_io_cmd(comp, handle, DSI_VFP_IDLE_MODE, &vfp_applied);',
      'the video-mode idle entry'),
-    ('lowpower', 'mtk_ddp_comp_io_cmd(comp, handle, DSI_VFP_DEFAULT_MODE, NULL);',
+    ('lowpower', 'mtk_ddp_comp_io_cmd(output_comp, vfp_handle, DSI_VFP_DEFAULT_MODE, NULL);',
      'the video-mode idle exit'),
     ('crtc', 'if (params->dyn_fps.switch_en == 1 && params->dyn_fps.vact_timing_fps != 0) '
              'gs_ctx[idx].vrefresh = params->dyn_fps.vact_timing_fps;',

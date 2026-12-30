@@ -53,9 +53,11 @@ static void panfrost_gem_free_object(struct drm_gem_object *obj)
 	struct panfrost_gem_object *bo = to_panfrost_bo(obj);
 	struct panfrost_device *pfdev = obj->dev->dev_private;
 
-	mutex_lock(&pfdev->shrinker_lock);
-	list_del_init(&bo->base.madv_list);
-	mutex_unlock(&pfdev->shrinker_lock);
+	if (READ_ONCE(bo->base.madv) != PANFROST_MADV_WILLNEED) {
+		mutex_lock(&pfdev->shrinker_lock);
+		list_del_init(&bo->base.madv_list);
+		mutex_unlock(&pfdev->shrinker_lock);
+	}
 
 	WARN_ON_ONCE(!list_empty(&bo->mappings.list));
 

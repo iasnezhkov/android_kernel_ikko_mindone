@@ -1174,7 +1174,8 @@ static void mtk_drm_enable_trig(struct drm_device *drm,
 		    !drm_atomic_crtc_needs_modeset(new_conn_state->crtc->state))
 			continue;
 
-		mtk_crtc_hw_block_ready(new_conn_state->crtc);
+		if (mtk_crtc_is_frame_trigger_mode(new_conn_state->crtc))
+			mtk_crtc_hw_block_ready(new_conn_state->crtc);
 	}
 }
 
@@ -1577,9 +1578,45 @@ static void mtk_atomic_complete(struct mtk_drm_private *private,
 	mtk_atomic_mml(drm, state);
 
 	if (!mtk_atomic_skip_plane_update(private, state)) {
-		drm_atomic_helper_commit_planes(drm, state,
-						DRM_PLANE_COMMIT_ACTIVE_ONLY);
-		drm_atomic_esd_chk_first_enable(drm, state);
+		struct drm_plane *plane;
+		struct drm_plane_state *new_plane_state;
+		struct drm_crtc *crtc;
+		struct drm_crtc_state *new_crtc_state;
+		bool has_plane = false;
+		bool std_kms_wake_only = false;
+		int idx;
+
+		for_each_new_plane_in_state(state, plane, new_plane_state, idx) {
+			has_plane = true;
+			break;
+		}
+		if (!has_plane) {
+			int crtc_cnt = 0;
+
+			std_kms_wake_only = true;
+			for_each_new_crtc_in_state(state, crtc, new_crtc_state, idx) {
+				crtc_cnt++;
+				if (!mtk_crtc_is_standard_kms(crtc) ||
+				    !new_crtc_state->active_changed ||
+				    !new_crtc_state->active ||
+				    new_crtc_state->color_mgmt_changed) {
+					std_kms_wake_only = false;
+					break;
+				}
+			}
+			if (!crtc_cnt)
+				std_kms_wake_only = false;
+		}
+
+		if (std_kms_wake_only) {
+			for_each_new_crtc_in_state(state, crtc, new_crtc_state, idx)
+				mtk_drm_crtc_flush_pending_event(crtc, new_crtc_state);
+			drm_atomic_esd_chk_first_enable(drm, state);
+		} else {
+			drm_atomic_helper_commit_planes(drm, state,
+							DRM_PLANE_COMMIT_ACTIVE_ONLY);
+			drm_atomic_esd_chk_first_enable(drm, state);
+		}
 	}
 
 	mtk_atomic_doze_finish(drm, state);

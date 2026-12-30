@@ -198,9 +198,16 @@ panfrost_lookup_bos(struct drm_device *dev,
 	if (!job->bo_count)
 		return 0;
 
-	ret = drm_gem_objects_lookup(file_priv,
-				     (void __user *)(uintptr_t)args->bo_handles,
-				     job->bo_count, &job->bos);
+	if (job->bo_count <= PANFROST_JOB_INLINE_BOS) {
+		job->bos = job->inline_bos;
+		ret = panfrost_compat_gem_objects_lookup_into(
+			file_priv, (void __user *)(uintptr_t)args->bo_handles,
+			job->bo_count, job->bos);
+	} else {
+		ret = drm_gem_objects_lookup(
+			file_priv, (void __user *)(uintptr_t)args->bo_handles,
+			job->bo_count, &job->bos);
+	}
 	if (ret)
 		return ret;
 
@@ -237,7 +244,8 @@ panfrost_copy_in_sync(struct drm_device *dev,
 		  struct drm_panfrost_submit_v15 *args,
 		  struct panfrost_job *job)
 {
-	u32 *handles;
+	u32 stack_handles[8];
+	u32 *handles = NULL;
 	int ret = 0;
 	int i, in_fence_count;
 
@@ -246,11 +254,15 @@ panfrost_copy_in_sync(struct drm_device *dev,
 	if (!in_fence_count)
 		return 0;
 
-	handles = kvmalloc_array(in_fence_count, sizeof(u32), GFP_KERNEL);
-	if (!handles) {
-		ret = -ENOMEM;
-		DRM_DEBUG("Failed to allocate incoming syncobj handles\n");
-		goto fail;
+	if (in_fence_count <= ARRAY_SIZE(stack_handles)) {
+		handles = stack_handles;
+	} else {
+		handles = kvmalloc_array(in_fence_count, sizeof(u32), GFP_KERNEL);
+		if (!handles) {
+			ret = -ENOMEM;
+			DRM_DEBUG("Failed to allocate incoming syncobj handles\n");
+			goto fail;
+		}
 	}
 
 	if (copy_from_user(handles,
@@ -269,7 +281,8 @@ panfrost_copy_in_sync(struct drm_device *dev,
 	}
 
 fail:
-	kvfree(handles);
+	if (handles != stack_handles)
+		kvfree(handles);
 	return ret;
 }
 
@@ -667,6 +680,7 @@ static int panfrost_ioctl_sync_bo(struct drm_device *ddev, void *data,
 {
 	struct panfrost_device *pfdev = ddev->dev_private;
 	struct drm_panfrost_sync_bo *args = data;
+	struct drm_panfrost_bo_sync_op stack_ops[8];
 	struct drm_panfrost_bo_sync_op *ops;
 	u32 i;
 	int ret = 0;
@@ -680,9 +694,13 @@ static int panfrost_ioctl_sync_bo(struct drm_device *ddev, void *data,
 	if (args->op_count > (SZ_1M / sizeof(*ops)))
 		return -EINVAL;
 
-	ops = kvmalloc_array(args->op_count, sizeof(*ops), GFP_KERNEL);
-	if (!ops)
-		return -ENOMEM;
+	if (args->op_count <= ARRAY_SIZE(stack_ops)) {
+		ops = stack_ops;
+	} else {
+		ops = kvmalloc_array(args->op_count, sizeof(*ops), GFP_KERNEL);
+		if (!ops)
+			return -ENOMEM;
+	}
 
 	if (copy_from_user(ops, u64_to_user_ptr(args->ops),
 			   args->op_count * sizeof(*ops))) {
@@ -697,7 +715,8 @@ static int panfrost_ioctl_sync_bo(struct drm_device *ddev, void *data,
 	}
 
 out_free:
-	kvfree(ops);
+	if (ops != stack_ops)
+		kvfree(ops);
 	return ret;
 }
 
@@ -1095,10 +1114,30 @@ static ssize_t profiling_store(struct device *dev,
 	return len;
 }
 
+static ssize_t busy_time_ns_show(struct device *dev,
+				 struct device_attribute *attr, char *buf)
+{
+	struct panfrost_device *pfdev = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%llu\n", panfrost_devfreq_get_busy_time_ns(pfdev));
+}
+
+static ssize_t gpu_utilization_show(struct device *dev,
+				    struct device_attribute *attr, char *buf)
+{
+	struct panfrost_device *pfdev = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%u\n", READ_ONCE(pfdev->pfdevfreq.last_util));
+}
+
 static DEVICE_ATTR_RW(profiling);
+static DEVICE_ATTR_RO(busy_time_ns);
+static DEVICE_ATTR_RO(gpu_utilization);
 
 static struct attribute *panfrost_attrs[] = {
 	&dev_attr_profiling.attr,
+	&dev_attr_busy_time_ns.attr,
+	&dev_attr_gpu_utilization.attr,
 	NULL,
 };
 

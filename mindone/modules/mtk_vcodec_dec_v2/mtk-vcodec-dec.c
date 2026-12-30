@@ -41,6 +41,13 @@ static unsigned int default_cap_fmt_idx;
 
 #define NUM_SUPPORTED_FRAMESIZE ARRAY_SIZE(mtk_vdec_framesizes)
 #define NUM_FORMATS ARRAY_SIZE(mtk_vdec_formats)
+static bool vdec_dma_buf_is_uncached(struct dma_buf *dbuf)
+{
+	return dbuf && dbuf->exp_name &&
+		(!strcmp(dbuf->exp_name, "mtk_mm-uncached") ||
+		 !strcmp(dbuf->exp_name, "system-uncached"));
+}
+
 static struct vb2_mem_ops vdec_dma_contig_memops;
 static struct vb2_mem_ops vdec_sec_dma_contig_memops;
 
@@ -2361,43 +2368,48 @@ static int vb2ops_vdec_buf_prepare(struct vb2_buffer *vb)
 		!(mtkbuf->flags & NO_CAHCE_CLEAN) &&
 		!(ctx->dec_params.svp_mode)) {
 		if (vb->vb2_queue->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
-			if (vb->planes[0].bytesused > 0) {
-				struct mtk_vcodec_mem src_mem;
+			if (vb->planes[0].bytesused > 0 &&
+				!vdec_dma_buf_is_uncached(vb->planes[0].dbuf)) {
+				struct vb2_dc_buf *dc_buf = vb->planes[0].mem_priv;
 
-				mtk_v4l2_debug(4, "[%d] Cache sync+", ctx->id);
-
-				buf_att = dma_buf_attach(vb->planes[0].dbuf,
-					&ctx->dev->plat_dev->dev);
-
-				sgt = dma_buf_map_attachment_unlocked(buf_att, DMA_TO_DEVICE);
-				if (IS_ERR_OR_NULL(sgt)) {
-					mtk_v4l2_err("dma_buf_map_attachment fail %ld.\n", PTR_ERR(sgt));
+				if (dc_buf && dc_buf->dma_sgt && dc_buf->dev) {
+					mtk_dma_sync_sg_range(dc_buf->dma_sgt,
+						dc_buf->dev,
+						vb->planes[0].bytesused,
+						DMA_TO_DEVICE);
+				} else {
+					buf_att = dma_buf_attach(vb->planes[0].dbuf,
+						&ctx->dev->plat_dev->dev);
+					buf_att->dma_map_attrs |= DMA_ATTR_SKIP_CPU_SYNC;
+					sgt = dma_buf_map_attachment_unlocked(buf_att, DMA_TO_DEVICE);
+					if (IS_ERR_OR_NULL(sgt)) {
+						mtk_v4l2_err("dma_buf_map_attachment fail %ld.\n", PTR_ERR(sgt));
+						dma_buf_detach(vb->planes[0].dbuf, buf_att);
+						return -EINVAL;
+					}
+					mtk_dma_sync_sg_range(sgt, &ctx->dev->plat_dev->dev,
+						vb->planes[0].bytesused, DMA_TO_DEVICE);
+					dma_buf_unmap_attachment_unlocked(buf_att, sgt, DMA_TO_DEVICE);
 					dma_buf_detach(vb->planes[0].dbuf, buf_att);
-					return -EINVAL;
 				}
-				mtk_dma_sync_sg_range(sgt, &ctx->dev->plat_dev->dev,
-					vb->planes[0].bytesused, DMA_TO_DEVICE);
-				dma_buf_unmap_attachment_unlocked(buf_att, sgt, DMA_TO_DEVICE);
-
-				src_mem.dma_addr = vb2_dma_contig_plane_dma_addr(vb, 0);
-				src_mem.size = (size_t)vb->planes[0].bytesused;
-				dma_buf_detach(vb->planes[0].dbuf, buf_att);
-
-				mtk_v4l2_debug(4,
-				   "[%d] Cache sync- TD for %lx sz=%d dev %p",
-				   ctx->id,
-				   (unsigned long)src_mem.dma_addr,
-				   (unsigned int)src_mem.size,
-				   &ctx->dev->plat_dev->dev);
 			}
 		} else {
 			for (plane = 0; plane < vb->num_planes; plane++) {
-				struct vdec_fb dst_mem;
+				struct vb2_dc_buf *dc_buf;
 
-				mtk_v4l2_debug(4, "[%d] Cache sync+", ctx->id);
-
+				if (vdec_dma_buf_is_uncached(vb->planes[plane].dbuf))
+					continue;
+				dc_buf = vb->planes[plane].mem_priv;
+				if (dc_buf && dc_buf->dma_sgt && dc_buf->dev) {
+					dma_sync_sg_for_device(dc_buf->dev,
+						dc_buf->dma_sgt->sgl,
+						dc_buf->dma_sgt->orig_nents,
+						DMA_TO_DEVICE);
+					continue;
+				}
 				buf_att = dma_buf_attach(vb->planes[plane].dbuf,
 					&ctx->dev->plat_dev->dev);
+				buf_att->dma_map_attrs |= DMA_ATTR_SKIP_CPU_SYNC;
 				sgt = dma_buf_map_attachment_unlocked(buf_att,
 					DMA_TO_DEVICE);
 				if (IS_ERR_OR_NULL(sgt)) {
@@ -2419,20 +2431,7 @@ static int vb2ops_vdec_buf_prepare(struct vb2_buffer *vb)
 					DMA_TO_DEVICE);
 				dma_buf_unmap_attachment_unlocked(buf_att,
 					sgt, DMA_TO_DEVICE);
-
-				dst_mem.fb_base[plane].dma_addr =
-					vb2_dma_contig_plane_dma_addr(vb,
-					plane);
-				dst_mem.fb_base[plane].size =
-					ctx->picinfo.fb_sz[plane];
 				dma_buf_detach(vb->planes[plane].dbuf, buf_att);
-
-				mtk_v4l2_debug(4,
-				 "[%d] Cache sync- TD for %lx sz=%d dev %p",
-				 ctx->id,
-				 (unsigned long)dst_mem.fb_base[plane].dma_addr,
-				 (unsigned int)dst_mem.fb_base[plane].size,
-				 &ctx->dev->plat_dev->dev);
 			}
 		}
 	}
@@ -2767,14 +2766,23 @@ static void vb2ops_vdec_buf_finish(struct vb2_buffer *vb)
 		!(mtkbuf->flags & NO_CAHCE_INVALIDATE) &&
 		!(ctx->dec_params.svp_mode)) {
 		for (plane = 0; plane < buf->frame_buffer.num_planes; plane++) {
-			struct vdec_fb dst_mem;
+			struct vb2_dc_buf *dc_buf;
 			struct dma_buf_attachment *buf_att;
 			struct sg_table *sgt;
 
-			mtk_v4l2_debug(4, "[%d] Cache sync+", ctx->id);
-
+			if (vdec_dma_buf_is_uncached(vb->planes[plane].dbuf))
+				continue;
+			dc_buf = vb->planes[plane].mem_priv;
+			if (dc_buf && dc_buf->dma_sgt && dc_buf->dev) {
+				dma_sync_sg_for_cpu(dc_buf->dev,
+					dc_buf->dma_sgt->sgl,
+					dc_buf->dma_sgt->orig_nents,
+					DMA_FROM_DEVICE);
+				continue;
+			}
 			buf_att = dma_buf_attach(vb->planes[plane].dbuf,
 				&ctx->dev->plat_dev->dev);
+			buf_att->dma_map_attrs |= DMA_ATTR_SKIP_CPU_SYNC;
 			sgt = dma_buf_map_attachment_unlocked(buf_att, DMA_FROM_DEVICE);
 			if (IS_ERR_OR_NULL(sgt)) {
 				mtk_v4l2_err("dma_buf_map_attachment fail %ld.\n", PTR_ERR(sgt));
@@ -2784,19 +2792,7 @@ static void vb2ops_vdec_buf_finish(struct vb2_buffer *vb)
 			dma_sync_sg_for_cpu(&ctx->dev->plat_dev->dev, sgt->sgl,
 				sgt->orig_nents, DMA_FROM_DEVICE);
 			dma_buf_unmap_attachment_unlocked(buf_att, sgt, DMA_FROM_DEVICE);
-
-			dst_mem.fb_base[plane].dma_addr =
-				vb2_dma_contig_plane_dma_addr(vb, plane);
-			dst_mem.fb_base[plane].size = ctx->picinfo.fb_sz[plane];
 			dma_buf_detach(vb->planes[plane].dbuf, buf_att);
-
-			mtk_v4l2_debug(4,
-				"[%d] Cache sync- FD for %lx sz=%d dev %p pfb %p",
-				ctx->id,
-				(unsigned long)dst_mem.fb_base[plane].dma_addr,
-				(unsigned int)dst_mem.fb_base[plane].size,
-				&ctx->dev->plat_dev->dev,
-				&buf->frame_buffer);
 		}
 	}
 }

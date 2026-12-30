@@ -1041,4 +1041,30 @@ static inline void v4l2_async_nf_cleanup(struct v4l2_async_notifier *nf) { nf->c
 static inline int v4l2_async_register_subdev(struct v4l2_subdev *sd) { sd->registered = 1; return 0; }
 static inline void v4l2_async_unregister_subdev(struct v4l2_subdev *sd) { sd->registered = 0; }
 
+struct icc_path { int dummy; };
+#define kBps_to_icc(x) (x)
+static inline struct icc_path *of_mtk_icc_get(struct device *dev, const char *name)
+{
+	(void)dev; (void)name;
+	return NULL;
+}
+static inline int mtk_icc_set_bw(struct icc_path *path, u32 avg_bw, u32 peak_bw)
+{
+	(void)path; (void)avg_bw; (void)peak_bw;
+	return 0;
+}
+static inline void mtk_icc_put(struct icc_path *path) { (void)path; }
+static int stub_slow_target_nr;
+static u16 stub_slow_target_addr;
+static unsigned int stub_slow_target_hz;
+static int stub_slow_target_calls;
+static inline int mtk_i2c_set_slow_target(int nr, u16 addr, unsigned int hz)
+{
+	stub_slow_target_nr = nr;
+	stub_slow_target_addr = addr;
+	stub_slow_target_hz = hz;
+	stub_slow_target_calls++;
+	return 0;
+}
+
 #endif

@@ -55,13 +55,42 @@ static int panfrost_compat_objects_lookup(struct drm_file *filp, u32 *handle,
 	return ret;
 }
 
+int panfrost_compat_gem_objects_lookup_into(struct drm_file *filp,
+					    void __user *bo_handles, int count,
+					    struct drm_gem_object **objs)
+{
+	u32 stack_handles[32];
+	u32 *handles;
+	int ret;
+
+	if (!count)
+		return 0;
+
+	if (count <= ARRAY_SIZE(stack_handles)) {
+		handles = stack_handles;
+	} else {
+		handles = kvmalloc_array(count, sizeof(u32), GFP_KERNEL);
+		if (!handles)
+			return -ENOMEM;
+	}
+
+	if (copy_from_user(handles, bo_handles, count * sizeof(u32))) {
+		ret = -EFAULT;
+		goto out;
+	}
+
+	ret = panfrost_compat_objects_lookup(filp, handles, count, objs);
+out:
+	if (handles != stack_handles)
+		kvfree(handles);
+	return ret;
+}
+
 int panfrost_compat_gem_objects_lookup(struct drm_file *filp,
 				       void __user *bo_handles, int count,
 				       struct drm_gem_object ***objs_out)
 {
 	struct drm_gem_object **objs;
-	u32 *handles;
-	int ret;
 
 	if (!count)
 		return 0;
@@ -73,21 +102,8 @@ int panfrost_compat_gem_objects_lookup(struct drm_file *filp,
 
 	*objs_out = objs;
 
-	handles = kvmalloc_array(count, sizeof(u32), GFP_KERNEL);
-	if (!handles) {
-		ret = -ENOMEM;
-		goto out;
-	}
-
-	if (copy_from_user(handles, bo_handles, count * sizeof(u32))) {
-		ret = -EFAULT;
-		goto out;
-	}
-
-	ret = panfrost_compat_objects_lookup(filp, handles, count, objs);
-out:
-	kvfree(handles);
-	return ret;
+	return panfrost_compat_gem_objects_lookup_into(filp, bo_handles,
+						       count, objs);
 }
 
 signed long panfrost_compat_timeout_abs_to_jiffies(int64_t timeout_nsec)

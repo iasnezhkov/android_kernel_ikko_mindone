@@ -228,6 +228,7 @@ static int mtk_vcodec_dec_suspend(struct device *pDev)
 		up(&dev->dec_sem[i]);
 	}
 
+	mtk_vcodec_dec_flush_larb_hold(dev);
 	mtk_v4l2_debug(1, "done");
 	return 0;
 }
@@ -241,19 +242,19 @@ static int mtk_vcodec_dec_resume(struct device *pDev)
 static int mtk_vcodec_dec_suspend_notifier(struct notifier_block *nb,
 					unsigned long action, void *data)
 {
+	struct mtk_vcodec_dev *dev =
+		container_of(nb, struct mtk_vcodec_dev, pm_notifier);
 #if !IS_ENABLED(CONFIG_MTK_TINYSYS_VCP_SUPPORT)
 	int wait_cnt = 0;
 	int val = 0;
 	int i;
-	struct mtk_vcodec_dev *dev =
-		container_of(nb, struct mtk_vcodec_dev, pm_notifier);
 #endif
 
 	mtk_v4l2_debug(1, "action = %ld", action);
 	switch (action) {
 	case PM_SUSPEND_PREPARE:
+		WRITE_ONCE(dev->is_codec_suspending, 1);
 #if !IS_ENABLED(CONFIG_MTK_TINYSYS_VCP_SUPPORT)
-		dev->is_codec_suspending = 1;
 		for (i = 0; i < MTK_VDEC_HW_NUM; i++) {
 			val = down_trylock(&dev->dec_sem[i]);
 			while (val == 1) {
@@ -262,6 +263,7 @@ static int mtk_vcodec_dec_suspend_notifier(struct notifier_block *nb,
 
 				if (wait_cnt > 5) {
 					mtk_v4l2_err("waiting fail");
+					mtk_vcodec_dec_flush_larb_hold(dev);
 					return NOTIFY_DONE;
 				}
 				val = down_trylock(&dev->dec_sem[i]);
@@ -269,11 +271,10 @@ static int mtk_vcodec_dec_suspend_notifier(struct notifier_block *nb,
 			up(&dev->dec_sem[i]);
 		}
 #endif
+		mtk_vcodec_dec_flush_larb_hold(dev);
 		return NOTIFY_OK;
 	case PM_POST_SUSPEND:
-#if !IS_ENABLED(CONFIG_MTK_TINYSYS_VCP_SUPPORT)
-		dev->is_codec_suspending = 0;
-#endif
+		WRITE_ONCE(dev->is_codec_suspending, 0);
 		return NOTIFY_OK;
 	default:
 		return NOTIFY_DONE;
@@ -447,7 +448,7 @@ static int mtk_vcodec_dec_probe(struct platform_device *pdev)
 
 	dev->decode_workqueue =
 		alloc_ordered_workqueue(MTK_VCODEC_DEC_NAME,
-			WQ_MEM_RECLAIM | WQ_FREEZABLE);
+			WQ_HIGHPRI | WQ_MEM_RECLAIM | WQ_FREEZABLE);
 	if (!dev->decode_workqueue) {
 		mtk_v4l2_err("Failed to create decode workqueue");
 		ret = -EINVAL;

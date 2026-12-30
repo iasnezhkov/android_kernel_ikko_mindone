@@ -61,7 +61,14 @@ static u64 mair_to_memattr(u64 mair, bool coherent)
 static int wait_ready(struct panfrost_device *pfdev, u32 as_nr)
 {
 	int ret;
-	u32 val;
+	u32 i, val;
+
+	for (i = 0; i < 16U; i++) {
+		if (!(readl_relaxed(pfdev->iomem + AS_STATUS(as_nr)) &
+		      AS_STATUS_AS_ACTIVE))
+			return 0;
+		cpu_relax();
+	}
 
 	ret = readl_relaxed_poll_timeout_atomic(pfdev->iomem + AS_STATUS(as_nr),
 		val, !(val & AS_STATUS_AS_ACTIVE), 1, 100000);

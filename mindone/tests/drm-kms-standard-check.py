@@ -17,10 +17,11 @@ OVL = "mtk_disp_ovl.c"
 LOWPOWER = "mtk_drm_lowpower.c"
 DSI = "mtk_dsi.c"
 PMQOS = "mtk_disp_pmqos.c"
+RECOVERY = "mtk_disp_recovery.c"
 CRTC_H = "mtk_drm_crtc.h"
 DRIVER_H = "mtk_drm_drv.h"
 LOWPOWER_H = "mtk_drm_lowpower.h"
-SOURCES = (DRIVER, PLANE, CRTC, LAYERING, LAYERING_RULE, FB, GEM, OVL, LOWPOWER, DSI, PMQOS)
+SOURCES = (DRIVER, PLANE, CRTC, LAYERING, LAYERING_RULE, FB, GEM, OVL, LOWPOWER, DSI, PMQOS, RECOVERY)
 HEADERS = (CRTC_H, DRIVER_H, LOWPOWER_H)
 
 LYE_GATE = "prop_val[CRTC_PROP_LYE_IDX] == 0"
@@ -56,6 +57,8 @@ HEADER_FIELDS = (
     (CRTC_H, "struct mtk_crtc_state", "bool mode_idx_set;"),
     (CRTC_H, "struct mtk_drm_crtc", "bool event_has_vblank_ref;"),
     (CRTC_H, "struct mtk_drm_crtc", "wait_queue_head_t event_wq;"),
+    (CRTC_H, "struct mtk_drm_crtc", "bool std_kms_vblank_defer;"),
+    (CRTC_H, "struct mtk_drm_crtc", "ktime_t std_kms_vblank_handled_time;"),
     (DRIVER_H, "struct mtk_drm_private", "struct workqueue_struct *nonblock_wq;"),
     (DRIVER_H, "struct mtk_drm_private", "atomic_t nonblock_inflight;"),
     (LOWPOWER_H, "struct mtk_drm_idlemgr_context", "bool vfp_idle_applied;"),
@@ -67,7 +70,9 @@ HEADER_TAILS = (
      "\tunsigned int hwvsync_en;\n"
      "\tstruct drm_file *hwvsync_owner;\n"
      "\tbool event_has_vblank_ref;\n"
-     "\twait_queue_head_t event_wq;\n}"),
+     "\twait_queue_head_t event_wq;\n"
+     "\tbool std_kms_vblank_defer;\n"
+     "\tktime_t std_kms_vblank_handled_time;\n}"),
     (CRTC_H, "struct mtk_crtc_state",
      "\tbool doze_changed;\n\tbool mode_idx_set;\n}"),
     (DRIVER_H, "struct mtk_drm_private",
@@ -102,7 +107,7 @@ HEADER_SYNC_MUTATIONS = (
     ("drift-shared-include-copy", "include/drivers/gpu/drm/mediatek/mediatek_v2", DRIVER_H,
      "\tstruct drm_file *mtk_hwc_file;\n};", "};"),
     ("drift-disp-sec-copy", "mtk_disp_sec", CRTC_H,
-     "\twait_queue_head_t event_wq;\n};", "};"),
+     "\tktime_t std_kms_vblank_handled_time;\n};", "};"),
     ("drift-disp-sec-lowpower-copy", "mtk_disp_sec", LOWPOWER_H,
      "\tbool vfp_idle_applied;\n};", "};"),
     ("drift-panel-ext-copy", "mtk_panel_ext", CRTC_H,
@@ -353,9 +358,10 @@ REQUIRED = (
         "vfp_applied;")),
     (LOWPOWER, "mtk_drm_vdo_mode_leave_idle", (
         "mtk_crtc->idlemgr->idlemgr_ctx->vfp_idle_applied)",
-        "mtk_ddp_comp_io_cmd(comp, handle, DSI_VFP_DEFAULT_MODE,",
+        "DSI_VFP_DEFAULT_MODE,",
         "mtk_crtc->idlemgr->idlemgr_ctx->vfp_idle_applied =",
-        "false;")),
+        "false;",
+        "cmdq_pkt_flush_threaded(vfp_handle,")),
     (DSI, "mtk_dsi_mode_change_index", (
         "if (!mtk_crtc->avail_modes ||",
         "src_mode_idx >= mtk_crtc->avail_modes_num ||",
@@ -560,6 +566,43 @@ REQUIRED = (
         "\t\t\tif (!mtk_crtc->event)\n\t\t\t\tmtk_crtc->event_has_vblank_ref = false;",
         "mtk_crtc->event_has_vblank_ref = vblank_ret == 0;",
         "spin_unlock_irqrestore(&crtc->dev->event_lock, event_flags);")),
+    (CRTC, "mtk_crtc_retire_event_locked", (
+        "WRITE_ONCE(mtk_crtc->event, NULL);",
+        "drm_crtc_send_vblank_event(crtc, ev);",
+        "if (mtk_crtc->event_has_vblank_ref) {",
+        "drm_crtc_vblank_put(crtc);",
+        "mtk_crtc->event_has_vblank_ref = false;")),
+    (CRTC, "mtk_drm_crtc_on_vblank_handled", (
+        "spin_lock_irqsave(&crtc->dev->event_lock, flags);",
+        "mtk_crtc->std_kms_vblank_handled_time = vblank_ktime;",
+        "if (mtk_crtc->std_kms_vblank_defer) {",
+        "mtk_crtc->std_kms_vblank_defer = false;",
+        "sent = mtk_crtc_retire_event_locked(mtk_crtc);",
+        "wake_up_all(&mtk_crtc->event_wq);")),
+    (CRTC, "mtk_crtc_clear_std_kms_vblank", (
+        "spin_lock_irqsave(&crtc->dev->event_lock, flags);",
+        "mtk_crtc->std_kms_vblank_handled_time = 0;",
+        "if (mtk_crtc->std_kms_vblank_defer) {",
+        "mtk_crtc->std_kms_vblank_defer = false;",
+        "sent = mtk_crtc_retire_event_locked(mtk_crtc);",
+        "wake_up_all(&mtk_crtc->event_wq);")),
+    (CRTC, "mtk_drm_crtc_finish_cmdq_page_flip", (
+        "if (!standard_kms || frame_trigger) {",
+        "mtk_drm_crtc_finish_page_flip(mtk_crtc);",
+        "READ_ONCE(mtk_crtc->enabled)",
+        "READ_ONCE(crtc->dev->vblank[pipe].framedur_ns)",
+        "mtk_crtc->std_kms_vblank_defer = true;",
+        "sent = mtk_crtc_retire_event_locked(mtk_crtc);",
+        "wake_up_all(&mtk_crtc->event_wq);")),
+    (CRTC, "mtk_drm_crtc_disable", (
+        "drm_crtc_vblank_off(crtc);",
+        "mtk_crtc_clear_std_kms_vblank(crtc);")),
+    (CRTC, "mtk_crtc_vblank_irq", (
+        "if (drm_crtc_handle_vblank(&mtk_crtc->base))",
+        "mtk_drm_crtc_on_vblank_handled(mtk_crtc, ktime);")),
+    (CRTC, "mtk_drm_finish_page_flip", (
+        "if (drm_crtc_handle_vblank(&mtk_crtc->base))",
+        "mtk_drm_crtc_on_vblank_handled(mtk_crtc, ktime_get());")),
     (CRTC, "mtk_drm_crtc_finish_page_flip", (
         "spin_lock_irqsave(&crtc->dev->event_lock, flags);",
         "if (mtk_crtc->pending_needs_vblank) {",
@@ -733,9 +776,29 @@ ORDERED = (
       "mtk_crtc_can_seamless_vfp(crtc, &old_state->mode, mode)) {",
       "new_state->mode_changed = false;")),
     (LOWPOWER, "mtk_drm_vdo_mode_leave_idle",
-     ("DSI_VFP_DEFAULT_MODE",
-      "mtk_disp_mutex_inten_enable_cmdq(mtk_crtc->mutex[0], handle);",
-      "IRQ_LEVEL_NORMAL")),
+     ("mtk_disp_mutex_inten_enable_cmdq(mtk_crtc->mutex[0], handle);",
+      "IRQ_LEVEL_NORMAL",
+      "cmdq_pkt_flush_threaded(vfp_handle,",
+      "cmdq_pkt_destroy(vfp_handle);\n\t\t\telse\n\t\t\t\tmtk_crtc->idlemgr->idlemgr_ctx->vfp_idle_applied =")),
+    (CRTC, "_ddp_cmdq_cb",
+     ("early_flip = (id == 0) && cb_data->standard_kms &&",
+      "if (early_flip)",
+      "DDP_MUTEX_LOCK(&mtk_crtc->lock, __func__, __LINE__);",
+      "if (priv->power_state && cb_data->misc == mtk_crtc->ddp_mode)",
+      "if (cb_data->wb_enable && mtk_crtc->wb_enable == true) {",
+      "DDP_MUTEX_UNLOCK(&mtk_crtc->lock, __func__, __LINE__);",
+      "if (!early_flip)")),
+    (DRIVER, "mtk_atomic_complete",
+     ("bool std_kms_wake_only = false;",
+      "mtk_drm_crtc_flush_pending_event(crtc, new_crtc_state);")),
+    (RECOVERY, "mtk_drm_esd_check_worker_kthread",
+     ("READ_ONCE(esd_ctx->resume_jiffies)",
+      "while (READ_ONCE(esd_ctx->chk_active) && defer_ms < 8000 &&",
+      "if (kthread_should_stop())",
+      "if (!READ_ONCE(esd_ctx->chk_active))")),
+    (RECOVERY, "mtk_disp_esd_check_switch",
+     ("WRITE_ONCE(esd_ctx->chk_active, enable);",
+      "WRITE_ONCE(esd_ctx->resume_jiffies, jiffies);")),
     (CRTC, "mtk_drm_crtc_finish_page_flip",
      ("if (mtk_crtc->pending_needs_vblank) {",
       "mtk_crtc->pending_needs_vblank = false;",
@@ -1053,42 +1116,22 @@ MUTATIONS = (
      "	if (!standard_kms &&\n	    mtk_drm_helper_get_opt(priv->helper_opt,\n",
      "	if (mtk_drm_helper_get_opt(priv->helper_opt,\n"),
     ("idle-vfp-irq-before-restore", LOWPOWER,
-     "	comp = mtk_ddp_comp_request_output(mtk_crtc);\n"
-     "	if (comp) {\n"
-     "		int en = 1;\n\n"
-     "		if (mtk_crtc->idlemgr && mtk_crtc->idlemgr->idlemgr_ctx &&\n"
-     "		    mtk_crtc->idlemgr->idlemgr_ctx->vfp_idle_applied) {\n"
-     "			mtk_ddp_comp_io_cmd(comp, handle, DSI_VFP_DEFAULT_MODE,\n"
-     "					    NULL);\n"
-     "			mtk_crtc->idlemgr->idlemgr_ctx->vfp_idle_applied =\n"
-     "				false;\n"
+     "	if (restore_vfp && output_comp) {\n"
+     "		struct cmdq_pkt *vfp_handle = NULL;\n\n"
+     "		mtk_crtc_pkt_create(&vfp_handle, crtc, dsi_client);\n"
+     "		if (!IS_ERR_OR_NULL(vfp_handle)) {\n"
+     "			mtk_ddp_comp_io_cmd(output_comp, vfp_handle,\n"
+     "					    DSI_VFP_DEFAULT_MODE, NULL);\n"
+     "			if (cmdq_pkt_flush_threaded(vfp_handle,\n"
+     "						    mtk_drm_vfp_leave_idle_cb,\n"
+     "						    vfp_handle) < 0)\n"
+     "				cmdq_pkt_destroy(vfp_handle);\n"
+     "			else\n"
+     "				mtk_crtc->idlemgr->idlemgr_ctx->vfp_idle_applied =\n"
+     "					false;\n"
      "		}\n"
-     "		mtk_ddp_comp_io_cmd(comp, handle, DSI_LFR_SET, &en);\n"
-     "	}\n\n"
-     "	if (mtk_drm_helper_get_opt(priv->helper_opt,\n"
-     "				   MTK_DRM_OPT_IDLEMGR_DISABLE_ROUTINE_IRQ)) {\n"
-     "		mtk_disp_mutex_inten_enable_cmdq(mtk_crtc->mutex[0], handle);\n"
-     "		for_each_comp_in_cur_crtc_path(comp, mtk_crtc, i, j)\n"
-     "			mtk_ddp_comp_io_cmd(comp, handle, IRQ_LEVEL_NORMAL, NULL);\n"
      "	}\n",
-     "	if (mtk_drm_helper_get_opt(priv->helper_opt,\n"
-     "				   MTK_DRM_OPT_IDLEMGR_DISABLE_ROUTINE_IRQ)) {\n"
-     "		mtk_disp_mutex_inten_enable_cmdq(mtk_crtc->mutex[0], handle);\n"
-     "		for_each_comp_in_cur_crtc_path(comp, mtk_crtc, i, j)\n"
-     "			mtk_ddp_comp_io_cmd(comp, handle, IRQ_LEVEL_NORMAL, NULL);\n"
-     "	}\n\n"
-     "	comp = mtk_ddp_comp_request_output(mtk_crtc);\n"
-     "	if (comp) {\n"
-     "		int en = 1;\n\n"
-     "		if (mtk_crtc->idlemgr && mtk_crtc->idlemgr->idlemgr_ctx &&\n"
-     "		    mtk_crtc->idlemgr->idlemgr_ctx->vfp_idle_applied) {\n"
-     "			mtk_ddp_comp_io_cmd(comp, handle, DSI_VFP_DEFAULT_MODE,\n"
-     "					    NULL);\n"
-     "			mtk_crtc->idlemgr->idlemgr_ctx->vfp_idle_applied =\n"
-     "				false;\n"
-     "		}\n"
-     "		mtk_ddp_comp_io_cmd(comp, handle, DSI_LFR_SET, &en);\n"
-     "	}\n"),
+     ""),
     ("idle-vfp-write-when-already-60hz", DSI,
      "		if (vfp_low_power && vfp_lp_dyn && cur_vfp &&\n		    vfp_lp_dyn > cur_vfp) {\n",
      "		if (vfp_low_power && vfp_lp_dyn) {\n"),
@@ -1502,8 +1545,14 @@ MUTATIONS = (
      "	atomic_t nonblock_inflight;\n	struct drm_file *mtk_hwc_file;\n};",
      "	struct drm_file *mtk_hwc_file;\n	atomic_t nonblock_inflight;\n};"),
     ("event-fields-mid-crtc-struct", CRTC_H,
-     "	bool resume_frame;\n	unsigned int hwvsync_en;\n	struct drm_file *hwvsync_owner;\n	bool event_has_vblank_ref;\n	wait_queue_head_t event_wq;\n};",
-     "	bool event_has_vblank_ref;\n	wait_queue_head_t event_wq;\n	bool resume_frame;\n	unsigned int hwvsync_en;\n	struct drm_file *hwvsync_owner;\n};"),
+     "	bool resume_frame;\n	unsigned int hwvsync_en;\n	struct drm_file *hwvsync_owner;\n	bool event_has_vblank_ref;\n	wait_queue_head_t event_wq;\n	bool std_kms_vblank_defer;\n	ktime_t std_kms_vblank_handled_time;\n};",
+     "	bool event_has_vblank_ref;\n	wait_queue_head_t event_wq;\n	bool std_kms_vblank_defer;\n	ktime_t std_kms_vblank_handled_time;\n	bool resume_frame;\n	unsigned int hwvsync_en;\n	struct drm_file *hwvsync_owner;\n};"),
+    ("vblank-irq-ignores-handle-return", CRTC,
+     "	if (drm_crtc_handle_vblank(&mtk_crtc->base))\n		mtk_drm_crtc_on_vblank_handled(mtk_crtc, ktime);",
+     "	drm_crtc_handle_vblank(&mtk_crtc->base);\n	mtk_drm_crtc_on_vblank_handled(mtk_crtc, ktime);"),
+    ("disable-drops-std-kms-vblank-clear", CRTC,
+     "	drm_crtc_vblank_off(crtc);\n	mtk_crtc_clear_std_kms_vblank(crtc);",
+     "	drm_crtc_vblank_off(crtc);"),
     ("mode-idx-mid-crtc-state-struct", CRTC_H,
      "	bool doze_changed;\n	bool mode_idx_set;\n};",
      "	bool mode_idx_set;\n	bool doze_changed;\n};"),
@@ -1605,7 +1654,12 @@ def check_invariants(sources):
         if not structure(sources[name], target).endswith(tail):
             raise ValueError(f"{name}:{target} does not keep the mindone fields at its end")
     for name, target, sequence in ORDERED:
-        body = function(sources[name], target)
+        if target == "_ddp_cmdq_cb":
+            src = sources[name]
+            start = src.index("static void _ddp_cmdq_cb")
+            body = src[start:src.index("static void ddp_cmdq_cb_blocking", start)]
+        else:
+            body = function(sources[name], target)
         position = -1
         for snippet in sequence:
             if snippet not in body:

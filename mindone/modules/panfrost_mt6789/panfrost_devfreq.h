@@ -31,14 +31,17 @@ struct panfrost_devfreq {
 	bool opp_suspended;
 	bool boost_req_added;
 	bool boost_pending;
+	bool boost_active;
 	u32 cur_bw_kbps;
 	struct mutex opp_lock;
+	struct mutex boost_lock;
 
 	unsigned long current_frequency;
 	unsigned long fast_rate;
 
 	ktime_t busy_time;
 	ktime_t idle_time;
+	u64 total_busy_ns;
 	ktime_t time_last_update;
 	ktime_t last_idle_time;
 	u32 ewma_util;
@@ -57,5 +60,6 @@ void panfrost_devfreq_suspend(struct panfrost_device *pfdev);
 
 void panfrost_devfreq_record_busy(struct panfrost_devfreq *devfreq);
 void panfrost_devfreq_record_idle(struct panfrost_devfreq *devfreq);
+u64 panfrost_devfreq_get_busy_time_ns(struct panfrost_device *pfdev);
 
 #endif

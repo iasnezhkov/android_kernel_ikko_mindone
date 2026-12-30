@@ -4,6 +4,9 @@
 #ifndef _MTK_VCODEC_PM_H_
 #define _MTK_VCODEC_PM_H_
 
+#include <linux/mutex.h>
+#include <linux/workqueue.h>
+
 #define MTK_PLATFORM_STR        "platform:mt6873"
 #define MTK_VDEC_RACING_INFO_OFFSET  0x100
 #define MTK_VDEC_RACING_INFO_SIZE 68
@@ -85,6 +88,9 @@ struct mtk_vcodec_pm {
 	atomic_t dec_active_cnt;
 	__u32 vdec_racing_info[MTK_VDEC_RACING_INFO_SIZE];
 	struct mutex dec_racing_info_mutex;
+	struct mutex larb_hold_lock;
+	struct delayed_work larb_idle_work;
+	bool larb_held;
 };
 
 enum mtk_dec_dump_addr_type {
