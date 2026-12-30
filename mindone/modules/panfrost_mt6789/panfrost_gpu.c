@@ -110,7 +110,7 @@ void panfrost_gpu_amlogic_quirk(struct panfrost_device *pfdev)
 
 static void panfrost_gpu_init_quirks(struct panfrost_device *pfdev)
 {
-	u32 quirks = 0;
+	u32 quirks = gpu_read(pfdev, GPU_SHADER_CONFIG);
 
 	if (panfrost_has_hw_issue(pfdev, HW_ISSUE_8443) ||
 	    panfrost_has_hw_issue(pfdev, HW_ISSUE_11035))
@@ -135,8 +135,7 @@ static void panfrost_gpu_init_quirks(struct panfrost_device *pfdev)
 	if (panfrost_has_hw_feature(pfdev, HW_FEATURE_TLS_HASHING))
 		quirks |= SC_TLS_HASH_ENABLE;
 
-	if (quirks)
-		gpu_write(pfdev, GPU_SHADER_CONFIG, quirks);
+	gpu_write(pfdev, GPU_SHADER_CONFIG, quirks);
 
 	quirks = gpu_read(pfdev, GPU_TILER_CONFIG);
 
@@ -145,7 +144,14 @@ static void panfrost_gpu_init_quirks(struct panfrost_device *pfdev)
 
 	gpu_write(pfdev, GPU_TILER_CONFIG, quirks);
 
-	quirks = 0;
+	if (panfrost_model_eq(pfdev, 0x9001) || panfrost_model_eq(pfdev, 0x9003)) {
+		quirks = gpu_read(pfdev, GPU_L2_MMU_CONFIG);
+		quirks &= ~(L2_MMU_CONFIG_TNAX_LIMIT_EXTERNAL_READS |
+			    L2_MMU_CONFIG_TNAX_LIMIT_EXTERNAL_WRITES);
+		gpu_write(pfdev, GPU_L2_MMU_CONFIG, quirks);
+	}
+
+	quirks = gpu_read(pfdev, GPU_JM_CONFIG);
 	if ((panfrost_model_eq(pfdev, 0x860) || panfrost_model_eq(pfdev, 0x880)) &&
 	    pfdev->features.revision >= 0x2000)
 		quirks |= JM_MAX_JOB_THROTTLE_LIMIT << JM_JOB_THROTTLE_LIMIT_SHIFT;
@@ -154,11 +160,12 @@ static void panfrost_gpu_init_quirks(struct panfrost_device *pfdev)
 		quirks |= (BIT(COHERENCY_ACE_LITE) | BIT(COHERENCY_ACE)) <<
 			   JM_FORCE_COHERENCY_FEATURES_SHIFT;
 
-	if (panfrost_has_hw_feature(pfdev, HW_FEATURE_IDVS_GROUP_SIZE))
+	if (panfrost_has_hw_feature(pfdev, HW_FEATURE_IDVS_GROUP_SIZE)) {
+		quirks &= ~(JM_MAX_IDVS_GROUP_SIZE << JM_IDVS_GROUP_SIZE_SHIFT);
 		quirks |= JM_DEFAULT_IDVS_GROUP_SIZE << JM_IDVS_GROUP_SIZE_SHIFT;
+	}
 
-	if (quirks)
-		gpu_write(pfdev, GPU_JM_CONFIG, quirks);
+	gpu_write(pfdev, GPU_JM_CONFIG, quirks);
 
 	if (pfdev->comp->vendor_quirk)
 		pfdev->comp->vendor_quirk(pfdev);
@@ -541,7 +548,8 @@ u32 panfrost_gpu_get_latest_flush_id(struct panfrost_device *pfdev)
 
 		if (pm_runtime_get_if_in_use(pfdev->dev)) {
 			flush_id = gpu_read(pfdev, GPU_LATEST_FLUSH_ID);
-			pm_runtime_put(pfdev->dev);
+			pm_runtime_mark_last_busy(pfdev->dev);
+			pm_runtime_put_autosuspend(pfdev->dev);
 			return flush_id;
 		}
 	}

@@ -256,13 +256,10 @@ static void seninf_program_cam_mux(struct mtk_seninf_isp6s *seninf, u32 cam_mux,
 	if (enable) {
 		opt_val = BIT(0) | BIT(1) | ((vc & 0x1fU) << 8) | ((dt & 0x3fU) << 16);
 		writel(opt_val, seninf->base + SENINF_CAM_MUX0_OPT + cam_mux * 4U);
-		if (width && height) {
+		if (width && height)
 			writel((width & 0xffffU) | ((height & 0xffffU) << 16),
 			       seninf->base + SENINF_CAM_MUX0_CHK_CTL_1 + cam_mux * 0x10U);
-			writel(BIT(0), seninf->base + SENINF_CAM_MUX0_CHK_CTL_0 + cam_mux * 0x10U);
-		} else {
-			writel(0, seninf->base + SENINF_CAM_MUX0_CHK_CTL_0 + cam_mux * 0x10U);
-		}
+		writel(0, seninf->base + SENINF_CAM_MUX0_CHK_CTL_0 + cam_mux * 0x10U);
 		writel(0x3U << (cam_mux * 2U), seninf->base + SENINF_CAM_MUX_IRQ_STATUS);
 		en_val = readl(seninf->base + SENINF_CAM_MUX_EN) | BIT(cam_mux);
 		writel(en_val, seninf->base + SENINF_CAM_MUX_EN);

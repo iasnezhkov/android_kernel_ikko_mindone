@@ -246,9 +246,7 @@ static int panfrost_job_hw_submit(struct panfrost_job *job, int js)
 		}
 		cfg |= JS_CONFIG_THREAD_PRI(thread_pri) |
 			JS_CONFIG_START_FLUSH_CLEAN_INVALIDATE |
-			(panfrost_has_hw_feature(pfdev, HW_FEATURE_CLEAN_ONLY_SAFE) ?
-			 JS_CONFIG_END_FLUSH_CLEAN :
-			 JS_CONFIG_END_FLUSH_CLEAN_INVALIDATE) |
+			JS_CONFIG_END_FLUSH_CLEAN_INVALIDATE |
 			panfrost_get_job_chain_flag(job);
 	}
 
@@ -378,23 +376,19 @@ static void panfrost_job_cleanup(struct kref *ref)
 	dma_fence_put(job->done_fence);
 	dma_fence_put(job->render_done_fence);
 
-	if (job->mappings) {
-		for (i = 0; i < job->bo_count; i++) {
-			if (!job->mappings[i])
-				break;
-
-			atomic_dec(&job->mappings[i]->obj->gpu_usecount);
-			panfrost_gem_mapping_put(job->mappings[i]);
-		}
-		kvfree(job->mappings);
-	}
-
 	if (job->bos) {
-		for (i = 0; i < job->bo_count; i++)
+		for (i = 0; i < job->bo_count; i++) {
+			if (job->mappings && job->mappings[i]) {
+				atomic_dec(&job->mappings[i]->obj->gpu_usecount);
+				panfrost_gem_mapping_put(job->mappings[i]);
+			}
 			drm_gem_object_put(job->bos[i]);
-
+		}
 		kvfree(job->bos);
 	}
+
+	if (job->mappings && job->mappings != job->inline_mappings)
+		kvfree(job->mappings);
 
 	if (job->jm_ctx)
 		panfrost_jm_ctx_put(job->jm_ctx);
@@ -659,10 +653,41 @@ panfrost_reset(struct panfrost_device *pfdev,
 	u32 js_state, js_state_mask = 0xffffffff;
 	unsigned int i, j;
 	bool cookie;
-	int ret;
+	int ret, pm_ret;
 
 	if (!atomic_read(&pfdev->reset.pending))
 		return;
+
+	pm_ret = pm_runtime_resume_and_get(pfdev->dev);
+	if (pm_ret < 0) {
+		dev_err(pfdev->dev, "runtime resume failed during reset: %d\n", pm_ret);
+		if (!bad && panfrost_job_is_idle(pfdev)) {
+			atomic_set(&pfdev->reset.pending, 0);
+			return;
+		}
+		for (i = 0; i < NUM_JOB_SLOTS; i++)
+			drm_sched_stop(&pfdev->js->queue[i].sched, bad);
+		cookie = dma_fence_begin_signalling();
+		if (bad)
+			drm_sched_increase_karma(bad);
+		spin_lock(&pfdev->js->job_lock);
+		for (i = 0; i < NUM_JOB_SLOTS; i++) {
+			for (j = 0; j < ARRAY_SIZE(pfdev->jobs[0]) && pfdev->jobs[i][j]; j++) {
+				if (pfdev->jobs[i][j]->requirements & PANFROST_JD_REQ_CYCLE_COUNT ||
+				    pfdev->jobs[i][j]->is_profiled)
+					atomic_dec(&pfdev->cycle_counter.use_count);
+				pm_runtime_put_noidle(pfdev->dev);
+				panfrost_devfreq_record_idle(&pfdev->pfdevfreq);
+			}
+		}
+		memset(pfdev->jobs, 0, sizeof(pfdev->jobs));
+		spin_unlock(&pfdev->js->job_lock);
+		atomic_set(&pfdev->reset.pending, 0);
+		for (i = 0; i < NUM_JOB_SLOTS; i++)
+			drm_sched_start(&pfdev->js->queue[i].sched, pm_ret);
+		dma_fence_end_signalling(cookie);
+		return;
+	}
 
 	for (i = 0; i < NUM_JOB_SLOTS; i++)
 		drm_sched_stop(&pfdev->js->queue[i].sched, bad);
@@ -722,6 +747,9 @@ panfrost_reset(struct panfrost_device *pfdev,
 		  GENMASK(NUM_JOB_SLOTS - 1, 0));
 
 	dma_fence_end_signalling(cookie);
+
+	pm_runtime_mark_last_busy(pfdev->dev);
+	pm_runtime_put_autosuspend(pfdev->dev);
 }
 
 static enum drm_gpu_sched_stat panfrost_job_timedout(struct drm_sched_job
@@ -843,8 +871,9 @@ int panfrost_job_init(struct panfrost_device *pfdev)
 		return -ENOMEM;
 	args.timeout_wq = pfdev->reset.wq;
 
-	js->submit_wq = alloc_ordered_workqueue("panfrost-submit",
-						WQ_MEM_RECLAIM | WQ_HIGHPRI);
+	js->submit_wq = alloc_workqueue("panfrost-submit",
+					WQ_MEM_RECLAIM | WQ_HIGHPRI | WQ_UNBOUND,
+					0);
 	if (!js->submit_wq) {
 		destroy_workqueue(pfdev->reset.wq);
 		return -ENOMEM;

@@ -1906,7 +1906,16 @@ static void mtk_ovl_layer_config(struct mtk_ddp_comp *comp, unsigned int idx,
 	if (fmt == DRM_FORMAT_UYVY || fmt == DRM_FORMAT_YUYV) {
 		unsigned int prop = (unsigned int)pending->prop_val[PLANE_PROP_DATASPACE];
 
-		con |= mtk_ovl_yuv_matrix_convert((enum mtk_drm_dataspace)prop);
+		if (prop) {
+			con |= mtk_ovl_yuv_matrix_convert((enum mtk_drm_dataspace)prop);
+		} else if (state->base.color_encoding == DRM_COLOR_YCBCR_BT709 ||
+			   state->base.color_encoding == DRM_COLOR_YCBCR_BT2020) {
+			con |= OVL_CON_MTX_BT709_TO_RGB;
+		} else if (state->base.color_range == DRM_COLOR_YCBCR_FULL_RANGE) {
+			con |= OVL_CON_MTX_JPEG_TO_RGB;
+		} else {
+			con |= OVL_CON_MTX_BT601_TO_RGB;
+		}
 	}
 
 	if (!pending->addr)

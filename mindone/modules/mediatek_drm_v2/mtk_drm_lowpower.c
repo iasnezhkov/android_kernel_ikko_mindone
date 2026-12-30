@@ -352,7 +352,7 @@ bool mtk_drm_is_idle(struct drm_crtc *crtc)
 	if (!idlemgr)
 		return false;
 
-	return idlemgr->idlemgr_ctx->is_idle;
+	return READ_ONCE(idlemgr->idlemgr_ctx->is_idle);
 }
 
 void mtk_drm_idlemgr_kick_async(struct drm_crtc *crtc)
@@ -621,10 +621,22 @@ static int mtk_drm_idlemgr_monitor_thread(void *data)
 			if ((!vblank || (atomic_read(&vblank->refcount) == 0 &&
 			     (mtk_crtc_is_frame_trigger_mode(crtc) ||
 			      !READ_ONCE(vblank->enabled)))) &&
+			    !READ_ONCE(mtk_crtc->vblank_en) &&
 			    !READ_ONCE(mtk_crtc->hwvsync_en)) {
 				DDPINFO("[LP] enter idle\n");
 				mtk_drm_idlemgr_enter_idle_nolock(crtc);
-				idlemgr_ctx->is_idle = 1;
+				WRITE_ONCE(idlemgr_ctx->is_idle, 1);
+				smp_mb();
+				if ((vblank && (atomic_read(&vblank->refcount) != 0 ||
+				     (!mtk_crtc_is_frame_trigger_mode(crtc) &&
+				      READ_ONCE(vblank->enabled)))) ||
+				    READ_ONCE(mtk_crtc->vblank_en) ||
+				    READ_ONCE(mtk_crtc->hwvsync_en)) {
+					mtk_drm_idlemgr_leave_idle_nolock(crtc);
+					WRITE_ONCE(idlemgr_ctx->is_idle, 0);
+					idlemgr_ctx->idlemgr_last_kick_time =
+						sched_clock();
+				}
 			} else {
 				idlemgr_ctx->idlemgr_last_kick_time =
 					sched_clock();
@@ -887,8 +899,7 @@ static void mtk_drm_idlemgr_enable_crtc(struct drm_crtc *crtc)
 		mtk_ddp_comp_io_cmd(output_comp, NULL, SET_MMCLK_BY_DATARATE,
 				&en);
 
-	/* 11. set vblank */
-	drm_crtc_vblank_on(crtc);
+	mtk_drm_crtc_vblank_on(crtc);
 
 	/* 12. enable fake vsync if need */
 	mtk_drm_fake_vsync_switch(crtc, true);

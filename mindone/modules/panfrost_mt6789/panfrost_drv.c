@@ -57,7 +57,8 @@ static int panfrost_ioctl_query_timestamp(struct panfrost_device *pfdev,
 	*arg = panfrost_timestamp_read(pfdev);
 	panfrost_cycle_counter_put(pfdev);
 
-	pm_runtime_put(pfdev->dev);
+	pm_runtime_mark_last_busy(pfdev->dev);
+	pm_runtime_put_autosuspend(pfdev->dev);
 	return 0;
 }
 
@@ -203,11 +204,15 @@ panfrost_lookup_bos(struct drm_device *dev,
 	if (ret)
 		return ret;
 
-	job->mappings = kvmalloc_array(job->bo_count,
-				       sizeof(struct panfrost_gem_mapping *),
-				       GFP_KERNEL | __GFP_ZERO);
-	if (!job->mappings)
-		return -ENOMEM;
+	if (job->bo_count <= PANFROST_JOB_INLINE_BOS) {
+		job->mappings = job->inline_mappings;
+	} else {
+		job->mappings = kvmalloc_array(job->bo_count,
+					       sizeof(struct panfrost_gem_mapping *),
+					       GFP_KERNEL | __GFP_ZERO);
+		if (!job->mappings)
+			return -ENOMEM;
+	}
 
 	for (i = 0; i < job->bo_count; i++) {
 		struct panfrost_gem_mapping *mapping;

@@ -5,6 +5,7 @@
 
 #include <linux/cleanup.h>
 #include <linux/err.h>
+#include <linux/rculist.h>
 #include <linux/slab.h>
 #include <linux/dma-buf.h>
 #include <linux/dma-mapping.h>
@@ -85,15 +86,15 @@ panfrost_gem_mapping_get(struct panfrost_gem_object *bo,
 {
 	struct panfrost_gem_mapping *iter, *mapping = NULL;
 
-	mutex_lock(&bo->mappings.lock);
-	list_for_each_entry(iter, &bo->mappings.list, node) {
-		if (iter->mmu == priv->mmu) {
-			kref_get(&iter->refcount);
+	rcu_read_lock();
+	list_for_each_entry_rcu(iter, &bo->mappings.list, node) {
+		if (READ_ONCE(iter->mmu) == priv->mmu &&
+		    kref_get_unless_zero(&iter->refcount)) {
 			mapping = iter;
 			break;
 		}
 	}
-	mutex_unlock(&bo->mappings.lock);
+	rcu_read_unlock();
 
 	return mapping;
 }
@@ -119,7 +120,7 @@ static void panfrost_gem_mapping_release(struct kref *kref)
 	panfrost_gem_teardown_mapping(mapping);
 	drm_gem_object_put(&mapping->obj->base.base);
 	panfrost_mmu_ctx_put(mapping->mmu);
-	kfree(mapping);
+	kfree_rcu(mapping, rcu);
 }
 
 void panfrost_gem_mapping_put(struct panfrost_gem_mapping *mapping)
@@ -178,7 +179,7 @@ int panfrost_gem_open(struct drm_gem_object *obj, struct drm_file *file_priv)
 
 	mutex_lock(&bo->mappings.lock);
 	WARN_ON(bo->base.madv != PANFROST_MADV_WILLNEED);
-	list_add_tail(&mapping->node, &bo->mappings.list);
+	list_add_tail_rcu(&mapping->node, &bo->mappings.list);
 	mutex_unlock(&bo->mappings.lock);
 
 err:
@@ -197,7 +198,7 @@ void panfrost_gem_close(struct drm_gem_object *obj, struct drm_file *file_priv)
 	list_for_each_entry(iter, &bo->mappings.list, node) {
 		if (iter->mmu == priv->mmu) {
 			mapping = iter;
-			list_del(&iter->node);
+			list_del_rcu(&iter->node);
 			break;
 		}
 	}

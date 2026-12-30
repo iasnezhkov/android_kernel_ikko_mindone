@@ -596,6 +596,9 @@ static void case_irq_and_fbc_lifecycle(void)
 	assert(isp->cama_node.hw_active && isp->cama_node.irq_enabled);
 	assert(psim.irqs[2].enabled == 1);
 	assert(readl(psim.cama_mem + CAMA_REG_FBC_IMGO_CTL1) == 0);
+	assert((readl(psim.cama_mem + CAMA_REG_CTL_FMT_SEL) & CAMA_CTL_FMT_PIX_BUS_2PXL) ==
+	       CAMA_CTL_FMT_PIX_BUS_2PXL);
+	assert((readl(psim.cama_mem + CAMA_REG_TG_SEN_MODE) & ISP6S_TG_SEN_MODE_DBL_DATA_BUS) != 0);
 	isp6s_stop_streaming(&isp->cama_node.queue);
 	assert(!isp->cama_node.hw_active && !isp->cama_node.irq_enabled && psim.irqs[2].enabled == 0);
 

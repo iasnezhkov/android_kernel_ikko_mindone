@@ -319,20 +319,92 @@ def check_dtbo(compiler, tree, mindone, dtso_text, work_dir):
             if reg is not None and fdtget(merged, path, 'reg') != reg:
                 errors.append(f'{sym} reg mismatch at {path}: got {fdtget(merged, path, "reg")}')
 
+        if 'mindone_dw9800w' in paths:
+            vcm_p = paths['mindone_dw9800w']
+            for prop, target in (
+                ('vcamio-supply', 'mindone_vcamio_reg'),
+                ('vdd-supply', 'mindone_vcamaf_reg'),
+            ):
+                target_p = paths.get(target) or sym_path(target)
+                want_ph = fdtget(merged, target_p, 'phandle') if target_p else None
+                got_ph = fdtget(merged, vcm_p, prop)
+                if not want_ph or got_ph != want_ph:
+                    errors.append(f'mindone_dw9800w {prop} phandle {got_ph} != {target} {want_ph}')
+
         if 'mindone_imx766' in paths:
             imx_p = paths['mindone_imx766']
             for prop, target in (
                 ('lens-focus', 'mindone_dw9800w'),
                 ('flash-leds', 'mindone_flash'),
                 ('mindone,ois', 'camera_main_ois'),
+                ('pinctrl-0', 'camera_pins_cam0_mclk_6ma'),
+                ('pinctrl-1', 'camera_pins_cam0_mclk_off'),
+                ('vcamio-supply', 'mindone_vcamio_reg'),
+                ('vcamaf-supply', 'mindone_vcamaf_reg'),
             ):
-                if target in paths:
-                    want_ph = fdtget(merged, paths[target], 'phandle')
-                    got_ph = fdtget(merged, imx_p, prop)
-                    if not want_ph or got_ph != want_ph:
-                        errors.append(f'mindone_imx766 {prop} phandle {got_ph} != {target} {want_ph}')
+                target_p = paths.get(target) or sym_path(target)
+                if not target_p:
+                    errors.append(f'merged DTB missing phandle target symbol {target}')
+                    continue
+                want_ph = fdtget(merged, target_p, 'phandle')
+                got_ph = fdtget(merged, imx_p, prop)
+                if not want_ph or got_ph != want_ph:
+                    errors.append(f'mindone_imx766 {prop} phandle {got_ph} != {target} {want_ph}')
             if fdtget(merged, imx_p, 'nvmem-cells') is not None:
                 errors.append('mindone_imx766 must not depend on nvmem-cells (at24 is absent in GKI)')
+
+        ov_text = (mindone / OVERLAY_DTSO).read_text(encoding='utf-8')
+        cam_body = '\n'.join(
+            l for l in dtso_text.splitlines()
+            if l.strip() not in ('/dts-v1/;', '/plugin/;')
+        )
+        comb_src = work_dir / 'mindone-lk-open-camera.dtso'
+        comb_pp = work_dir / 'mindone-lk-open-camera.pp'
+        comb_bin = work_dir / 'mindone-lk-open-camera.dtbo'
+        comb_merged = work_dir / 'merged-lk-open.dtb'
+        comb_src.write_text(ov_text + '\n' + cam_body + '\n', encoding='utf-8')
+        r_cpp = subprocess.run(
+            [compiler, '-E', '-nostdinc', '-undef', '-D__DTS__', '-x', 'assembler-with-cpp',
+             '-I', str(dts_dir), '-I', str(inc_mindone), '-I', str(inc_ack),
+             str(comb_src), '-o', str(comb_pp)],
+            capture_output=True, text=True, timeout=30,
+        )
+        if r_cpp.returncode != 0:
+            errors.append('combined LK open-camera dtso preprocess failed: ' + r_cpp.stderr.strip())
+        else:
+            r_dtc = subprocess.run(
+                [dtc, '-@', '-I', 'dts', '-O', 'dtb', '-o', str(comb_bin), str(comb_pp)],
+                capture_output=True, text=True, timeout=30,
+            )
+            if r_dtc.returncode != 0:
+                errors.append('combined LK open-camera dtbo dtc failed: ' + r_dtc.stderr.strip())
+            else:
+                r_lk = subprocess.run(
+                    [fdtoverlay, '-i', str(work_dir / 'mindone.dtb'), '-o', str(comb_merged),
+                     str(comb_bin)],
+                    capture_output=True, text=True, timeout=30,
+                )
+                if r_lk.returncode != 0:
+                    errors.append('combined LK open-camera fdtoverlay failed: ' + r_lk.stderr.strip())
+                else:
+                    comb_imx = fdtget(comb_merged, '/__symbols__', 'mindone_imx766', 's')
+                    if not comb_imx or fdtget(comb_merged, comb_imx, 'status', 's') != 'okay':
+                        errors.append('combined LK DTB missing okay mindone_imx766')
+                    else:
+                        for prop, target in (
+                            ('lens-focus', 'mindone_dw9800w'),
+                            ('flash-leds', 'mindone_flash'),
+                            ('mindone,ois', 'camera_main_ois'),
+                            ('pinctrl-0', 'camera_pins_cam0_mclk_6ma'),
+                            ('pinctrl-1', 'camera_pins_cam0_mclk_off'),
+                            ('vcamio-supply', 'mindone_vcamio_reg'),
+                            ('vcamaf-supply', 'mindone_vcamaf_reg'),
+                        ):
+                            tp = fdtget(comb_merged, '/__symbols__', target, 's')
+                            wph = fdtget(comb_merged, tp, 'phandle') if tp else None
+                            gph = fdtget(comb_merged, comb_imx, prop)
+                            if not wph or gph != wph:
+                                errors.append(f'combined LK DTB {prop} phandle {gph} != {target} {wph}')
         if sym_path('mindone_cam_eeprom') is not None:
             errors.append('unbound at24 eeprom@50 must not be present in open camera DTBO')
 

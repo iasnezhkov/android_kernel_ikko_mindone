@@ -6,6 +6,7 @@
 #ifndef __PANFROST_GEM_H__
 #define __PANFROST_GEM_H__
 
+#include <linux/rcupdate.h>
 #include <drm/drm_gem_shmem_helper.h>
 #include <drm/drm_mm.h>
 
@@ -73,6 +74,7 @@ struct panfrost_gem_mapping {
 	struct panfrost_gem_object *obj;
 	struct drm_mm_node mmnode;
 	struct panfrost_mmu *mmu;
+	struct rcu_head rcu;
 	bool active		:1;
 };
 

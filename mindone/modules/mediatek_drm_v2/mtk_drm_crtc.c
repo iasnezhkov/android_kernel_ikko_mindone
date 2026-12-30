@@ -1125,7 +1125,8 @@ int mtk_drm_crtc_enable_vblank(struct drm_crtc *crtc)
 	struct mtk_drm_crtc *mtk_crtc = to_mtk_crtc(priv->crtc[pipe]);
 	struct mtk_ddp_comp *comp = mtk_crtc_get_comp(&mtk_crtc->base, 0, 0);
 
-	mtk_crtc->vblank_en = 1;
+	WRITE_ONCE(mtk_crtc->vblank_en, 1);
+	smp_mb();
 
 	if (!mtk_crtc->enabled) {
 		CRTC_MMP_MARK(pipe, enable_vblank, 0xFFFFFFFF,
@@ -1133,12 +1134,9 @@ int mtk_drm_crtc_enable_vblank(struct drm_crtc *crtc)
 		return 0;
 	}
 
-	/* We only consider CRTC0 vsync so far, need to modify to DPI, DPTX */
 	if (mtk_drm_helper_get_opt(priv->helper_opt, MTK_DRM_OPT_IDLE_MGR) &&
-	    drm_crtc_index(&mtk_crtc->base) == 0) {
-		/* The enable vblank is called in spinlock, so we create another
-		 * thread to kick idle mode for cmd mode vsync
-		 */
+	    drm_crtc_index(&mtk_crtc->base) == 0 &&
+	    mtk_drm_is_idle(&mtk_crtc->base)) {
 		atomic_set(&mtk_crtc->vblank_enable_task_active, 1);
 		wake_up_interruptible(&mtk_crtc->vblank_enable_wq);
 	}
@@ -1545,7 +1543,7 @@ void mtk_drm_crtc_disable_vblank(struct drm_crtc *crtc)
 
 	DDPINFO("%s\n", __func__);
 
-	mtk_crtc->vblank_en = 0;
+	WRITE_ONCE(mtk_crtc->vblank_en, 0);
 
 	CRTC_MMP_MARK(pipe, disable_vblank, (unsigned long)comp,
 			(unsigned long)&mtk_crtc->base);
@@ -4503,10 +4501,16 @@ static void mtk_crtc_update_ddp_state(struct drm_crtc *crtc,
 		 * the dsi params not sync with the mode of new crtc state.
 		 */
 		if (invalid_commit_count == 0) {
-			DDPMSG("%s pf:%u hrt:%u correct invalid hrt to:%u, mode:%u->%u\n",
-				__func__, fence_idx, prop_lye_idx, pan_disp_frame_weight,
-				old_mtk_state->prop_val[CRTC_PROP_DISP_MODE_IDX],
-				crtc_state->prop_val[CRTC_PROP_DISP_MODE_IDX]);
+			if (!standard_kms)
+				DDPMSG("%s pf:%u hrt:%u correct invalid hrt to:%u, mode:%u->%u\n",
+					__func__, fence_idx, prop_lye_idx, pan_disp_frame_weight,
+					old_mtk_state->prop_val[CRTC_PROP_DISP_MODE_IDX],
+					crtc_state->prop_val[CRTC_PROP_DISP_MODE_IDX]);
+			else
+				DDPINFO("%s pf:%u hrt:%u std_kms weight:%u, mode:%u->%u\n",
+					__func__, fence_idx, prop_lye_idx, pan_disp_frame_weight,
+					old_mtk_state->prop_val[CRTC_PROP_DISP_MODE_IDX],
+					crtc_state->prop_val[CRTC_PROP_DISP_MODE_IDX]);
 
 			mtk_crtc_disp_mode_switch_begin(crtc,
 				old_crtc_state, crtc_state,
@@ -7460,6 +7464,20 @@ void mtk_crtc_prepare_instr(struct drm_crtc *crtc)
 }
 #endif
 
+void mtk_drm_crtc_vblank_on(struct drm_crtc *crtc)
+{
+	if (drm_crtc_index(crtc) == 0) {
+		static const struct drm_vblank_crtc_config vblank_cfg = {
+			.offdelay_ms = 100,
+			.disable_immediate = false,
+		};
+
+		drm_crtc_vblank_on_config(crtc, &vblank_cfg);
+		return;
+	}
+	drm_crtc_vblank_on(crtc);
+}
+
 void mtk_drm_crtc_enable(struct drm_crtc *crtc, bool skip_esd)
 {
 	struct mtk_drm_crtc *mtk_crtc = to_mtk_crtc(crtc);
@@ -7585,8 +7603,7 @@ void mtk_drm_crtc_enable(struct drm_crtc *crtc, bool skip_esd)
 		!mtk_state->doze_changed)
 		mtk_crtc_set_dirty(mtk_crtc);
 
-	/* 11. set vblank*/
-	drm_crtc_vblank_on(crtc);
+	mtk_drm_crtc_vblank_on(crtc);
 
 	/* 12. enable ESD check */
 	if (skip_esd == false && mtk_drm_lcm_is_connect(mtk_crtc))
@@ -8226,8 +8243,7 @@ void mtk_drm_crtc_first_enable(struct drm_crtc *crtc)
 
 	mtk_gce_backup_slot_init(mtk_crtc);
 
-	/* 7. set vblank*/
-	drm_crtc_vblank_on(crtc);
+	mtk_drm_crtc_vblank_on(crtc);
 
 	/* 8. enable fake vsync if necessary */
 	mtk_drm_fake_vsync_switch(crtc, true);

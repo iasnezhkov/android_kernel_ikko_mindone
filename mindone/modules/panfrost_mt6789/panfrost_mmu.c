@@ -234,7 +234,7 @@ int panfrost_mmu_as_get(struct panfrost_device *pfdev, struct panfrost_mmu *mmu)
 		int en = atomic_inc_return(&mmu->as_count);
 		u32 mask = BIT(as) | BIT(16 + as);
 
-		WARN_ON(en >= (NUM_JOB_SLOTS + 1));
+		WARN_ON(en > (NUM_JOB_SLOTS * 2 + 1));
 
 		list_move(&mmu->list, &pfdev->as_lru_list);
 

@@ -18,8 +18,10 @@
 #define PANFROST_BOOST_FREQ_HZ		790000000UL
 #define PANFROST_BOOST_FREQ_KHZ		790000
 #define PANFROST_MID_BW_FREQ_HZ		545000000UL
-#define PANFROST_BOOST_IDLE_GAP_NS	(12ULL * NSEC_PER_MSEC)
-#define PANFROST_BOOST_HOLD_MS		32U
+#define PANFROST_BOOST_IDLE_GAP_NS	(25ULL * NSEC_PER_MSEC)
+#define PANFROST_BOOST_DELAY_MS		3U
+#define PANFROST_BOOST_HOLD_MS		24U
+#define PANFROST_MIN_SAMPLE_NS		(3ULL * NSEC_PER_MSEC)
 #define PANFROST_GPU_MID_BW_KBPS	5100000U
 #define PANFROST_GPU_PERF_BW_KBPS	10200000U
 
@@ -49,9 +51,19 @@ static void panfrost_devfreq_update_bw_locked(struct panfrost_devfreq *pfdevfreq
 static void panfrost_devfreq_boost_work(struct work_struct *work)
 {
 	struct panfrost_devfreq *pfdevfreq =
-		container_of(work, struct panfrost_devfreq, boost_work);
+		container_of(work, struct panfrost_devfreq, boost_work.work);
+	unsigned long irqflags;
+	bool active;
 
 	if (!pfdevfreq->boost_req_added)
+		return;
+
+	spin_lock_irqsave(&pfdevfreq->lock, irqflags);
+	pfdevfreq->boost_pending = false;
+	active = pfdevfreq->busy_count > 0;
+	spin_unlock_irqrestore(&pfdevfreq->lock, irqflags);
+
+	if (!active)
 		return;
 
 	dev_pm_qos_update_request(&pfdevfreq->boost_req, PANFROST_BOOST_FREQ_KHZ);
@@ -100,14 +112,21 @@ static int panfrost_devfreq_target(struct device *dev, unsigned long *freq,
 
 	mutex_lock(&pfdev->pfdevfreq.opp_lock);
 	if (pfdev->pfdevfreq.opp_suspended) {
-		pfdev->pfdevfreq.current_frequency = *freq;
+		WRITE_ONCE(pfdev->pfdevfreq.current_frequency, *freq);
+		mutex_unlock(&pfdev->pfdevfreq.opp_lock);
+		return 0;
+	}
+
+	if (pfdev->pfdevfreq.current_frequency == *freq) {
+		panfrost_devfreq_update_bw_locked(&pfdev->pfdevfreq, *freq,
+						  READ_ONCE(pfdev->pfdevfreq.last_util));
 		mutex_unlock(&pfdev->pfdevfreq.opp_lock);
 		return 0;
 	}
 
 	err = dev_pm_opp_set_rate(dev, *freq);
 	if (!err) {
-		pfdev->pfdevfreq.current_frequency = *freq;
+		WRITE_ONCE(pfdev->pfdevfreq.current_frequency, *freq);
 		panfrost_devfreq_update_bw_locked(&pfdev->pfdevfreq, *freq,
 						  READ_ONCE(pfdev->pfdevfreq.last_util));
 	}
@@ -142,7 +161,7 @@ static int panfrost_devfreq_get_dev_status(struct device *dev,
 					  pfdevfreq->idle_time));
 	raw_busy = ktime_to_ns(pfdevfreq->busy_time);
 
-	if (raw_total > 0) {
+	if (raw_total >= PANFROST_MIN_SAMPLE_NS) {
 		cur_util = min_t(u32, 100U,
 				 div64_u64(raw_busy * 100ULL, raw_total));
 		if (cur_util == 0U) {
@@ -165,12 +184,12 @@ static int panfrost_devfreq_get_dev_status(struct device *dev,
 		status->total_time = raw_total;
 		status->busy_time = min_t(u64, raw_total,
 					  div64_u64(raw_total * (u64)smoothed, 100ULL));
+		panfrost_devfreq_reset(pfdevfreq);
 	} else {
-		status->total_time = 0;
-		status->busy_time = 0;
+		smoothed = pfdevfreq->ewma_util;
+		status->total_time = PANFROST_MIN_SAMPLE_NS;
+		status->busy_time = div64_u64(PANFROST_MIN_SAMPLE_NS * (u64)smoothed, 100ULL);
 	}
-
-	panfrost_devfreq_reset(pfdevfreq);
 
 	spin_unlock_irqrestore(&pfdevfreq->lock, irqflags);
 
@@ -184,7 +203,7 @@ static int panfrost_devfreq_get_dev_status(struct device *dev,
 
 static struct devfreq_dev_profile panfrost_devfreq_profile = {
 	.timer = DEVFREQ_TIMER_DELAYED,
-	.polling_ms = 8,
+	.polling_ms = 12,
 	.target = panfrost_devfreq_target,
 	.get_dev_status = panfrost_devfreq_get_dev_status,
 };
@@ -261,7 +280,7 @@ int panfrost_devfreq_init(struct panfrost_device *pfdev)
 
 	panfrost_devfreq_profile.initial_freq = cur_freq;
 
-	pfdevfreq->current_frequency = cur_freq;
+	WRITE_ONCE(pfdevfreq->current_frequency, cur_freq);
 
 	ret = dev_pm_opp_set_opp(dev, opp);
 	dev_pm_opp_put(opp);
@@ -277,8 +296,8 @@ int panfrost_devfreq_init(struct panfrost_device *pfdev)
 
 	dev_pm_opp_put(opp);
 
-	pfdevfreq->gov_data.upthreshold = 40;
-	pfdevfreq->gov_data.downdifferential = 10;
+	pfdevfreq->gov_data.upthreshold = 65;
+	pfdevfreq->gov_data.downdifferential = 15;
 
 	devfreq = devm_devfreq_add_device(dev, &panfrost_devfreq_profile,
 					  DEVFREQ_GOV_SIMPLE_ONDEMAND,
@@ -289,7 +308,7 @@ int panfrost_devfreq_init(struct panfrost_device *pfdev)
 	}
 	pfdevfreq->devfreq = devfreq;
 
-	INIT_WORK(&pfdevfreq->boost_work, panfrost_devfreq_boost_work);
+	INIT_DELAYED_WORK(&pfdevfreq->boost_work, panfrost_devfreq_boost_work);
 	INIT_DELAYED_WORK(&pfdevfreq->boost_release_work,
 			  panfrost_devfreq_boost_release_work);
 	pfdevfreq->last_idle_time = ktime_get();
@@ -329,7 +348,7 @@ void panfrost_devfreq_fini(struct panfrost_device *pfdev)
 	struct panfrost_devfreq *pfdevfreq = &pfdev->pfdevfreq;
 
 	if (pfdevfreq->devfreq) {
-		cancel_work_sync(&pfdevfreq->boost_work);
+		cancel_delayed_work_sync(&pfdevfreq->boost_work);
 		cancel_delayed_work_sync(&pfdevfreq->boost_release_work);
 	}
 
@@ -352,11 +371,14 @@ void panfrost_devfreq_fini(struct panfrost_device *pfdev)
 void panfrost_devfreq_resume(struct panfrost_device *pfdev)
 {
 	struct panfrost_devfreq *pfdevfreq = &pfdev->pfdevfreq;
+	unsigned long irqflags;
 
 	if (!pfdevfreq->devfreq)
 		return;
 
+	spin_lock_irqsave(&pfdevfreq->lock, irqflags);
 	panfrost_devfreq_reset(pfdevfreq);
+	spin_unlock_irqrestore(&pfdevfreq->lock, irqflags);
 
 	devfreq_resume_device(pfdevfreq->devfreq);
 }
@@ -371,10 +393,11 @@ void panfrost_devfreq_suspend(struct panfrost_device *pfdev)
 
 	devfreq_suspend_device(pfdevfreq->devfreq);
 
-	cancel_work_sync(&pfdevfreq->boost_work);
+	cancel_delayed_work_sync(&pfdevfreq->boost_work);
 	cancel_delayed_work_sync(&pfdevfreq->boost_release_work);
 
 	spin_lock_irqsave(&pfdevfreq->lock, irqflags);
+	pfdevfreq->boost_pending = false;
 	pfdevfreq->ewma_util = 0;
 	pfdevfreq->empty_windows = 0;
 	pfdevfreq->last_idle_time = ktime_get();
@@ -395,7 +418,6 @@ void panfrost_devfreq_suspend(struct panfrost_device *pfdev)
 void panfrost_devfreq_record_busy(struct panfrost_devfreq *pfdevfreq)
 {
 	unsigned long irqflags;
-	bool need_boost = false;
 
 	if (!pfdevfreq->devfreq)
 		return;
@@ -409,16 +431,20 @@ void panfrost_devfreq_record_busy(struct panfrost_devfreq *pfdevfreq)
 						    pfdevfreq->last_idle_time));
 
 		if (idle_ns > PANFROST_BOOST_IDLE_GAP_NS &&
-		    READ_ONCE(pfdevfreq->current_frequency) < PANFROST_BOOST_FREQ_HZ)
-			need_boost = true;
+		    READ_ONCE(pfdevfreq->current_frequency) < PANFROST_BOOST_FREQ_HZ) {
+			pfdevfreq->boost_pending = true;
+			mod_delayed_work(system_highpri_wq,
+					 &pfdevfreq->boost_work,
+					 msecs_to_jiffies(PANFROST_BOOST_DELAY_MS));
+		}
+	} else if (pfdevfreq->boost_pending) {
+		pfdevfreq->boost_pending = false;
+		mod_delayed_work(system_highpri_wq, &pfdevfreq->boost_work, 0);
 	}
 
 	pfdevfreq->busy_count++;
 
 	spin_unlock_irqrestore(&pfdevfreq->lock, irqflags);
-
-	if (need_boost)
-		queue_work(system_highpri_wq, &pfdevfreq->boost_work);
 }
 
 void panfrost_devfreq_record_idle(struct panfrost_devfreq *pfdevfreq)
@@ -433,8 +459,13 @@ void panfrost_devfreq_record_idle(struct panfrost_devfreq *pfdevfreq)
 	panfrost_devfreq_update_utilization(pfdevfreq);
 
 	WARN_ON(--pfdevfreq->busy_count < 0);
-	if (pfdevfreq->busy_count <= 0)
+	if (pfdevfreq->busy_count <= 0) {
 		pfdevfreq->last_idle_time = pfdevfreq->time_last_update;
+		if (pfdevfreq->boost_pending) {
+			pfdevfreq->boost_pending = false;
+			cancel_delayed_work(&pfdevfreq->boost_work);
+		}
+	}
 
 	spin_unlock_irqrestore(&pfdevfreq->lock, irqflags);
 }

@@ -24,12 +24,13 @@ struct panfrost_devfreq {
 	struct thermal_cooling_device *cooling;
 	struct devfreq_simple_ondemand_data gov_data;
 	struct dev_pm_qos_request boost_req;
-	struct work_struct boost_work;
+	struct delayed_work boost_work;
 	struct delayed_work boost_release_work;
 	struct icc_path *icc_path;
 	bool opp_of_table_added;
 	bool opp_suspended;
 	bool boost_req_added;
+	bool boost_pending;
 	u32 cur_bw_kbps;
 	struct mutex opp_lock;
 

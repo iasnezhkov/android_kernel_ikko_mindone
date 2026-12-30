@@ -119,6 +119,7 @@
 	mindone_dw9800w: lens@c {
 		compatible = "dongwoon,dw9800w-mindone";
 		reg = <0x0c>;
+		vcamio-supply = <&mindone_vcamio_reg>;
 		vdd-supply = <&mindone_vcamaf_reg>;
 		status = "okay";
 	};

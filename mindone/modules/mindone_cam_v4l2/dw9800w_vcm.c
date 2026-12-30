@@ -30,6 +30,7 @@
 
 struct dw9800w_vcm {
 	struct i2c_client *client;
+	struct regulator *vcamio;
 	struct regulator *vdd;
 	struct v4l2_subdev sd;
 	struct v4l2_ctrl_handler ctrl_handler;
@@ -264,18 +265,32 @@ static int dw9800w_runtime_resume(struct device *dev)
 	struct dw9800w_vcm *vcm = to_dw9800w(sd);
 	int ret;
 
-	if (vcm->vdd) {
-		ret = regulator_enable(vcm->vdd);
+	if (vcm->vcamio) {
+		ret = regulator_enable(vcm->vcamio);
 		if (ret)
 			return ret;
+		usleep_range(1000, 1500);
+	}
+
+	if (vcm->vdd) {
+		ret = regulator_enable(vcm->vdd);
+		if (ret) {
+			if (vcm->vcamio)
+				regulator_disable(vcm->vcamio);
+			return ret;
+		}
 		usleep_range(3000, 3500);
 	}
 
 	mutex_lock(&vcm->lock);
 	ret = dw9800w_hw_init(vcm);
 	mutex_unlock(&vcm->lock);
-	if (ret && vcm->vdd)
-		regulator_disable(vcm->vdd);
+	if (ret) {
+		if (vcm->vdd)
+			regulator_disable(vcm->vdd);
+		if (vcm->vcamio)
+			regulator_disable(vcm->vcamio);
+	}
 	return ret;
 }
 
@@ -291,6 +306,8 @@ static int dw9800w_runtime_suspend(struct device *dev)
 
 	if (vcm->vdd)
 		regulator_disable(vcm->vdd);
+	if (vcm->vcamio)
+		regulator_disable(vcm->vcamio);
 	return 0;
 }
 
@@ -325,6 +342,14 @@ static int dw9800w_probe(struct i2c_client *client)
 	vcm->client = client;
 	mutex_init(&vcm->lock);
 	spin_lock_init(&vcm->state_lock);
+
+	vcm->vcamio = devm_regulator_get_optional(&client->dev, "vcamio");
+	if (IS_ERR(vcm->vcamio)) {
+		ret = PTR_ERR(vcm->vcamio);
+		if (ret == -EPROBE_DEFER)
+			return ret;
+		vcm->vcamio = NULL;
+	}
 
 	vcm->vdd = devm_regulator_get_optional(&client->dev, "vdd");
 	if (IS_ERR(vcm->vdd)) {

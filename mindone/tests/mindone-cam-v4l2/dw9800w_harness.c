@@ -15,6 +15,7 @@ static struct {
 	struct vcm_write_ev writes[128];
 	int write_n;
 	int fail_writes;
+	struct regulator vcamio;
 	struct regulator vdd;
 	int sysfs_created;
 } vsim;
@@ -27,6 +28,7 @@ static void vsim_reset(void)
 	stub_msleep_calls = 0;
 	stub_msleep_last_ms = 0;
 	stub_msleep_total_ms = 0;
+	vsim.vcamio.name = "vcamio";
 	vsim.vdd.name = "vdd";
 }
 
@@ -60,6 +62,8 @@ static int i2c_transfer(struct i2c_adapter *adap, struct i2c_msg *msgs, int num)
 static struct regulator *devm_regulator_get_optional(struct device *dev, const char *id)
 {
 	(void)dev;
+	if (!strcmp(id, "vcamio"))
+		return &vsim.vcamio;
 	if (!strcmp(id, "vdd"))
 		return &vsim.vdd;
 	return ERR_PTR(-ENODEV);
@@ -198,18 +202,18 @@ static void case_pm_runtime_safety(void)
 	assert(vcm->target_pos == 420);
 
 	assert(dw9800w_runtime_resume(&client.dev) == 0);
-	assert(vsim.vdd.enabled == 1);
+	assert(vsim.vcamio.enabled == 1 && vsim.vdd.enabled == 1);
 	assert(vcm->initialized);
 	assert(vcm->current_pos == 420);
 
 	assert(dw9800w_runtime_suspend(&client.dev) == 0);
-	assert(vsim.vdd.enabled == 0);
+	assert(vsim.vcamio.enabled == 0 && vsim.vdd.enabled == 0);
 	assert(!vcm->initialized);
 	assert(vcm->current_pos == 0);
 
 	vsim.fail_writes = -ENXIO;
 	assert(dw9800w_runtime_resume(&client.dev) == -ENXIO);
-	assert(vsim.vdd.enabled == 0);
+	assert(vsim.vcamio.enabled == 0 && vsim.vdd.enabled == 0);
 	vsim.fail_writes = 0;
 
 	dw9800w_remove(&client);
