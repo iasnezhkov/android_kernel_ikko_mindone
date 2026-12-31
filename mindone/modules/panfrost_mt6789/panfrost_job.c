@@ -44,6 +44,8 @@ struct panfrost_job_slot {
 	struct panfrost_queue_state queue[NUM_JOB_SLOTS];
 	struct workqueue_struct *submit_wq;
 	spinlock_t job_lock;
+	atomic64_t submit_seq;
+	u64 clean_inv_done_upto;
 	int irq;
 };
 
@@ -194,6 +196,103 @@ panfrost_enqueue_job(struct panfrost_device *pfdev, int slot,
 	return 1;
 }
 
+static bool panfrost_fence_is_local(struct panfrost_device *pfdev,
+				    struct dma_fence *fence)
+{
+	struct drm_sched_fence *sf;
+	unsigned int i;
+
+	if (fence->ops == &panfrost_fence_ops)
+		return to_panfrost_fence(fence)->dev == pfdev->ddev;
+
+	sf = to_drm_sched_fence(fence);
+	if (!sf)
+		return false;
+
+	for (i = 0; i < NUM_JOB_SLOTS; i++) {
+		if (sf->sched == &pfdev->js->queue[i].sched)
+			return true;
+	}
+
+	return false;
+}
+
+static bool panfrost_job_has_ext_dep(struct panfrost_device *pfdev,
+				     struct panfrost_job *job)
+{
+	struct dma_fence *fence;
+	unsigned long index;
+
+	xa_for_each(&job->base.dependencies, index, fence) {
+		if (!dma_fence_is_signaled(fence) &&
+		    !panfrost_fence_is_local(pfdev, fence))
+			return true;
+	}
+
+	return false;
+}
+
+static bool panfrost_job_has_failed_dep(struct panfrost_job *job)
+{
+	struct dma_fence *fence;
+	unsigned long index;
+
+	xa_for_each(&job->base.dependencies, index, fence) {
+		if (READ_ONCE(fence->error))
+			return true;
+	}
+
+	return false;
+}
+
+static void panfrost_job_record_submit(struct panfrost_device *pfdev,
+				       struct panfrost_job *job)
+{
+	job->has_ext_dep = panfrost_job_has_ext_dep(pfdev, job);
+	job->submit_seq = (u64)atomic64_inc_return(&pfdev->js->submit_seq);
+}
+
+static u32 panfrost_job_select_flush_cfg(struct panfrost_device *pfdev,
+					 struct panfrost_job *job)
+{
+	u32 flush_cfg;
+
+	if (panfrost_has_hw_feature(pfdev, HW_FEATURE_CLEAN_ONLY_SAFE)) {
+		bool need_inv = job->has_ext_dep ||
+				job->submit_seq > pfdev->js->clean_inv_done_upto ||
+				panfrost_job_has_failed_dep(job);
+
+		if (need_inv) {
+			job->inv_capture_seq =
+				(u64)atomic64_read_acquire(&pfdev->js->submit_seq);
+			return JS_CONFIG_START_FLUSH_CLEAN_INVALIDATE |
+			       JS_CONFIG_END_FLUSH_CLEAN;
+		}
+
+		job->inv_capture_seq = 0;
+		return (panfrost_has_hw_feature(pfdev,
+						HW_FEATURE_FLUSH_INV_SHADER_OTHER) ?
+			JS_CONFIG_START_FLUSH_INV_SHADER_OTHER :
+			JS_CONFIG_START_FLUSH_CLEAN_INVALIDATE) |
+		       JS_CONFIG_END_FLUSH_CLEAN;
+	}
+
+	job->inv_capture_seq = 0;
+	flush_cfg = JS_CONFIG_START_FLUSH_CLEAN_INVALIDATE |
+		    JS_CONFIG_END_FLUSH_CLEAN_INVALIDATE;
+	if (panfrost_has_hw_feature(pfdev, HW_FEATURE_FLUSH_REDUCTION))
+		flush_cfg |= JS_CONFIG_ENABLE_FLUSH_REDUCTION;
+	return flush_cfg;
+}
+
+static void panfrost_job_complete_flush(struct panfrost_device *pfdev,
+					struct panfrost_job *job)
+{
+	if (job->jc && !job->done_fence->error &&
+	    job->inv_capture_seq > pfdev->js->clean_inv_done_upto)
+		pfdev->js->clean_inv_done_upto = job->inv_capture_seq;
+}
+
 static int panfrost_job_hw_submit(struct panfrost_job *job, int js)
 {
 	struct panfrost_device *pfdev = job->pfdev;
@@ -247,21 +346,11 @@ static int panfrost_job_hw_submit(struct panfrost_job *job, int js)
 			}
 		}
 		cfg |= JS_CONFIG_THREAD_PRI(thread_pri) |
-			JS_CONFIG_START_FLUSH_CLEAN_INVALIDATE |
-			JS_CONFIG_END_FLUSH_CLEAN_INVALIDATE |
 			panfrost_get_job_chain_flag(job);
 	}
 
-	if (panfrost_has_hw_feature(pfdev, HW_FEATURE_FLUSH_REDUCTION))
-		cfg |= JS_CONFIG_ENABLE_FLUSH_REDUCTION;
-
 	if (panfrost_has_hw_issue(pfdev, HW_ISSUE_10649))
 		cfg |= JS_CONFIG_START_MMU;
-
-	job_write(pfdev, JS_CONFIG_NEXT(js), cfg);
-
-	if (panfrost_has_hw_feature(pfdev, HW_FEATURE_FLUSH_REDUCTION))
-		job_write(pfdev, JS_FLUSH_ID_NEXT(js), job->flush_id);
 
 	{
 		unsigned long flags;
@@ -278,6 +367,11 @@ static int panfrost_job_hw_submit(struct panfrost_job *job, int js)
 		subslot = panfrost_enqueue_job(pfdev, js, job);
 
 		if (!atomic_read(&pfdev->reset.pending)) {
+			cfg |= panfrost_job_select_flush_cfg(pfdev, job);
+			job_write(pfdev, JS_CONFIG_NEXT(js), cfg);
+			if (cfg & JS_CONFIG_ENABLE_FLUSH_REDUCTION)
+				job_write(pfdev, JS_FLUSH_ID_NEXT(js), job->flush_id);
+
 			job->is_profiled = pfdev->profile_mode &&
 					   !READ_ONCE(job->jm_ctx->killed);
 
@@ -294,6 +388,8 @@ static int panfrost_job_hw_submit(struct panfrost_job *job, int js)
 			dev_dbg(pfdev->dev,
 				"JS: Submitting atom %p to js[%d][%d] with head=0x%llx AS %d",
 				job, js, subslot, jc_head, cfg & 0xf);
+		} else {
+			job->inv_capture_seq = 0;
 		}
 		spin_unlock_irqrestore(&pfdev->js->job_lock, flags);
 	}
@@ -359,6 +455,8 @@ int panfrost_job_push(struct panfrost_job *job)
 					     &job->base, job->write_bo_count);
 	if (ret)
 		goto unlock;
+
+	panfrost_job_record_submit(pfdev, job);
 
 	mutex_lock(&pfdev->sched_lock);
 	if (job->jm_ctx->killed) {
@@ -487,7 +585,7 @@ void panfrost_job_enable_interrupts(struct panfrost_device *pfdev)
 
 void panfrost_job_set_irq_affinity(struct panfrost_device *pfdev)
 {
-	static const unsigned int cpus[] = { 5, 4, 1 };
+	static const unsigned int cpus[] = { 6, 7, 5 };
 	unsigned int i;
 
 	if (!pfdev->js || pfdev->js->irq < 0)
@@ -558,6 +656,7 @@ static bool panfrost_job_handle_err(struct panfrost_device *pfdev,
 static void panfrost_job_handle_done(struct panfrost_device *pfdev,
 				     struct panfrost_job *job)
 {
+	panfrost_job_complete_flush(pfdev, job);
 	job->jc = 0;
 	panfrost_mmu_as_put(pfdev, job->mmu);
 	panfrost_devfreq_record_idle(&pfdev->pfdevfreq);
@@ -957,6 +1056,7 @@ int panfrost_job_init(struct panfrost_device *pfdev)
 
 	INIT_WORK(&pfdev->reset.work, panfrost_reset_work);
 	spin_lock_init(&js->job_lock);
+	atomic64_set(&js->submit_seq, 0);
 
 	js->irq = platform_get_irq_byname(to_platform_device(pfdev->dev), "job");
 	if (js->irq < 0)

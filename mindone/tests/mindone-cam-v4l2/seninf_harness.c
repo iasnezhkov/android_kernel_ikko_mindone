@@ -15,10 +15,13 @@ static struct {
 	unsigned long last_opp_freq;
 	int sysfs_created;
 	int link_count;
+	int link_fail_rc;
 	u32 last_link_flags;
 	int sensor_stream_calls;
 	int sensor_streaming;
 	int sensor_stream_fail_rc;
+	int sensor_sof_calls;
+	u64 last_sensor_sof_ns;
 	bool sensor_has_pdaf;
 } ssim;
 
@@ -143,6 +146,8 @@ static int media_create_pad_link(struct media_entity *src, u16 src_pad,
 				 struct media_entity *sink, u16 sink_pad, u32 flags)
 {
 	(void)src; (void)src_pad; (void)sink; (void)sink_pad;
+	if (ssim.link_fail_rc)
+		return ssim.link_fail_rc;
 	ssim.link_count++;
 	ssim.last_link_flags = flags;
 	return 0;
@@ -189,6 +194,22 @@ static int mock_sensor_get_frame_desc(struct v4l2_subdev *sd, unsigned int pad,
 	return 0;
 }
 
+static long mock_sensor_command(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
+{
+	const struct mindone_frame_sync *sync = arg;
+
+	(void)sd;
+	if (cmd == MINDONE_V4L2_CMD_SOF) {
+		ssim.sensor_sof_calls++;
+		ssim.last_sensor_sof_ns = sync ? sync->sof_boottime_ns : 0;
+		return 0;
+	}
+	return -ENOTTY;
+}
+
+static const struct v4l2_subdev_core_ops mock_sensor_core_ops = {
+	.command = mock_sensor_command,
+};
 static const struct v4l2_subdev_video_ops mock_sensor_video_ops = {
 	.s_stream = mock_sensor_s_stream,
 };
@@ -196,6 +217,7 @@ static const struct v4l2_subdev_pad_ops mock_sensor_pad_ops = {
 	.get_frame_desc = mock_sensor_get_frame_desc,
 };
 static const struct v4l2_subdev_ops mock_sensor_ops = {
+	.core = &mock_sensor_core_ops,
 	.video = &mock_sensor_video_ops,
 	.pad = &mock_sensor_pad_ops,
 };
@@ -224,6 +246,12 @@ static void case_mux_routing(void)
 	assert(seninf_command(&seninf->sd, MINDONE_V4L2_CMD_SENINF_ROUTE, &r_pdaf) == 0);
 	assert(seninf_s_stream(&seninf->sd, 1) == 0);
 	assert(seninf->stream_count == 1 && ssim.sensor_streaming == 1 && ssim.clk_enabled == 1);
+	{
+		struct mindone_frame_sync sync = { .sof_boottime_ns = 123456789ULL, .sequence = 7 };
+
+		assert(seninf_command(&seninf->sd, MINDONE_V4L2_CMD_SOF, &sync) == 0);
+		assert(ssim.sensor_sof_calls == 1 && ssim.last_sensor_sof_ns == 123456789ULL);
+	}
 	assert(ssim.last_opp_freq == SENINF_OPP_RATE_CAMSV_HZ && ssim.vcore.uv == 650000);
 
 	void __iomem *pbase = seninf_port_base(seninf);
@@ -333,7 +361,21 @@ static void case_dphy_symmetry_and_lifetime(void)
 	seninf_phy_power_ctrl(seninf, false);
 
 	seninf_async_unbind(&seninf->notifier, &src_sd, NULL);
-	assert(seninf->src_sd == NULL);
+	assert(seninf->src_sd == NULL && seninf->src_sync_sd == NULL);
+	{
+		int before = ssim.sensor_sof_calls;
+		struct mindone_frame_sync sync = { .sof_boottime_ns = 999ULL, .sequence = 9 };
+
+		assert(seninf_command(&seninf->sd, MINDONE_V4L2_CMD_SOF, &sync) == 0);
+		assert(ssim.sensor_sof_calls == before);
+
+		ssim.link_fail_rc = -ENOMEM;
+		assert(seninf_async_bound(&seninf->notifier, &src_sd, NULL) == -ENOMEM);
+		ssim.link_fail_rc = 0;
+		assert(seninf->src_sd == NULL && seninf->src_sync_sd == NULL);
+		assert(seninf_command(&seninf->sd, MINDONE_V4L2_CMD_SOF, &sync) == 0);
+		assert(ssim.sensor_sof_calls == before);
+	}
 
 	mtk_seninf_isp6s_remove(&pdev);
 	assert(ssim.sysfs_created == 0 && ssim.opp_added == 0);

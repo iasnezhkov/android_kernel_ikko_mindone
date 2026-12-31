@@ -23,7 +23,7 @@ POWER_ACTOR_OPS = ('get_requested_power', 'state2power', 'power2state')
 GOVERNED_TYPES = ('passive', 'active')
 MUTANTS = (
     ('aggregate-zone-loses-its-polling', 'base',
-     ('soc_max {\n\t\t\tpolling-delay = <1000>;', 'soc_max {\n\t\t\tpolling-delay = <0>;')),
+     ('soc_max {\n\t\t\tpolling-delay = <5000>;', 'soc_max {\n\t\t\tpolling-delay = <0>;')),
     ('cpu-big1-loses-passive-polling', 'base',
      ('cpu_big1 {\n\t\t\tpolling-delay = <0>;\n\t\t\tpolling-delay-passive = <250>;',
       'cpu_big1 {\n\t\t\tpolling-delay = <0>;\n\t\t\tpolling-delay-passive = <0>;')),

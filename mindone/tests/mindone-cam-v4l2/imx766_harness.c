@@ -727,7 +727,12 @@ static void case_power_symmetry_and_ois(void)
 	assert(isim.vcama_gpio.val == 0 && isim.vcamd_gpio.val == 0);
 
 	isim.pwr_log_n = 0;
+	stub_usleep_calls = 0;
+	stub_usleep_total_us = 0;
+	stub_usleep_last_us = 0;
 	assert(imx766_power_on(&client.dev) == 0);
+	assert(stub_usleep_total_us <= 12000UL);
+	assert(stub_usleep_last_us >= 5000UL);
 	assert(sensor->ois_powered);
 	assert(isim.ois_client.dev.pm_usage == 1);
 	assert(strcmp(isim.pwr_log[isim.pwr_log_n - 1].tag, "ois") == 0 &&
@@ -775,6 +780,7 @@ static void case_power_symmetry_and_ois(void)
 	assert(sensor->hw_initialized);
 	assert(imx766_suspend(&client.dev) == -EBUSY);
 	assert(sensor->prewarm_work.disabled == 0);
+	assert(sensor->ae_work.disabled == 0);
 	size_t cold_writes = isim.i2c_log_n;
 	assert(cold_writes > 50);
 	assert(imx766_s_stream(&sensor->sd, 0) == 0);
@@ -820,6 +826,10 @@ static void case_power_symmetry_and_ois(void)
 	sensor->prewarm_work.scheduled = 0;
 	sensor->prewarm_work.func(&sensor->prewarm_work);
 	assert(sensor->hw_initialized);
+	assert(sensor->hw_mode == &imx766_modes[0]);
+	assert(sensor->hw_qsc_en == 0);
+	assert(sensor->hw_orientation == 0);
+	assert(!sensor->eeprom_attempted && !sensor->qsc_attempted);
 	assert(sensor->cold_boot_count == 4);
 	assert(client.dev.pm_usage == 0);
 	assert(client.dev.pm_autosuspend_ms == 1500);
@@ -827,8 +837,23 @@ static void case_power_symmetry_and_ois(void)
 	isim.i2c_log_n = 0;
 	assert(imx766_s_stream(&sensor->sd, 1) == 0);
 	assert(sensor->cold_boot_count == 4 && sensor->warm_reopen_count == 2);
-	assert(isim.i2c_log_n < cold_writes / 2);
+	assert(isim.i2c_log_n < 20);
 	assert(imx766_s_stream(&sensor->sd, 0) == 0);
+
+	client.dev.pm_active = 1;
+	assert(imx766_suspend(&client.dev) == 0);
+	assert(imx766_resume(&client.dev) == 0);
+	isim.i2c_fail_addr = client.addr;
+	isim.i2c_fail_rc = -EIO;
+	assert(sensor->sd.internal_ops->open(&sensor->sd, NULL) == 0);
+	assert(sensor->prewarm_work.scheduled == 1);
+	sensor->prewarm_work.scheduled = 0;
+	sensor->prewarm_work.func(&sensor->prewarm_work);
+	isim.i2c_fail_addr = 0;
+	isim.i2c_fail_rc = 0;
+	assert(!sensor->hw_initialized && sensor->hw_mode == NULL);
+	assert(client.dev.pm_usage == 0 && client.dev.pm_autosuspend_ms == 0);
+	assert(sensor->cold_boot_count == 4);
 
 	client.dev.pm_active = 1;
 	assert(imx766_suspend(&client.dev) == 0);
@@ -846,11 +871,193 @@ static void case_power_symmetry_and_ois(void)
 	assert(sensor->removing);
 	assert(sensor->prewarm_work.disabled == 1);
 	assert(sensor->prewarm_work.scheduled == 0);
+	assert(sensor->ae_work.disabled == 1);
+	assert(sensor->ae_work.scheduled == 0);
 	assert(sensor->sd.internal_ops->open(&sensor->sd, NULL) == 0);
 	assert(sensor->prewarm_work.scheduled == 0);
 	assert(!schedule_work(&sensor->prewarm_work));
 	assert(sensor->prewarm_work.scheduled == 0);
 	assert(stub_slow_target_hz == 0);
+	stub_free_devm();
+}
+
+static void case_sof_ae_sync(void)
+{
+	struct i2c_adapter adap;
+	struct i2c_client client;
+	struct mindone_imx766 *sensor = setup_sensor(&adap, &client);
+	struct mindone_frame_sync sync;
+	int log_before;
+
+	assert(imx766_command(&sensor->sd, 0xdeadbeefU, NULL) == -ENOTTY);
+	sensor->cur_mode = &imx766_modes[0];
+	client.dev.pm_active = 0;
+	assert(imx766_s_stream(&sensor->sd, 1) == 0);
+	assert(sensor->streaming && sensor->sof_streaming);
+	assert(sensor->sof_fll == imx766_modes[0].frame_length);
+
+	stub_boot_ns = 100000000000ULL;
+	memset(&sync, 0, sizeof(sync));
+	sync.sof_boottime_ns = stub_boot_ns;
+	sync.sequence = 1;
+	assert(imx766_command(&sensor->sd, MINDONE_V4L2_CMD_SOF, &sync) == 0);
+	assert(sensor->last_sof_ns == 100000000000ULL);
+	assert(sensor->ae_work.scheduled == 0);
+
+	stub_boot_ns = 100005000000ULL;
+	log_before = isim.i2c_log_n;
+	sensor->vblank->val = (s32)(imx766_modes[0].frame_length - imx766_modes[0].height);
+	sensor->exposure->val = 800;
+	sensor->analogue_gain->val = 128;
+	mutex_lock(&sensor->lock);
+	assert(imx766_set_ctrl(sensor->vblank) == 0);
+	mutex_unlock(&sensor->lock);
+	assert(!sensor->ae_pending && sensor->ae_work.scheduled == 0);
+	assert(isim.i2c_log_n > log_before);
+	assert((((u16)isim.sensor_regs[0x0202] << 8) | isim.sensor_regs[0x0203]) == 800U);
+	assert((((u16)isim.sensor_regs[0x0204] << 8) | isim.sensor_regs[0x0205]) == 8192U);
+
+	stub_boot_ns = 100035200000ULL;
+	log_before = isim.i2c_log_n;
+	sensor->exposure->val = 1200;
+	sensor->analogue_gain->val = 256;
+	mutex_lock(&sensor->lock);
+	assert(imx766_set_ctrl(sensor->vblank) == 0);
+	mutex_unlock(&sensor->lock);
+	assert(sensor->ae_pending && sensor->ae_work.scheduled == 0);
+	assert(isim.i2c_log_n == log_before);
+	assert((((u16)isim.sensor_regs[0x0202] << 8) | isim.sensor_regs[0x0203]) == 800U);
+
+	sensor->exposure->val = 1400;
+	sensor->analogue_gain->val = 512;
+	mutex_lock(&sensor->lock);
+	assert(imx766_set_ctrl(sensor->vblank) == 0);
+	mutex_unlock(&sensor->lock);
+	assert(sensor->ae_pending && sensor->pending_exposure == 1400U && sensor->pending_gain == 512U);
+	assert(isim.i2c_log_n == log_before);
+
+	stub_boot_ns = 100035907736ULL;
+	sync.sof_boottime_ns = stub_boot_ns;
+	sync.sequence = 2;
+	assert(imx766_command(&sensor->sd, MINDONE_V4L2_CMD_SOF, &sync) == 0);
+	assert(sensor->ae_work.scheduled == 1);
+	sensor->ae_work.scheduled = 0;
+	sensor->ae_work.func(&sensor->ae_work);
+	assert(!sensor->ae_pending);
+	assert((((u16)isim.sensor_regs[0x0202] << 8) | isim.sensor_regs[0x0203]) == 1400U);
+	assert((((u16)isim.sensor_regs[0x0204] << 8) | isim.sensor_regs[0x0205]) == imx766_gain_to_reg(512, false));
+
+	stub_boot_ns = 100040000000ULL;
+	sensor->vblank->val = (s32)(4408U - imx766_modes[0].height);
+	sensor->exposure->val = 2000;
+	sensor->analogue_gain->val = 256;
+	mutex_lock(&sensor->lock);
+	assert(imx766_set_ctrl(sensor->vblank) == 0);
+	mutex_unlock(&sensor->lock);
+	assert(!sensor->ae_pending);
+	assert(sensor->next_sof_fll == 4408U);
+	assert(sensor->sof_fll == imx766_modes[0].frame_length);
+
+	stub_boot_ns = 100071815472ULL;
+	sync.sof_boottime_ns = stub_boot_ns;
+	sync.sequence = 3;
+	assert(imx766_command(&sensor->sd, MINDONE_V4L2_CMD_SOF, &sync) == 0);
+	assert(sensor->sof_fll == 4408U);
+
+	stub_boot_ns = 100107000000ULL;
+	log_before = isim.i2c_log_n;
+	sensor->exposure->val = 2100;
+	mutex_lock(&sensor->lock);
+	assert(imx766_set_ctrl(sensor->vblank) == 0);
+	mutex_unlock(&sensor->lock);
+	assert(!sensor->ae_pending && isim.i2c_log_n > log_before);
+
+	stub_boot_ns = 100120500000ULL;
+	log_before = isim.i2c_log_n;
+	sensor->exposure->val = 2200;
+	mutex_lock(&sensor->lock);
+	assert(imx766_set_ctrl(sensor->vblank) == 0);
+	mutex_unlock(&sensor->lock);
+	assert(sensor->ae_pending && isim.i2c_log_n == log_before);
+
+	stub_boot_ns = 100250000000ULL;
+	log_before = isim.i2c_log_n;
+	sensor->exposure->val = 2300;
+	mutex_lock(&sensor->lock);
+	assert(imx766_set_ctrl(sensor->vblank) == 0);
+	mutex_unlock(&sensor->lock);
+	assert(!sensor->ae_pending && isim.i2c_log_n > log_before);
+	assert((((u16)isim.sensor_regs[0x0202] << 8) | isim.sensor_regs[0x0203]) == 2300U);
+
+	stub_boot_ns = 100250000000ULL;
+	sync.sof_boottime_ns = stub_boot_ns;
+	sync.sequence = 4;
+	assert(imx766_command(&sensor->sd, MINDONE_V4L2_CMD_SOF, &sync) == 0);
+	stub_boot_ns = 100255000000ULL;
+	sensor->vblank->val = (s32)(imx766_modes[0].frame_length - imx766_modes[0].height);
+	sensor->exposure->val = 80000;
+	sensor->analogue_gain->val = 256;
+	mutex_lock(&sensor->lock);
+	assert(imx766_set_ctrl(sensor->vblank) == 0);
+	mutex_unlock(&sensor->lock);
+	assert(!sensor->ae_pending);
+	assert(sensor->next_sof_lshift == 1);
+	assert(sensor->next_sof_fll == 40048U);
+
+	stub_boot_ns = 100300000000ULL;
+	sync.sof_boottime_ns = stub_boot_ns;
+	sync.sequence = 5;
+	assert(imx766_command(&sensor->sd, MINDONE_V4L2_CMD_SOF, &sync) == 0);
+	assert(sensor->sof_lshift == 1 && sensor->sof_fll == 40048U);
+
+	stub_boot_ns = 100300000000ULL + 454000000ULL;
+	log_before = isim.i2c_log_n;
+	sensor->exposure->val = 80100;
+	mutex_lock(&sensor->lock);
+	assert(imx766_set_ctrl(sensor->vblank) == 0);
+	mutex_unlock(&sensor->lock);
+	assert(!sensor->ae_pending && isim.i2c_log_n > log_before);
+
+	stub_boot_ns = 100300000000ULL + 907000000ULL;
+	log_before = isim.i2c_log_n;
+	sensor->exposure->val = 80200;
+	sensor->analogue_gain->val = 512;
+	mutex_lock(&sensor->lock);
+	assert(imx766_set_ctrl(sensor->vblank) == 0);
+	mutex_unlock(&sensor->lock);
+	assert(sensor->ae_pending && isim.i2c_log_n == log_before);
+
+	stub_boot_ns = 100300000000ULL + 909000000ULL;
+	sync.sof_boottime_ns = stub_boot_ns;
+	sync.sequence = 6;
+	assert(imx766_command(&sensor->sd, MINDONE_V4L2_CMD_SOF, &sync) == 0);
+	assert(sensor->ae_work.scheduled == 1);
+	sensor->ae_work.scheduled = 0;
+	sensor->ae_work.func(&sensor->ae_work);
+	assert(!sensor->ae_pending);
+	assert((((u16)isim.sensor_regs[0x0202] << 8) | isim.sensor_regs[0x0203]) == 40100U);
+
+	stub_boot_ns = 100300000000ULL + 909000000ULL + 907000000ULL;
+	sensor->exposure->val = 2400;
+	mutex_lock(&sensor->lock);
+	assert(imx766_set_ctrl(sensor->vblank) == 0);
+	mutex_unlock(&sensor->lock);
+	assert(sensor->ae_pending);
+	assert(imx766_s_stream(&sensor->sd, 0) == 0);
+	assert(!sensor->streaming && !sensor->sof_streaming && !sensor->ae_pending);
+	assert(sensor->ae_work.cancelled > 0);
+	log_before = isim.i2c_log_n;
+	sensor->ae_work.func(&sensor->ae_work);
+	assert(isim.i2c_log_n == log_before);
+
+	client.dev.pm_active = 1;
+	assert(imx766_suspend(&client.dev) == 0);
+	assert(sensor->ae_work.disabled == 1 && sensor->prewarm_work.disabled == 1);
+	assert(imx766_resume(&client.dev) == 0);
+	assert(sensor->ae_work.disabled == 0 && sensor->prewarm_work.disabled == 0);
+
+	client.dev.pm_active = 0;
+	imx766_remove(&client);
 	stub_free_devm();
 }
 
@@ -865,6 +1072,8 @@ int main(int argc, char **argv)
 		case_qsc_and_thermal();
 	else if (!strcmp(argv[1], "power-symmetry-and-ois"))
 		case_power_symmetry_and_ois();
+	else if (!strcmp(argv[1], "sof-ae-sync"))
+		case_sof_ae_sync();
 	else
 		return 2;
 	printf("PASS imx766:%s\n", argv[1]);

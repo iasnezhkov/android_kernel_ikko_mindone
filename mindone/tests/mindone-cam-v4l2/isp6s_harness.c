@@ -209,7 +209,14 @@ static struct {
 	int seninf_stream_on;
 	int seninf_stream_fail_rc;
 	int seninf_route_calls;
+	int seninf_sof_calls;
+	u64 last_seninf_sof_ns;
 	int sysfs_created;
+	int link_calls;
+	int link_fail_at;
+	int link_fail_rc;
+	int remove_links_calls;
+	struct media_entity *removed_entities[8];
 	int v4l2_frame_sync_events;
 	u32 last_frame_sync_seq;
 } psim;
@@ -460,7 +467,17 @@ static void dev_pm_domain_detach(struct device *dev, bool power_off)
 static int media_create_pad_link(struct media_entity *src, u16 sp, struct media_entity *sink, u16 dp, u32 fl)
 {
 	(void)src; (void)sp; (void)sink; (void)dp; (void)fl;
+	psim.link_calls++;
+	if (psim.link_fail_at && psim.link_calls == psim.link_fail_at)
+		return psim.link_fail_rc;
 	return 0;
+}
+
+static void media_entity_remove_links(struct media_entity *entity)
+{
+	if (psim.remove_links_calls < (int)ARRAY_SIZE(psim.removed_entities))
+		psim.removed_entities[psim.remove_links_calls] = entity;
+	psim.remove_links_calls++;
 }
 
 static int device_create_file(struct device *dev, const struct device_attribute *attr)
@@ -509,7 +526,14 @@ static long mock_flash_cmd(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 
 static long mock_seninf_cmd(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 {
-	(void)sd; (void)cmd; (void)arg;
+	const struct mindone_frame_sync *sync = arg;
+
+	(void)sd;
+	if (cmd == MINDONE_V4L2_CMD_SOF) {
+		psim.seninf_sof_calls++;
+		psim.last_seninf_sof_ns = sync ? sync->sof_boottime_ns : 0;
+		return 0;
+	}
 	psim.seninf_route_calls++;
 	return 0;
 }
@@ -646,6 +670,7 @@ static void case_vb2_state_machine(void)
 	assert(isp->last_sync.sof_boottime_ns == 95000000000ULL);
 	assert(isp->last_sync.vcm_code == 333);
 	assert(psim.flash_sof_calls == 1 && psim.last_flash_boot_ns == 95000000000ULL);
+	assert(psim.seninf_sof_calls == 1 && psim.last_seninf_sof_ns == 95000000000ULL);
 	assert(psim.v4l2_frame_sync_events == 1 && psim.last_frame_sync_seq == 0);
 	{
 		struct v4l2_fh fh = { 0 };
@@ -769,8 +794,43 @@ static void case_mutual_exclusion_and_pm(void)
 	assert(isp6s_start_streaming(&isp->raw_node.queue, 1) == 0);
 	assert(psim.seninf_stream_on == 1 && isp->seninf_stream_nodes == BIT(ISP6S_NODE_CAMSV_RAW));
 	isp6s_async_unbind(&isp->notifier, &seninf_sd, NULL);
-	assert(isp->seninf_sd == NULL && isp->seninf_stream_nodes == 0);
+	assert(isp->seninf_sd == NULL && isp->seninf_sync_sd == NULL && isp->seninf_stream_nodes == 0);
+	{
+		int sof_before = psim.seninf_sof_calls;
+
+		psim.link_calls = 0;
+		psim.link_fail_at = 1;
+		psim.link_fail_rc = -ENOMEM;
+		psim.remove_links_calls = 0;
+		assert(isp6s_async_bound(&isp->notifier, &seninf_sd, NULL) == -ENOMEM);
+		assert(isp->seninf_sd == NULL && isp->seninf_sync_sd == NULL);
+		assert(psim.remove_links_calls == 0);
+
+		psim.link_calls = 0;
+		psim.link_fail_at = 2;
+		psim.remove_links_calls = 0;
+		assert(isp6s_async_bound(&isp->notifier, &seninf_sd, NULL) == -ENOMEM);
+		assert(isp->seninf_sd == NULL && isp->seninf_sync_sd == NULL);
+		assert(psim.remove_links_calls == 1 &&
+		       psim.removed_entities[0] == &isp->raw_node.vdev.entity);
+
+		psim.link_calls = 0;
+		psim.link_fail_at = 3;
+		psim.remove_links_calls = 0;
+		assert(isp6s_async_bound(&isp->notifier, &seninf_sd, NULL) == -ENOMEM);
+		assert(isp->seninf_sd == NULL && isp->seninf_sync_sd == NULL);
+		assert(psim.remove_links_calls == 2 &&
+		       psim.removed_entities[0] == &isp->pdaf_node.vdev.entity &&
+		       psim.removed_entities[1] == &isp->raw_node.vdev.entity);
+
+		isp6s_notify_sync(&isp->raw_node, MINDONE_V4L2_CMD_SOF, 1234ULL, 1U);
+		assert(psim.seninf_sof_calls == sof_before);
+
+		psim.link_fail_at = 0;
+		psim.link_fail_rc = 0;
+	}
 	assert(isp6s_async_bound(&isp->notifier, &seninf_sd, NULL) == 0);
+	assert(isp->seninf_sd == &seninf_sd && isp->seninf_sync_sd == &seninf_sd);
 	psim.seninf_stream_on = 0;
 	int off_before = psim.seninf_stream_off_calls;
 	isp6s_stop_streaming(&isp->raw_node.queue);

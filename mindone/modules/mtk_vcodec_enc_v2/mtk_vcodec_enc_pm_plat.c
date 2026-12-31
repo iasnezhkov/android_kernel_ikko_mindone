@@ -243,16 +243,19 @@ static void mtk_enc_tput_deinit(struct mtk_vcodec_dev *dev)
 		vfree(dev->venc_tput);
 		dev->venc_tput = 0;
 	}
+	dev->venc_tput_cnt = 0;
 
 	if (dev->venc_cfg) {
 		vfree(dev->venc_cfg);
 		dev->venc_cfg = 0;
 	}
+	dev->venc_cfg_cnt = 0;
 
 	if (dev->venc_port_bw) {
 		vfree(dev->venc_port_bw);
 		dev->venc_port_bw = 0;
 	}
+	dev->venc_port_cnt = 0;
 }
 
 void mtk_prepare_venc_dvfs(struct mtk_vcodec_dev *dev)
@@ -264,7 +267,8 @@ void mtk_prepare_venc_dvfs(struct mtk_vcodec_dev *dev)
 	int i = 0;
 	bool tput_ret;
 
-	INIT_LIST_HEAD(&dev->venc_dvfs_inst);
+	if (!dev->venc_dvfs_inst.next)
+		INIT_LIST_HEAD(&dev->venc_dvfs_inst);
 
 	ret = dev_pm_opp_of_add_table(&dev->plat_dev->dev);
 	if (ret < 0) {
@@ -275,8 +279,9 @@ void mtk_prepare_venc_dvfs(struct mtk_vcodec_dev *dev)
 
 	dev->venc_reg = devm_regulator_get(&dev->plat_dev->dev,
 						"dvfsrc-vcore");
-	if (dev->venc_reg == 0) {
+	if (IS_ERR_OR_NULL(dev->venc_reg)) {
 		mtk_v4l2_debug(0, "[VENC] Failed to get regulator");
+		dev->venc_reg = NULL;
 		return;
 	}
 
@@ -297,7 +302,9 @@ void mtk_prepare_venc_dvfs(struct mtk_vcodec_dev *dev)
 void mtk_unprepare_venc_dvfs(struct mtk_vcodec_dev *dev)
 {
 #if ENC_DVFS
+	mutex_lock(&dev->enc_dvfs_mutex);
 	mtk_enc_tput_deinit(dev);
+	mutex_unlock(&dev->enc_dvfs_mutex);
 #endif
 }
 
@@ -355,8 +362,13 @@ void set_venc_opp(struct mtk_vcodec_dev *dev, u32 freq)
 	int ret = 0;
 	unsigned long freq_64 = (unsigned long)freq;
 
-	if (dev->venc_reg != 0) {
+	if (!IS_ERR_OR_NULL(dev->venc_reg)) {
 		opp = dev_pm_opp_find_freq_ceil(&dev->plat_dev->dev, &freq_64);
+		if (IS_ERR(opp)) {
+			mtk_v4l2_debug(0, "[VENC] Failed to find opp for freq %u (%ld)",
+				freq, PTR_ERR(opp));
+			return;
+		}
 		volt = dev_pm_opp_get_voltage(opp);
 		dev_pm_opp_put(opp);
 
@@ -377,6 +389,11 @@ void mtk_venc_dvfs_begin_inst(struct mtk_vcodec_ctx *ctx)
 		update_freq(ctx->dev, MTK_INST_ENCODER);
 		mtk_v4l2_debug(4, "[VENC] freq %u", ctx->dev->venc_dvfs_params.target_freq);
 		set_venc_opp(ctx->dev, ctx->dev->venc_dvfs_params.target_freq);
+		WRITE_ONCE(ctx->dev->pm.dvfs_parked, false);
+	} else if (READ_ONCE(ctx->dev->pm.dvfs_parked)) {
+		if (!list_empty(&ctx->dev->venc_dvfs_inst))
+			set_venc_opp(ctx->dev, ctx->dev->venc_dvfs_params.target_freq);
+		WRITE_ONCE(ctx->dev->pm.dvfs_parked, false);
 	}
 }
 
@@ -387,7 +404,12 @@ void mtk_venc_dvfs_end_inst(struct mtk_vcodec_ctx *ctx)
 	if (remove_update(ctx)) {
 		update_freq(ctx->dev, MTK_INST_ENCODER);
 		mtk_v4l2_debug(4, "[VENC] freq %u", ctx->dev->venc_dvfs_params.target_freq);
-		set_venc_opp(ctx->dev, ctx->dev->venc_dvfs_params.target_freq);
+		if (list_empty(&ctx->dev->venc_dvfs_inst)) {
+			set_venc_opp(ctx->dev, ctx->dev->venc_dvfs_params.target_freq);
+			WRITE_ONCE(ctx->dev->pm.dvfs_parked, false);
+		} else if (!READ_ONCE(ctx->dev->pm.dvfs_parked)) {
+			set_venc_opp(ctx->dev, ctx->dev->venc_dvfs_params.target_freq);
+		}
 	}
 }
 
@@ -398,7 +420,8 @@ void mtk_venc_pmqos_begin_inst(struct mtk_vcodec_ctx *ctx)
 	u64 target_bw = 0;
 
 	dev = ctx->dev;
-	if (dev->venc_reg == 0)
+	if (IS_ERR_OR_NULL(dev->venc_reg) || !dev->venc_port_bw ||
+	    !dev->venc_dvfs_params.min_freq)
 		return;
 
 	for (i = 0; i < dev->venc_port_cnt; i++) {
@@ -428,7 +451,8 @@ void mtk_venc_pmqos_end_inst(struct mtk_vcodec_ctx *ctx)
 	u64 target_bw = 0;
 
 	dev = ctx->dev;
-	if (dev->venc_reg == 0)
+	if (IS_ERR_OR_NULL(dev->venc_reg) || !dev->venc_port_bw ||
+	    !dev->venc_dvfs_params.min_freq)
 		return;
 
 	for (i = 0; i < dev->venc_port_cnt; i++) {
@@ -436,7 +460,7 @@ void mtk_venc_pmqos_end_inst(struct mtk_vcodec_ctx *ctx)
 			(u64)dev->venc_port_bw[i].port_base_bw * dev->venc_dvfs_params.target_freq,
 			dev->venc_dvfs_params.min_freq);
 
-		if (list_empty(&dev->venc_dvfs_inst))
+		if (list_empty(&dev->venc_dvfs_inst) || READ_ONCE(dev->pm.dvfs_parked))
 			target_bw = 0;
 
 		if (dev->venc_port_bw[i].port_type < VCODEC_PORT_LARB_SUM) {
@@ -451,5 +475,54 @@ void mtk_venc_pmqos_end_inst(struct mtk_vcodec_ctx *ctx)
 			mtk_v4l2_debug(8, "[VENC] unknown port type %d\n",
 					dev->venc_port_bw[i].port_type);
 		}
+	}
+}
+
+void mtk_venc_dvfs_idle_park_locked(struct mtk_vcodec_dev *dev)
+{
+	int i;
+	u32 park_freq;
+
+	if (!dev || IS_ERR_OR_NULL(dev->venc_reg))
+		return;
+	if (list_empty(&dev->venc_dvfs_inst))
+		return;
+
+	park_freq = (u32)dev->venc_freqs[0];
+	if (dev->venc_dvfs_params.target_freq != park_freq)
+		set_venc_opp(dev, park_freq);
+
+	if (!dev->venc_port_bw)
+		return;
+
+	for (i = 0; i < dev->venc_port_cnt; i++) {
+		if (dev->venc_port_bw[i].port_type < VCODEC_PORT_LARB_SUM) {
+			mtk_icc_set_bw_not_update(dev->venc_qos_req[i], 0, 0);
+		} else if (dev->venc_port_bw[i].port_type == VCODEC_PORT_LARB_SUM) {
+			mtk_icc_set_bw(dev->venc_qos_req[i], 0, 0);
+		}
+	}
+}
+
+void mtk_venc_dvfs_unpark(struct mtk_vcodec_ctx *ctx)
+{
+	struct mtk_vcodec_dev *dev;
+
+	if (!ctx || !ctx->dev)
+		return;
+	dev = ctx->dev;
+	if (IS_ERR_OR_NULL(dev->venc_reg))
+		return;
+
+	if (unlikely(READ_ONCE(dev->pm.dvfs_parked))) {
+		mutex_lock(&dev->enc_dvfs_mutex);
+		if (READ_ONCE(dev->pm.dvfs_parked)) {
+			if (!list_empty(&dev->venc_dvfs_inst)) {
+				set_venc_opp(dev, dev->venc_dvfs_params.target_freq);
+				mtk_venc_pmqos_begin_inst(ctx);
+			}
+			WRITE_ONCE(dev->pm.dvfs_parked, false);
+		}
+		mutex_unlock(&dev->enc_dvfs_mutex);
 	}
 }

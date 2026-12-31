@@ -407,6 +407,8 @@ REQUIRED = (
         "mtk_gem->sec = mtk_drm_dmabuf_is_secure(attach->dmabuf);",)),
     (LAYERING_RULE, "calc_clip_x", (
         "unsigned int tile_w = 32;",)),
+    (LAYERING_RULE, "calc_clip_y", (
+        "unsigned int tile_h = 8;",)),
     (FB, "mtk_drm_fb_afbc_size", (
         "tiles_y = (u64)ALIGN(height, 16U) / 8ULL;",
         "hdr_bytes = ALIGN(tiles * 16ULL, 1024ULL);",
@@ -423,9 +425,17 @@ REQUIRED = (
         "dst_w > 0 && dst_h > 0 &&",
         "state->base.rotation != DRM_MODE_ROTATE_0) {")),
     (OVL, "compr_l_config_AFBC_V1_2", (
+        "unsigned int lx_2nd_subbuf = 0;",
         "if (!src_w || !src_h) {",
         "pending->enable = false;",
-        "return 0;")),
+        "return 0;",
+        "src_y_align = (src_y / tile_h) * tile_h;",
+        "src_y_end_align = (1 + (src_y + src_h - 1) / tile_h) * tile_h - 1;",
+        "src_h_align = src_y_end_align - src_y_align + 1;",
+        "REG_FLD_VAL((L_PITCH_MSB_FLD_2ND_SUBBUF), (lx_2nd_subbuf))",
+        "lx_src_size = (src_h_align << 16) | src_w_align;",
+        "REG_FLD_VAL(OVL_L_CLIP_FLD_TOP,",
+        "REG_FLD_VAL(OVL_L_CLIP_FLD_BOTTOM,")),
     (RDMA, "mtk_disp_rdma_set_irq_affinity", (
         "static const unsigned int cpus[] = { 4, 3, 1 };",
         "cpus_read_lock();",
@@ -1044,6 +1054,9 @@ SINGLE = (
     (PLANE, "mtk_plane_afbc_format_supported", "DRM_FORMAT_ARGB8888", 0),
     (CRTC, "mtk_drm_crtc_create", "drm_crtc_enable_color_mgmt(&mtk_crtc->base, 0, true, 0)", 1),
     (DSI, "mtk_dsi_vdo_timing_change", "cmdq_pkt_destroy(handle);", 2),
+    (OVL, "compr_l_config_AFBC_V1_2", "lx_2nd_subbuf = 1", 0),
+    (OVL, "compr_l_config_AFBC_V1_2", "src_h_half_align", 0),
+    (OVL, "compr_l_config_AFBC_V1_2", "src_y_half_align", 0),
 )
 
 MUTATIONS = (
@@ -1331,6 +1344,27 @@ MUTATIONS = (
     ("afbc-layering-clip-x-16", LAYERING_RULE,
      "	unsigned int tile_w = 32;\n",
      "	unsigned int tile_w = 16;\n"),
+    ("afbc-layering-clip-y-4", LAYERING_RULE,
+     "	unsigned int tile_h = 8;\n",
+     "	unsigned int tile_h = 4;\n"),
+    ("afbc-reintroduce-2nd-subbuf", OVL,
+     "	} else {\n"
+     "		tile_offset = src_x_align / tile_w +\n"
+     "			(pitch / tile_w / Bpp) * src_y_align / tile_h;\n"
+     "	}\n",
+     "	} else {\n"
+     "		tile_offset = src_x_align / tile_w +\n"
+     "			(pitch / tile_w / Bpp) * src_y_align / tile_h;\n"
+     "		if (src_y & 4)\n"
+     "			lx_2nd_subbuf = 1;\n"
+     "	}\n"),
+    ("afbc-drop-full-superblock-height", OVL,
+     "	lx_hdr_pitch = pitch / tile_w / Bpp *\n"
+     "	    AFBC_V1_2_HEADER_SIZE_PER_TILE_BYTES;\n\n"
+     "	lx_src_size = (src_h_align << 16) | src_w_align;\n",
+     "	lx_hdr_pitch = pitch / tile_w / Bpp *\n"
+     "	    AFBC_V1_2_HEADER_SIZE_PER_TILE_BYTES;\n\n"
+     "	lx_src_size = (src_h << 16) | src_w_align;\n"),
     ("ungate-standard-kms-plane-update", PLANE,
      "	standard_kms = mtk_crtc_is_standard_kms(crtc);\n",
      "	standard_kms = true;\n"),
@@ -2014,6 +2048,45 @@ def check_invariants(sources):
     ):
         if pm_decl not in sources[name] or pm_wire not in sources[name]:
             raise ValueError(f"{name} missing resume PM ops wiring")
+    check_afbc_clip_math(sources[OVL])
+
+
+def check_afbc_clip_math(ovl_source):
+    for field, msb, lsb in (
+        ("OVL_L_CLIP_FLD_LEFT", 7, 0),
+        ("OVL_L_CLIP_FLD_RIGHT", 15, 8),
+        ("OVL_L_CLIP_FLD_TOP", 23, 16),
+        ("OVL_L_CLIP_FLD_BOTTOM", 31, 24),
+    ):
+        decl = f"#define {field} REG_FLD_MSB_LSB({msb}, {lsb})"
+        if decl not in ovl_source:
+            raise ValueError(f"{OVL} lost 8-bit clip field definition: {decl}")
+    tile_h = 8
+    for fb_h in (1, 4, 5, 7, 8, 9, 15, 16, 17, 1079, 1080, 1085, 1240):
+        vpitch = (fb_h + 15) & ~15
+        y_samples = sorted(set(list(range(min(fb_h, 16))) + list(range(max(0, fb_h - 16), fb_h))))
+        for src_y in y_samples:
+            max_h = fb_h - src_y
+            h_samples = sorted(set(list(range(1, min(max_h, 17) + 1)) + [max_h]))
+            for src_h in h_samples:
+                src_y_align = (src_y // tile_h) * tile_h
+                src_y_end_align = (1 + (src_y + src_h - 1) // tile_h) * tile_h - 1
+                src_h_align = src_y_end_align - src_y_align + 1
+                if src_h_align % tile_h != 0 or src_h_align < tile_h:
+                    raise ValueError(f"AFBC src_h_align invalid for fb_h={fb_h} y={src_y} h={src_h}")
+                if src_y_align + src_h_align > vpitch:
+                    raise ValueError(f"AFBC src_y_align+src_h_align exceeds vpitch for fb_h={fb_h} y={src_y} h={src_h}")
+                for rotate in (0, 1):
+                    if rotate:
+                        clip_bottom = src_y - src_y_align
+                        clip_top = src_y_align + src_h_align - src_y - src_h
+                    else:
+                        clip_top = src_y - src_y_align
+                        clip_bottom = src_y_align + src_h_align - src_y - src_h
+                    if not (0 <= clip_top <= 7 and 0 <= clip_bottom <= 7):
+                        raise ValueError(f"AFBC clip out of 0..7 for y={src_y} h={src_h} rot={rotate}")
+                    if src_h_align - clip_top - clip_bottom != src_h:
+                        raise ValueError(f"AFBC visible height mismatch for y={src_y} h={src_h} rot={rotate}")
 
 
 def canonical_header(directory, header, text):

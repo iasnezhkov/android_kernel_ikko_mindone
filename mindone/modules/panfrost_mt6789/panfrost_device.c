@@ -288,11 +288,11 @@ static int panfrost_vendor_opp_restore(struct panfrost_device *pfdev)
 
 	mutex_lock(&pfdev->pfdevfreq.opp_lock);
 	if (pfdev->pfdevfreq.opp_of_table_added) {
-		freq = pfdev->pfdevfreq.current_frequency ?
-		       pfdev->pfdevfreq.current_frequency :
-		       pfdev->pfdevfreq.fast_rate;
-		if (pfdev->pfdevfreq.boost_req_added && freq < PANFROST_BOOST_FREQ_HZ)
-			freq = PANFROST_BOOST_FREQ_HZ;
+		freq = pfdev->pfdevfreq.min_freq ?
+		       pfdev->pfdevfreq.min_freq :
+		       (pfdev->pfdevfreq.current_frequency ?
+			pfdev->pfdevfreq.current_frequency :
+			pfdev->pfdevfreq.fast_rate);
 		max_khz = dev_pm_qos_read_value(pfdev->dev, DEV_PM_QOS_MAX_FREQUENCY);
 		if (max_khz > 0 && max_khz != PM_QOS_MAX_FREQUENCY_DEFAULT_VALUE) {
 			unsigned long max_hz = (unsigned long)max_khz * 1000UL;
@@ -322,12 +322,10 @@ static int panfrost_vendor_opp_restore(struct panfrost_device *pfdev)
 		WRITE_ONCE(pfdev->pfdevfreq.current_frequency, freq);
 	}
 	pfdev->pfdevfreq.opp_suspended = false;
-	if (pfdev->pfdevfreq.boost_req_added) {
-		WRITE_ONCE(pfdev->pfdevfreq.boost_active, true);
-		panfrost_devfreq_update_bw_locked(&pfdev->pfdevfreq,
-						  pfdev->pfdevfreq.current_frequency,
-						  0);
-	}
+	WRITE_ONCE(pfdev->pfdevfreq.boost_active, false);
+	panfrost_devfreq_update_bw_locked(&pfdev->pfdevfreq,
+					  pfdev->pfdevfreq.current_frequency,
+					  0);
 out_unlock:
 	mutex_unlock(&pfdev->pfdevfreq.opp_lock);
 	return ret;

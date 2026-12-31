@@ -2688,9 +2688,9 @@ bool compr_l_config_AFBC_V1_2(struct mtk_ddp_comp *comp,
 	unsigned int dst_h = pending->height;
 	unsigned int dst_w = pending->width;
 	unsigned int src_x_align, src_w_align;
-	unsigned int src_y_align, src_y_half_align;
-	unsigned int src_y_end_align, src_y_end_half_align;
-	unsigned int src_h_align, src_h_half_align = 0;
+	unsigned int src_y_align;
+	unsigned int src_y_end_align;
+	unsigned int src_h_align;
 	unsigned int header_offset, tile_offset;
 	dma_addr_t buf_addr;
 	unsigned int src_buf_tile_num = 0;
@@ -2801,31 +2801,18 @@ bool compr_l_config_AFBC_V1_2(struct mtk_ddp_comp *comp,
 	src_x_align = (src_x / tile_w) * tile_w;
 	src_w_align = (1 + (src_x + src_w - 1) / tile_w) * tile_w - src_x_align;
 
-	/* src_y_half_align, src_y_end_half_align,
-	 * the start y offset and  stop y offset if half tile align
-	 * such as 0 and 3, then the src_h_align is 4
-	 */
 	src_y_align = (src_y / tile_h) * tile_h;
 	src_y_end_align = (1 + (src_y + src_h - 1) / tile_h) * tile_h - 1;
 	src_h_align = src_y_end_align - src_y_align + 1;
-
-	src_y_half_align = (src_y / (tile_h >> 1)) * (tile_h >> 1);
-	src_y_end_half_align =
-		(1 + (src_y + src_h - 1) / (tile_h >> 1)) * (tile_h >> 1) - 1;
-	src_h_half_align = src_y_end_half_align - src_y_half_align + 1;
 
 	if (rotate) {
 		tile_offset = (src_x_align + src_w_align - tile_w) / tile_w +
 			(pitch / tile_w / Bpp) *
 			(src_y_align + src_h_align - tile_h) /
 			tile_h;
-		if (src_y_end_align == src_y_end_half_align)
-			lx_2nd_subbuf = 1;
 	} else {
 		tile_offset = src_x_align / tile_w +
 			(pitch / tile_w / Bpp) * src_y_align / tile_h;
-		if (src_y_align != src_y_half_align)
-			lx_2nd_subbuf = 1;
 	}
 
 	/* 3. cal OVL_LX_ADDR * OVL_LX_PITCH */
@@ -2842,11 +2829,6 @@ bool compr_l_config_AFBC_V1_2(struct mtk_ddp_comp *comp,
 	lx_hdr_pitch = pitch / tile_w / Bpp *
 	    AFBC_V1_2_HEADER_SIZE_PER_TILE_BYTES;
 
-	/* 5. calculate OVL_LX_SRC_SIZE, RGB565 use layout 4, src_h needs align to tile_h*/
-	if (fmt != DRM_FORMAT_RGB565 && fmt != DRM_FORMAT_BGR565) {
-		src_h_align = src_h_half_align;
-		src_y_align = src_y_half_align;
-	}
 	lx_src_size = (src_h_align << 16) | src_w_align;
 
 	/* 6. calculate OVL_LX_CLIP */

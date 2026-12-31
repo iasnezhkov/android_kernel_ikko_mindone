@@ -657,7 +657,7 @@ static void calc_clip_x(struct drm_mtk_layer_config *cfg)
 
 static void calc_clip_y(struct drm_mtk_layer_config *cfg)
 {
-	unsigned int tile_h = 4;
+	unsigned int tile_h = 8;
 	unsigned int src_y_s, src_y_e; /* aligned */
 	unsigned int clip_t = 0, clip_b = 0;
 

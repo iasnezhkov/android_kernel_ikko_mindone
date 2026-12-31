@@ -34,7 +34,7 @@ def validate(blob, merged):
         require(get(blob, path, "#cooling-cells"), [2], path)
         targets[name] = get(blob, path, "phandle")[0]
     hot = ("hot", "hot", 115000, 2000, ())
-    schema = {"soc_max": (1000, 0, [
+    schema = {"soc_max": (5000, 0, [
         ("trip-point@0", "hot", 95000, 2000, ()),
         ("trip-point@1", "critical", 113500, 2000, ())])}
     for cluster, temp, cpu in (("little", 85000, "cpu0"), ("big", 80000, "cpu6")):

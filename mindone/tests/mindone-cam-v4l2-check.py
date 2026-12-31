@@ -18,7 +18,7 @@ OIS_SRC = 'modules/ois_mindone/ois_mindone.c'
 
 DRIVER_CASES = (
     ('imx766', 'mindone_imx766.c', 'imx766_harness.c',
-     ('modes-and-regs', 'ae-gain-calc', 'qsc-and-thermal', 'power-symmetry-and-ois')),
+     ('modes-and-regs', 'ae-gain-calc', 'qsc-and-thermal', 'power-symmetry-and-ois', 'sof-ae-sync')),
     ('dw9800w', 'dw9800w_vcm.c', 'dw9800w_harness.c',
      ('sac3-init-and-clamp', 'soft-landing', 'pm-runtime-safety')),
     ('seninf', 'mtk_seninf_isp6s.c', 'seninf_harness.c',
@@ -191,7 +191,8 @@ def check_static_invariants(sources, mindone):
             fields = line.split('\t')
             if len(fields) >= 2:
                 exported.add(fields[1])
-        for sym in ('disable_work_sync', 'enable_work', 'pm_runtime_set_autosuspend_delay'):
+        for sym in ('disable_work_sync', 'enable_work', 'pm_runtime_set_autosuspend_delay',
+                    'system_highpri_wq', 'queue_work_on', 'media_entity_remove_links'):
             if sym not in exported:
                 errors.append(f'{gki_symvers[-1].parent.name} missing required export {sym}')
 
@@ -510,6 +511,75 @@ MUTANTS = (
     ('imx766-wrong-gain-clamp', 'mindone_imx766.c',
      'u32 max_g = is_full ? IMX766_MAX_GAIN_FULL_64 : IMX766_MAX_GAIN_BINNED_64;',
      'u32 max_g = IMX766_MAX_GAIN_BINNED_64;'),
+    ('imx766-sof-skip-defer', 'mindone_imx766.c',
+     'if (elapsed_ns >= frame_ns - guard_ns &&\n'
+     '\t\t\t    elapsed_ns < frame_ns + guard_ns) {',
+     'if (0 && elapsed_ns >= frame_ns - guard_ns &&\n'
+     '\t\t\t    elapsed_ns < frame_ns + guard_ns) {'),
+    ('imx766-sof-ignore-lshift', 'mindone_imx766.c',
+     '\t\tu64 frame_ns = div64_u64((u64)mode->line_length * (u64)fll * 1000000000ULL,\n'
+     '\t\t\t\t\t mode->pixel_rate) << (sensor->sof_lshift & 0x07);',
+     '\t\tu64 frame_ns = div64_u64((u64)mode->line_length * (u64)fll * 1000000000ULL,\n'
+     '\t\t\t\t\t mode->pixel_rate);'),
+    ('imx766-prewarm-skip-mode', 'mindone_imx766.c',
+     'ret = imx766_prepare_mode_locked(sensor);\n'
+     '\t\tif (ret)\n'
+     '\t\t\timx766_reset_hw_cache(sensor);',
+     'ret = imx766_write_table(sensor, mindone_imx766_init_regs, ARRAY_SIZE(mindone_imx766_init_regs));\n'
+     '\t\tif (!ret) ret = imx766_write_reg8(sensor, IMX766_REG_TEMP_EN, 0x01);\n'
+     '\t\tif (!ret) { WRITE_ONCE(sensor->hw_initialized, true); sensor->hw_mode = NULL; sensor->cold_boot_count++; }\n'
+     '\t\telse imx766_reset_hw_cache(sensor);'),
+    ('seninf-drop-sof-forward', 'mtk_seninf_isp6s.c',
+     'if (seninf->src_sync_sd)\n'
+     '\t\t\tret = v4l2_subdev_call(seninf->src_sync_sd, core, command, cmd, arg);',
+     'if (0 && seninf->src_sync_sd)\n'
+     '\t\t\tret = v4l2_subdev_call(seninf->src_sync_sd, core, command, cmd, arg);'),
+    ('seninf-publish-before-link', 'mtk_seninf_isp6s.c',
+     '\tret = media_create_pad_link(&sd->entity, src_pad,\n'
+     '\t\t\t\t    &seninf->sd.entity, SENINF_PAD_SINK,\n'
+     '\t\t\t\t    MEDIA_LNK_FL_ENABLED | MEDIA_LNK_FL_IMMUTABLE);\n'
+     '\tif (ret)\n'
+     '\t\treturn ret;\n'
+     '\n'
+     '\tmutex_lock(&seninf->lock);\n'
+     '\tseninf->src_sd = sd;\n'
+     '\tmutex_unlock(&seninf->lock);\n'
+     '\n'
+     '\tspin_lock_irqsave(&seninf->sync_lock, flags);\n'
+     '\tseninf->src_sync_sd = sd;\n'
+     '\tspin_unlock_irqrestore(&seninf->sync_lock, flags);\n'
+     '\n'
+     '\treturn 0;',
+     '\tmutex_lock(&seninf->lock);\n'
+     '\tseninf->src_sd = sd;\n'
+     '\tmutex_unlock(&seninf->lock);\n'
+     '\n'
+     '\tspin_lock_irqsave(&seninf->sync_lock, flags);\n'
+     '\tseninf->src_sync_sd = sd;\n'
+     '\tspin_unlock_irqrestore(&seninf->sync_lock, flags);\n'
+     '\n'
+     '\treturn media_create_pad_link(&sd->entity, src_pad,\n'
+     '\t\t\t\t     &seninf->sd.entity, SENINF_PAD_SINK,\n'
+     '\t\t\t\t     MEDIA_LNK_FL_ENABLED | MEDIA_LNK_FL_IMMUTABLE);'),
+    ('isp6s-drop-seninf-sof', 'mtk_isp6s_v4l2.c',
+     'if (isp->seninf_sync_sd)\n'
+     '\t\t\tv4l2_subdev_call(isp->seninf_sync_sd, core, command, cmd, &sync);',
+     'if (0 && isp->seninf_sync_sd)\n'
+     '\t\t\tv4l2_subdev_call(isp->seninf_sync_sd, core, command, cmd, &sync);'),
+    ('isp6s-publish-before-link', 'mtk_isp6s_v4l2.c',
+     '\tret = media_create_pad_link(&sd->entity, SENINF_PAD_SRC_RAW,\n'
+     '\t\t\t\t    &isp->raw_node.vdev.entity, 0,\n'
+     '\t\t\t\t    MEDIA_LNK_FL_ENABLED);\n'
+     '\tif (ret)\n'
+     '\t\treturn ret;',
+     '\tspin_lock_irqsave(&isp->sync_lock, flags);\n'
+     '\tisp->seninf_sync_sd = sd;\n'
+     '\tspin_unlock_irqrestore(&isp->sync_lock, flags);\n'
+     '\tret = media_create_pad_link(&sd->entity, SENINF_PAD_SRC_RAW,\n'
+     '\t\t\t\t    &isp->raw_node.vdev.entity, 0,\n'
+     '\t\t\t\t    MEDIA_LNK_FL_ENABLED);\n'
+     '\tif (ret)\n'
+     '\t\treturn ret;'),
     ('dw9800w-msb-unmasked', 'dw9800w_vcm.c',
      '((u16)(msb & 0x03) << 8) | lsb',
      '((u16)msb << 8) | lsb'),

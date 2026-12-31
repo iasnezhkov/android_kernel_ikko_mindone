@@ -25,6 +25,7 @@ enum panfrost_hw_feature {
 	HW_FEATURE_THREAD_GROUP_SPLIT,
 	HW_FEATURE_IDVS_GROUP_SIZE,
 	HW_FEATURE_CLEAN_ONLY_SAFE,
+	HW_FEATURE_FLUSH_INV_SHADER_OTHER,
 	HW_FEATURE_3BIT_EXT_RW_L2_MMU_CONFIG,
 };
 
@@ -122,7 +123,8 @@ enum panfrost_hw_feature {
 	BIT_ULL(HW_FEATURE_COHERENCY_REG) | \
 	BIT_ULL(HW_FEATURE_AARCH64_MMU) | \
 	BIT_ULL(HW_FEATURE_IDVS_GROUP_SIZE) | \
-	BIT_ULL(HW_FEATURE_CLEAN_ONLY_SAFE))
+	BIT_ULL(HW_FEATURE_CLEAN_ONLY_SAFE) | \
+	BIT_ULL(HW_FEATURE_FLUSH_INV_SHADER_OTHER))
 
 static inline bool panfrost_has_hw_feature(struct panfrost_device *pfdev,
 					   enum panfrost_hw_feature feat)

@@ -113,8 +113,10 @@ ORDERED_BODIES = (
     ('panfrost_gpu.c', 'panfrost_gpu_init_quirks',
      ('u32 quirks = gpu_read(pfdev, GPU_SHADER_CONFIG);',
       'gpu_write(pfdev, GPU_SHADER_CONFIG, quirks);',
+      'if (panfrost_model_eq(pfdev, 0x9001) || panfrost_model_eq(pfdev, 0x9003)) {',
       'quirks = gpu_read(pfdev, GPU_L2_MMU_CONFIG);',
       'L2_MMU_CONFIG_TNAX_LIMIT_EXTERNAL_READS',
+      'L2_MMU_CONFIG_TNAX_LIMIT_EXTERNAL_WRITES',
       'gpu_write(pfdev, GPU_L2_MMU_CONFIG, quirks);',
       'quirks = gpu_read(pfdev, GPU_JM_CONFIG);',
       'gpu_write(pfdev, GPU_JM_CONFIG, quirks);')),
@@ -185,11 +187,14 @@ ORDERED_BODIES = (
     ('panfrost_device.c', 'panfrost_vendor_opp_restore',
      ('if (!(pfdev->comp->pm_features & BIT(GPU_PM_RT_OPP_OFF)))',
       'mutex_lock(&pfdev->pfdevfreq.opp_lock);',
+      'pfdev->pfdevfreq.min_freq',
       'dev_pm_opp_find_freq_ceil(pfdev->dev, &freq);',
       'dev_pm_opp_find_freq_floor(pfdev->dev, &freq);',
       'ret = dev_pm_opp_set_opp(pfdev->dev, opp);',
       'dev_pm_opp_put(opp);',
       'pfdev->pfdevfreq.opp_suspended = false;',
+      'WRITE_ONCE(pfdev->pfdevfreq.boost_active, false);',
+      'panfrost_devfreq_update_bw_locked(&pfdev->pfdevfreq,',
       'mutex_unlock(&pfdev->pfdevfreq.opp_lock);')),
     ('panfrost_devfreq.c', 'panfrost_devfreq_target',
      ('mutex_lock(&pfdev->pfdevfreq.opp_lock);',
@@ -207,9 +212,89 @@ ORDERED_BODIES = (
      ('if (cur_util == 0U) {',
       'if (pfdevfreq->empty_windows >= 4U)',
       'pfdevfreq->ewma_util = 0U;',
+      'if (pfdevfreq->boost_req_added &&',
+      '(pfdevfreq->boost_target_khz ||',
+      'pfdevfreq->boost_active_khz) &&',
+      '!pfdevfreq->boost_pending &&',
+      'pfdevfreq->busy_count == 0)',
+      'mod_delayed_work(system_highpri_wq,',
+      '&pfdevfreq->boost_release_work,',
       'WRITE_ONCE(pfdevfreq->last_util, smoothed);')),
+    ('panfrost_devfreq.c', 'panfrost_devfreq_boost_work',
+     ('mutex_lock(&pfdevfreq->boost_lock);',
+      'spin_lock_irqsave(&pfdevfreq->lock, irqflags);',
+      'target_khz = pfdevfreq->boost_target_khz;',
+      'pfdevfreq->boost_pending = false;',
+      'if (target_khz)',
+      'pfdevfreq->boost_active_khz = target_khz;',
+      'spin_unlock_irqrestore(&pfdevfreq->lock, irqflags);',
+      'if (target_khz) {',
+      'WRITE_ONCE(pfdevfreq->boost_active, true);',
+      'dev_pm_qos_update_request(&pfdevfreq->boost_req, (s32)target_khz);',
+      'mod_delayed_work(system_highpri_wq, &pfdevfreq->boost_release_work,',
+      'mutex_unlock(&pfdevfreq->boost_lock);')),
+    ('panfrost_devfreq.c', 'panfrost_devfreq_boost_release_work',
+     ('mutex_lock(&pfdevfreq->boost_lock);',
+      'if (!delayed_work_pending(&pfdevfreq->boost_release_work)) {',
+      'spin_lock_irqsave(&pfdevfreq->lock, irqflags);',
+      'pending = pfdevfreq->boost_pending;',
+      'active = pfdevfreq->boost_active_khz != 0;',
+      'busy = pfdevfreq->busy_count > 0 &&',
+      '(pfdevfreq->boost_target_khz || pfdevfreq->boost_active_khz);',
+      'if (!pending && !busy) {',
+      'pfdevfreq->boost_target_khz = 0;',
+      'pfdevfreq->boost_active_khz = 0;',
+      'spin_unlock_irqrestore(&pfdevfreq->lock, irqflags);',
+      'if (busy || (pending && active)) {',
+      'mod_delayed_work(system_highpri_wq,',
+      '&pfdevfreq->boost_release_work,',
+      '} else if (!pending) {',
+      'WRITE_ONCE(pfdevfreq->boost_active, false);',
+      'dev_pm_qos_update_request(&pfdevfreq->boost_req, 0);',
+      'mutex_unlock(&pfdevfreq->boost_lock);')),
+    ('panfrost_devfreq.c', 'panfrost_devfreq_record_idle',
+     ('if (PANFROST_BOOST_DELAY_MS && pfdevfreq->boost_pending) {',
+      'pfdevfreq->boost_pending = false;',
+      'pfdevfreq->boost_target_khz = pfdevfreq->boost_active_khz;',
+      'cancel_delayed_work(&pfdevfreq->boost_work);')),
+    ('panfrost_devfreq.c', 'panfrost_devfreq_resume',
+     ('mutex_lock(&pfdevfreq->boost_lock);',
+      'pfdevfreq->boost_target_khz = 0;',
+      'pfdevfreq->boost_active_khz = 0;',
+      'pfdevfreq->boost_pending = false;',
+      'pfdevfreq->ewma_util = 0;',
+      'pfdevfreq->empty_windows = 0;',
+      'WRITE_ONCE(pfdevfreq->last_util, 0);',
+      'panfrost_devfreq_reset(pfdevfreq);',
+      'WRITE_ONCE(pfdevfreq->boost_active, false);',
+      'dev_pm_qos_update_request(&pfdevfreq->boost_req, 0);',
+      'devfreq_resume_device(pfdevfreq->devfreq);')),
+    ('panfrost_devfreq.c', 'panfrost_devfreq_fini',
+     ('devm_devfreq_remove_device(pfdev->dev, pfdevfreq->devfreq);',
+      'pfdevfreq->devfreq = NULL;',
+      'cancel_delayed_work_sync(&pfdevfreq->boost_work);',
+      'pfdevfreq->boost_pending = false;',
+      'pfdevfreq->boost_target_khz = 0;',
+      'pfdevfreq->boost_active_khz = 0;',
+      'cancel_delayed_work_sync(&pfdevfreq->boost_release_work);',
+      'dev_pm_qos_remove_request(&pfdevfreq->boost_req);')),
+    ('panfrost_devfreq.c', 'panfrost_devfreq_record_busy',
+     ('u64 busy_ns = ktime_to_ns(pfdevfreq->busy_time);',
+      'unsigned long fast_hz = pfdevfreq->fast_rate;',
+      'cur_freq = READ_ONCE(pfdevfreq->current_frequency);',
+      'if (fast_hz && cur_freq < fast_hz &&',
+      '(busy_ns >= PANFROST_COMPUTE_BUSY_NS ||',
+      'want_khz = min_t(u32, PANFROST_COMPUTE_BOOST_KHZ,',
+      '(u32)(fast_hz / 1000UL));',
+      'if (idle_ns > PANFROST_BOOST_IDLE_GAP_NS &&',
+      'cur_freq < PANFROST_BOOST_FREQ_HZ)',
+      'want_khz = PANFROST_BOOST_FREQ_KHZ;',
+      'if (want_khz > pfdevfreq->boost_target_khz) {',
+      'pfdevfreq->boost_target_khz = want_khz;',
+      'pfdevfreq->boost_pending = true;',
+      'mod_delayed_work(system_highpri_wq,')),
     ('panfrost_job.c', 'panfrost_job_set_irq_affinity',
-     ('static const unsigned int cpus[] = { 5, 4, 1 };',
+     ('static const unsigned int cpus[] = { 6, 7, 5 };',
       'cpus_read_lock();',
       'if (cpu < nr_cpu_ids && cpu_online(cpu) &&',
       'irq_set_affinity(pfdev->js->irq, cpumask_of(cpu)) == 0)',
@@ -237,9 +322,20 @@ ORDERED_BODIES = (
       'DMA_RESV_USAGE_WRITE : DMA_RESV_USAGE_READ;')),
     ('panfrost_job.c', 'panfrost_job_push',
      ('panfrost_acquire_object_fences(job->bos, job->bo_count,',
+      'panfrost_job_record_submit(pfdev, job);',
       'mutex_lock(&pfdev->sched_lock);',
       'drm_sched_job_arm(&job->base);',
       'panfrost_attach_object_fences(job->bos, job->bo_count,')),
+    ('panfrost_job.c', 'panfrost_job_hw_submit',
+     ('spin_lock_irqsave(&pfdev->js->job_lock, flags);',
+      'cfg |= panfrost_job_select_flush_cfg(pfdev, job);',
+      'job_write(pfdev, JS_CONFIG_NEXT(js), cfg);',
+      'if (cfg & JS_CONFIG_ENABLE_FLUSH_REDUCTION)',
+      'job_write(pfdev, JS_COMMAND_NEXT(js), JS_COMMAND_START);',
+      'spin_unlock_irqrestore(&pfdev->js->job_lock, flags);')),
+    ('panfrost_job.c', 'panfrost_job_handle_done',
+     ('panfrost_job_complete_flush(pfdev, job);',
+      'job->jc = 0;')),
     ('panfrost_drv.c', 'panfrost_ioctl_submit',
      ('if (args->requirements & PANFROST_JD_REQ_RW_SPLIT) {',
       'if (args->pad > args->bo_handle_count)',
@@ -267,8 +363,17 @@ ORDERED_BODIES = (
     ('panfrost_devfreq.c', 'panfrost_devfreq_suspend',
      ('devfreq_suspend_device(pfdevfreq->devfreq);',
       'cancel_delayed_work_sync(&pfdevfreq->boost_work);',
+      'pfdevfreq->boost_pending = false;',
+      'pfdevfreq->boost_target_khz = 0;',
+      'pfdevfreq->boost_active_khz = 0;',
+      'pfdevfreq->ewma_util = 0;',
+      'pfdevfreq->empty_windows = 0;',
+      'panfrost_devfreq_reset(pfdevfreq);',
       'WRITE_ONCE(pfdevfreq->last_util, 0);',
+      'cancel_delayed_work_sync(&pfdevfreq->boost_release_work);',
+      'mutex_lock(&pfdevfreq->boost_lock);',
       'dev_pm_qos_update_request(&pfdevfreq->boost_req, 0);',
+      'mutex_unlock(&pfdevfreq->boost_lock);',
       'mutex_lock(&pfdevfreq->opp_lock);',
       'icc_set_bw(pfdevfreq->icc_path, 0, 0);')),
     ('panfrost_mt6789.c', 'panfrost_mt6789_rails_init',
@@ -300,6 +405,12 @@ ABSENT_BODIES = (
      'pins vsram_gpu and vgpu permanently enabled instead of delegating to mfg0/mfg1 domain-supply'),
     ('panfrost_mt6789.c', 'panfrost_mt6789_rails_init', 'regulator_enable',
      'must not pin vsram_gpu or vgpu enabled in panfrost_mt6789'),
+    ('panfrost_gpu.c', 'panfrost_gpu_init_quirks', 'panfrost_model_eq(pfdev, 0x9093)',
+     'is dead code because panfrost_model_cmp masks id with 0xf00f so 0x9093 matches 0x9003'),
+    ('panfrost_device.c', 'panfrost_vendor_opp_restore', 'PANFROST_BOOST_FREQ_HZ',
+     'must restore at min_freq instead of forcing 790 MHz boost on every runtime-PM wake'),
+    ('panfrost_devfreq.c', 'panfrost_devfreq_resume', 'PANFROST_BOOST_FREQ_KHZ',
+     'must not force 790 MHz boost on every runtime-PM wake'),
 )
 
 GUARDED_SOURCES = ('panfrost_mt6789.c', 'panfrost_mt6789.h', 'panfrost_gki_compat.c',
@@ -411,7 +522,13 @@ SOURCE_INVARIANTS = (
         'panfrost_jm_ctx_from_handle(',
         'panfrost_mmu_ctx_put(job->mmu);',
         'JS_CONFIG_START_FLUSH_CLEAN_INVALIDATE |',
-        'JS_CONFIG_END_FLUSH_CLEAN_INVALIDATE |',
+        'JS_CONFIG_START_FLUSH_INV_SHADER_OTHER :',
+        'JS_CONFIG_END_FLUSH_CLEAN;',
+        'JS_CONFIG_END_FLUSH_CLEAN_INVALIDATE;',
+        'to_panfrost_fence(fence)->dev == pfdev->ddev;',
+        'panfrost_job_has_failed_dep(job)',
+        'atomic64_read_acquire(&pfdev->js->submit_seq)',
+        'atomic64_inc_return(&pfdev->js->submit_seq)',
         '"panfrost-submit",',
         'job->mappings != job->inline_mappings',
         '(write_bo_count != U32_MAX) ?',
@@ -446,7 +563,12 @@ SOURCE_INVARIANTS = (
     ('panfrost_regs.h', (
         '#define   COHERENCY_ACE_LITE\t\t0',
         '#define   COHERENCY_ACE\t\t\t1',
-        '#define   COHERENCY_NONE\t\t31')),
+        '#define   COHERENCY_NONE\t\t31',
+        '#define JS_CONFIG_START_FLUSH_INV_SHADER_OTHER\t(2u << 8)')),
+    ('panfrost_features.h', (
+        'HW_FEATURE_CLEAN_ONLY_SAFE,',
+        'HW_FEATURE_FLUSH_INV_SHADER_OTHER,',
+        'BIT_ULL(HW_FEATURE_FLUSH_INV_SHADER_OTHER))')),
     ('panfrost_issues.h', (
         '#define hw_issues_g57_r0p1 0',
         'BIT_ULL(HW_ISSUE_TTRX_3485))')),
@@ -461,18 +583,27 @@ SOURCE_INVARIANTS = (
         'void (*pre_reset_quirk)(struct panfrost_device *pfdev);',
         'int (*vendor_rails_init)(struct panfrost_device *pfdev);',
         'struct regulator *vgpu_reg;',
-        'struct regulator *vsram_reg;')),
+        'struct regulator *vsram_reg;',
+        'match_id &= 0xf00f;')),
     ('panfrost_devfreq.h', (
         'bool opp_suspended;',
+        'u32 boost_target_khz;',
+        'u32 boost_active_khz;',
         'struct mutex opp_lock;',
+        'unsigned long min_freq;',
         'u64 total_busy_ns;',
         'u64 panfrost_devfreq_get_busy_time_ns(struct panfrost_device *pfdev);')),
     ('panfrost_devfreq.c', (
+        '#define PANFROST_BOOST_FREQ_KHZ\t\t790000U',
+        '#define PANFROST_COMPUTE_BOOST_KHZ\t1003000U',
+        '#define PANFROST_COMPUTE_BUSY_NS\t(2ULL * NSEC_PER_MSEC)',
         '#define PANFROST_PERF_BW_FREQ_HZ\t700000000UL',
         '#define PANFROST_MID_BW_FREQ_HZ\t\t545000000UL',
         '#define PANFROST_BOOST_IDLE_GAP_NS\t(40ULL * NSEC_PER_MSEC)',
+        '#define PANFROST_BOOST_DELAY_MS\t\t2U',
         '#define PANFROST_BOOST_HOLD_MS\t\t80U',
-        '.polling_ms = 8,',
+        '.polling_ms = 16,',
+        'pfdevfreq->min_freq = min_freq;',
         'status->total_time >= 100 ? status->busy_time / (status->total_time / 100) : 0,',
         'pfdevfreq->gov_data.upthreshold = 20;',
         'pfdevfreq->gov_data.downdifferential = 6;',
@@ -519,7 +650,7 @@ SOURCE_INVARIANTS = (
     ('panfrost_job.c', (
         '#include <linux/cpu.h>',
         'void panfrost_job_set_irq_affinity(struct panfrost_device *pfdev)',
-        'static const unsigned int cpus[] = { 5, 4, 1 };',
+        'static const unsigned int cpus[] = { 6, 7, 5 };',
         'cpus_read_lock();',
         'irq_set_affinity(pfdev->js->irq, cpumask_of(cpu)) == 0',
         'cpus_read_unlock();')),
@@ -1144,6 +1275,73 @@ def find_compiler():
     return None
 
 
+def run_devfreq_unit_test(tree, work, compiler):
+    df_c = (tree / PANFROST_DIR / 'panfrost_devfreq.c').read_text()
+    df_h = (tree / PANFROST_DIR / 'panfrost_devfreq.h').read_text()
+    defines = [line for line in df_h.splitlines() + df_c.splitlines()
+               if re.match(r'^#define\s+PANFROST_\w+', line)]
+    fns = [
+        'panfrost_devfreq_boost_work',
+        'panfrost_devfreq_boost_release_work',
+        'panfrost_devfreq_update_utilization',
+        'panfrost_devfreq_reset',
+        'panfrost_devfreq_get_dev_status',
+        'panfrost_devfreq_fini',
+        'panfrost_devfreq_resume',
+        'panfrost_devfreq_suspend',
+        'panfrost_devfreq_record_busy',
+        'panfrost_devfreq_record_idle',
+    ]
+    extracted = '\n'.join(function(df_c, name) for name in fns)
+    here = Path(__file__).resolve().parent / 'panfrost-mt6789'
+    prelude = (here / 'devfreq_stubs.h').read_text()
+    cases = (here / 'devfreq_cases.c').read_text()
+    for tag, defs in (
+        ('default', defines),
+        ('immediate', [re.sub(r'\b\d+U$', '0U', d) if 'PANFROST_BOOST_DELAY_MS' in d else d
+                       for d in defines]),
+    ):
+        src = work / f'devfreq_check_{tag}.c'
+        out = work / f'devfreq_check_{tag}'
+        src.write_text(prelude + '\n' + '\n'.join(defs) + '\n' + extracted + '\n' + cases)
+        subprocess.run([compiler, '-std=gnu11', '-Wall', '-Wextra', '-Werror',
+                        '-Wno-unused-parameter', '-Wno-unused-function',
+                        '-ftrivial-auto-var-init=pattern',
+                        '-fsanitize=address,undefined', str(src), '-o', str(out)],
+                       check=True, timeout=60)
+        subprocess.run([str(out)], check=True, timeout=60)
+    print('PASS devfreq_boost: 2 ms delay cancel, overlapping immediate boost, resume at min_freq, two-tier 0->790k->1003k, fast_rate clamp, suspend/resume/fini cancel-order')
+
+
+def run_flush_unit_test(tree, work, compiler):
+    job_c = (tree / PANFROST_DIR / 'panfrost_job.c').read_text()
+    regs_h = (tree / PANFROST_DIR / 'panfrost_regs.h').read_text()
+    defines = [line for line in regs_h.splitlines()
+               if re.match(r'^#define\s+JS_CONFIG_(?:START_FLUSH|END_FLUSH|ENABLE_FLUSH_REDUCTION)', line)]
+    fns = [
+        'panfrost_fence_is_local',
+        'panfrost_job_has_ext_dep',
+        'panfrost_job_has_failed_dep',
+        'panfrost_job_record_submit',
+        'panfrost_job_select_flush_cfg',
+        'panfrost_job_complete_flush',
+    ]
+    extracted = '\n'.join(function(job_c, name) for name in fns)
+    here = Path(__file__).resolve().parent / 'panfrost-mt6789'
+    prelude = (here / 'flush_stubs.h').read_text()
+    cases = (here / 'flush_cases.c').read_text()
+    src = work / 'flush_check.c'
+    out = work / 'flush_check'
+    src.write_text(prelude + '\n' + '\n'.join(defines) + '\n' + extracted + '\n' + cases)
+    subprocess.run([compiler, '-std=gnu11', '-Wall', '-Wextra', '-Werror',
+                    '-Wno-unused-parameter', '-Wno-unused-function',
+                    '-ftrivial-auto-var-init=pattern',
+                    '-fsanitize=address,undefined', str(src), '-o', str(out)],
+                   check=True, timeout=60)
+    subprocess.run([str(out)], check=True, timeout=60)
+    print('PASS flush_coherency: G57 CLEAN_ONLY_SAFE end-clean + submit_seq/clean_inv_done_upto + INV_SHADER_OTHER + ext_dep force-inv + cancel/error guard + legacy fallback')
+
+
 def main():
     parser = argparse.ArgumentParser(description='Verify the opt-in MT6789 panfrost port: GPU voltage coupling invariants, GKI KMI resolution, the DTBO and shipping isolation')
     parser.add_argument('kernel_tree', type=Path)
@@ -1187,6 +1385,34 @@ def main():
                        check=True, timeout=120)
         for case in args.case or CASES:
             subprocess.run([str(binary), case], check=True, timeout=120)
+
+        dev_hdr = (tree / PANFROST_DIR / 'panfrost_device.h').read_text()
+        model_cmp = function(dev_hdr, 'panfrost_model_cmp')
+        model_eq = function(dev_hdr, 'panfrost_model_eq')
+        model_src = work / 'model_check.c'
+        model_bin = work / 'model_check'
+        model_src.write_text(
+            '#include <assert.h>\n#include <stdbool.h>\n#include <stdint.h>\n'
+            'typedef int32_t s32;\ntypedef uint16_t u16;\n'
+            'struct panfrost_device { struct { u16 id; } features; };\n'
+            + model_cmp + model_eq +
+            'int main(void) {\n'
+            '\tstruct panfrost_device d = { .features = { .id = 0x9093 } };\n'
+            '\tassert(panfrost_model_eq(&d, 0x9003));\n'
+            '\tassert(!panfrost_model_eq(&d, 0x9001));\n'
+            '\tassert(!panfrost_model_eq(&d, 0x9093));\n'
+            '\td.features.id = 0x9001;\n'
+            '\tassert(panfrost_model_eq(&d, 0x9001));\n'
+            '\treturn 0;\n}\n'
+        )
+        subprocess.run([compiler, '-std=c11', '-Wall', '-Wextra', '-Werror',
+                        '-fsanitize=address,undefined', str(model_src), '-o', str(model_bin)],
+                       check=True, timeout=60)
+        subprocess.run([str(model_bin)], check=True, timeout=60)
+        print('PASS model_eq: 0x9093 matches 0x9003 via 0xf00f mask and clears TNAX L2_MMU_CONFIG limiters')
+
+        run_devfreq_unit_test(tree, work, compiler)
+        run_flush_unit_test(tree, work, compiler)
 
         original = (tree / COUPLER).read_text()
         rejected = 0

@@ -226,6 +226,10 @@ static void case_slow_boot(void)
 	ois->ready = false;
 	assert(mode_store(&client.dev, NULL, "center\n", 7) == 7);
 	assert(ois->boot_work.scheduled == 1 && ois->boot_work.delay == 0);
+	assert(ois_power_event(&ois->nb, IMGSENSOR_POWER_OFF, &ev) == NOTIFY_OK);
+	assert(ois->boot_work.scheduled == 0 && !atomic_read(&ois->powered));
+	assert(mode_store(&client.dev, NULL, "ois\n", 4) == 4);
+	assert(ois->boot_work.scheduled == 0);
 	stub_free_all();
 }
 

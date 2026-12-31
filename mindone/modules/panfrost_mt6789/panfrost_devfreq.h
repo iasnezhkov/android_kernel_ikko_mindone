@@ -33,10 +33,13 @@ struct panfrost_devfreq {
 	bool boost_pending;
 	bool boost_active;
 	u32 cur_bw_kbps;
+	u32 boost_target_khz;
+	u32 boost_active_khz;
 	struct mutex opp_lock;
 	struct mutex boost_lock;
 
 	unsigned long current_frequency;
+	unsigned long min_freq;
 	unsigned long fast_rate;
 
 	ktime_t busy_time;

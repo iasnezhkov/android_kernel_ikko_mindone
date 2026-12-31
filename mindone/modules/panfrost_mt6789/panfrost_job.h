@@ -32,6 +32,9 @@ struct panfrost_job {
 	__u64 jc;
 	__u32 requirements;
 	__u32 flush_id;
+	u64 submit_seq;
+	u64 inv_capture_seq;
+	bool has_ext_dep;
 
 	struct panfrost_gem_mapping **mappings;
 	struct drm_gem_object **bos;

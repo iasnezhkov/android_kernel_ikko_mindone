@@ -344,7 +344,8 @@ static int panfrost_ioctl_submit(struct drm_device *dev, void *data,
 	job->requirements = args->requirements;
 	job->write_bo_count = (args->requirements & PANFROST_JD_REQ_RW_SPLIT) ?
 			      args->pad : U32_MAX;
-	job->flush_id = panfrost_gpu_get_latest_flush_id(pfdev);
+	if (!panfrost_has_hw_feature(pfdev, HW_FEATURE_CLEAN_ONLY_SAFE))
+		job->flush_id = panfrost_gpu_get_latest_flush_id(pfdev);
 	job->mmu = panfrost_mmu_ctx_get(file_priv->mmu);
 	job->jm_ctx = jm_ctx;
 	job->engine_usage = &file_priv->engine_usage;

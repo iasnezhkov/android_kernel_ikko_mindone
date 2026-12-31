@@ -136,21 +136,44 @@ static void mtk_vcodec_enc_larb_idle_work(struct work_struct *work)
 {
 	struct mtk_vcodec_pm *pm =
 		container_of(work, struct mtk_vcodec_pm, larb_idle_work.work);
+	struct mtk_vcodec_dev *dev = pm->mtkdev;
+	bool do_park = false;
 
+	mutex_lock(&dev->enc_dvfs_mutex);
 	mutex_lock(&pm->larb_hold_lock);
-	if (!mtk_vcodec_enc_any_active_locked(pm))
+	if (!mtk_vcodec_enc_any_active_locked(pm)) {
 		mtk_vcodec_enc_release_held_locked(pm);
+		if (!READ_ONCE(pm->dvfs_parked) && !IS_ERR_OR_NULL(dev->venc_reg) &&
+		    !list_empty(&dev->venc_dvfs_inst)) {
+			WRITE_ONCE(pm->dvfs_parked, true);
+			do_park = true;
+		}
+	}
 	mutex_unlock(&pm->larb_hold_lock);
+	if (do_park)
+		mtk_venc_dvfs_idle_park_locked(dev);
+	mutex_unlock(&dev->enc_dvfs_mutex);
 }
 
 void mtk_vcodec_enc_flush_larb_hold(struct mtk_vcodec_dev *dev)
 {
 	struct mtk_vcodec_pm *pm = &dev->pm;
+	bool do_park = false;
 
+	mutex_lock(&dev->enc_dvfs_mutex);
 	mutex_lock(&pm->larb_hold_lock);
-	if (!mtk_vcodec_enc_any_active_locked(pm))
+	if (!mtk_vcodec_enc_any_active_locked(pm)) {
 		mtk_vcodec_enc_release_held_locked(pm);
+		if (!READ_ONCE(pm->dvfs_parked) && !IS_ERR_OR_NULL(dev->venc_reg) &&
+		    !list_empty(&dev->venc_dvfs_inst)) {
+			WRITE_ONCE(pm->dvfs_parked, true);
+			do_park = true;
+		}
+	}
 	mutex_unlock(&pm->larb_hold_lock);
+	if (do_park)
+		mtk_venc_dvfs_idle_park_locked(dev);
+	mutex_unlock(&dev->enc_dvfs_mutex);
 	cancel_delayed_work_sync(&pm->larb_idle_work);
 }
 
@@ -227,6 +250,8 @@ int mtk_vcodec_init_enc_pm(struct mtk_vcodec_dev *mtkdev)
 		clk_id++;
 	}
 
+	mutex_init(&mtkdev->enc_dvfs_mutex);
+	INIT_LIST_HEAD(&mtkdev->venc_dvfs_inst);
 	mutex_init(&pm->larb_hold_lock);
 	INIT_DELAYED_WORK(&pm->larb_idle_work, mtk_vcodec_enc_larb_idle_work);
 	pm->larb_held = false;
@@ -244,8 +269,9 @@ int mtk_vcodec_init_enc_pm(struct mtk_vcodec_dev *mtkdev)
 void mtk_vcodec_release_enc_pm(struct mtk_vcodec_dev *mtkdev)
 {
 	mtk_vcodec_enc_flush_larb_hold(mtkdev);
-#if ENC_EMI_BW
-
+#if ENC_DVFS
+	mutex_lock(&mtkdev->enc_dvfs_mutex);
+	mutex_unlock(&mtkdev->enc_dvfs_mutex);
 #endif
 	pm_runtime_disable(mtkdev->pm.dev);
 }
@@ -319,6 +345,8 @@ void mtk_vcodec_enc_clock_on(struct mtk_vcodec_ctx *ctx, int core_id)
 		mtk_vcodec_enc_release_held_locked(pm);
 	mutex_unlock(&pm->larb_hold_lock);
 	time_check_end(MTK_FMT_ENC, core_id, 50);
+	if (!ret)
+		mtk_venc_dvfs_unpark(ctx);
 #endif
 
 	if (!ret) {

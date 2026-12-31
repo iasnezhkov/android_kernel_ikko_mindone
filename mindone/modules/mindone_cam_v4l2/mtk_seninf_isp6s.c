@@ -12,6 +12,7 @@
 #include <linux/pm_opp.h>
 #include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
+#include <linux/spinlock.h>
 #include <media/v4l2-async.h>
 #include <media/v4l2-device.h>
 #include <media/v4l2-fwnode.h>
@@ -44,8 +45,10 @@ struct mtk_seninf_isp6s {
 	struct v4l2_subdev sd;
 	struct v4l2_async_notifier notifier;
 	struct v4l2_subdev *src_sd;
+	struct v4l2_subdev *src_sync_sd;
 	struct media_pad pads[SENINF_PAD_MAX];
 	struct mutex lock;
+	spinlock_t sync_lock;
 	unsigned int stream_count;
 	bool opp_enabled;
 	bool phy_powered;
@@ -463,6 +466,17 @@ static long seninf_command(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 	u32 pdaf_dt;
 	bool has_pdaf;
 
+	if (cmd == MINDONE_V4L2_CMD_SOF) {
+		unsigned long flags;
+		long ret = 0;
+
+		spin_lock_irqsave(&seninf->sync_lock, flags);
+		if (seninf->src_sync_sd)
+			ret = v4l2_subdev_call(seninf->src_sync_sd, core, command, cmd, arg);
+		spin_unlock_irqrestore(&seninf->sync_lock, flags);
+		return ret;
+	}
+
 	if (cmd == MINDONE_V4L2_CMD_GET_FPS && arg) {
 		struct media_pad *remote_pad;
 		struct v4l2_subdev *src_sd;
@@ -626,25 +640,41 @@ static int seninf_async_bound(struct v4l2_async_notifier *notifier,
 			      struct v4l2_subdev *sd, struct v4l2_async_connection *asc)
 {
 	struct mtk_seninf_isp6s *seninf = container_of(notifier, struct mtk_seninf_isp6s, notifier);
+	unsigned long flags;
 	int src_pad;
+	int ret;
 
 	src_pad = media_entity_get_fwnode_pad(&sd->entity, sd->fwnode, MEDIA_PAD_FL_SOURCE);
 	if (src_pad < 0)
 		src_pad = 0;
 
+	ret = media_create_pad_link(&sd->entity, src_pad,
+				    &seninf->sd.entity, SENINF_PAD_SINK,
+				    MEDIA_LNK_FL_ENABLED | MEDIA_LNK_FL_IMMUTABLE);
+	if (ret)
+		return ret;
+
 	mutex_lock(&seninf->lock);
 	seninf->src_sd = sd;
 	mutex_unlock(&seninf->lock);
 
-	return media_create_pad_link(&sd->entity, src_pad,
-				     &seninf->sd.entity, SENINF_PAD_SINK,
-				     MEDIA_LNK_FL_ENABLED | MEDIA_LNK_FL_IMMUTABLE);
+	spin_lock_irqsave(&seninf->sync_lock, flags);
+	seninf->src_sync_sd = sd;
+	spin_unlock_irqrestore(&seninf->sync_lock, flags);
+
+	return 0;
 }
 
 static void seninf_async_unbind(struct v4l2_async_notifier *notifier,
 				struct v4l2_subdev *sd, struct v4l2_async_connection *asc)
 {
 	struct mtk_seninf_isp6s *seninf = container_of(notifier, struct mtk_seninf_isp6s, notifier);
+	unsigned long flags;
+
+	spin_lock_irqsave(&seninf->sync_lock, flags);
+	if (seninf->src_sync_sd == sd)
+		seninf->src_sync_sd = NULL;
+	spin_unlock_irqrestore(&seninf->sync_lock, flags);
 
 	mutex_lock(&seninf->lock);
 	if (seninf->src_sd == sd)
@@ -800,6 +830,7 @@ static int mtk_seninf_isp6s_probe(struct platform_device *pdev)
 		return -EINVAL;
 
 	mutex_init(&seninf->lock);
+	spin_lock_init(&seninf->sync_lock);
 	platform_set_drvdata(pdev, seninf);
 
 	seninf->base = devm_platform_ioremap_resource(pdev, 0);

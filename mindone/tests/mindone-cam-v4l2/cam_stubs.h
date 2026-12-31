@@ -56,6 +56,12 @@ static inline u64 div_u64(u64 dividend, u32 divisor)
 	return dividend / divisor;
 }
 
+static inline u64 div64_u64(u64 dividend, u64 divisor)
+{
+	assert(divisor != 0);
+	return dividend / divisor;
+}
+
 static inline void *ERR_PTR(long error) { return (void *)(intptr_t)error; }
 static inline long PTR_ERR(const void *ptr) { return (long)(intptr_t)ptr; }
 static inline bool IS_ERR(const void *ptr) { return (uintptr_t)ptr >= (uintptr_t)-4095L; }
@@ -182,11 +188,15 @@ static int stub_msleep_calls;
 static unsigned int stub_msleep_last_ms;
 static unsigned int stub_msleep_total_ms;
 static int stub_usleep_calls;
+static unsigned long stub_usleep_total_us;
+static unsigned long stub_usleep_last_us;
 
 static inline void usleep_range(unsigned long min_us, unsigned long max_us)
 {
 	(void)max_us;
 	stub_usleep_calls++;
+	stub_usleep_last_us = min_us;
+	stub_usleep_total_us += min_us;
 	stub_mono_ns += (u64)min_us * 1000ULL;
 	stub_boot_ns += (u64)min_us * 1000ULL;
 }
@@ -360,6 +370,16 @@ static inline bool schedule_work(struct work_struct *w)
 	was = w->scheduled != 0;
 	w->scheduled = 1;
 	return !was;
+}
+
+struct workqueue_struct { int dummy; };
+static struct workqueue_struct stub_highpri_wq;
+#define system_highpri_wq (&stub_highpri_wq)
+
+static inline bool queue_work(struct workqueue_struct *wq, struct work_struct *w)
+{
+	(void)wq;
+	return schedule_work(w);
 }
 
 static inline bool cancel_work(struct work_struct *w)

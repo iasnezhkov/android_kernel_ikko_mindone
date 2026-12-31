@@ -132,7 +132,7 @@
 	thermal_zones: thermal-zones {
 
 		soc_max {
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			polling-delay-passive = <0x00>;
 			thermal-sensors = <&lvts 0x00>;
 

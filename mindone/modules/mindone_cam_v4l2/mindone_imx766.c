@@ -4,6 +4,7 @@
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
+#include <linux/ktime.h>
 #include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -13,6 +14,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
+#include <linux/spinlock.h>
 #include <linux/sysfs.h>
 #include <linux/unaligned.h>
 #include <linux/workqueue.h>
@@ -65,6 +67,8 @@
 #define IMX766_BURST_MIN_LEN		4U
 #define IMX766_AUTOSUSPEND_MS		1500
 #define IMX766_AUTOSUSPEND_MAX_MS	3000
+#define IMX766_SOF_GUARD_MIN_NS		2000000ULL
+#define IMX766_SOF_GUARD_MAX_NS		4000000ULL
 
 static unsigned int autosuspend_ms = IMX766_AUTOSUSPEND_MS;
 module_param(autosuspend_ms, uint, 0644);
@@ -242,9 +246,21 @@ struct mindone_imx766 {
 	struct i2c_msg i2c_msgs[IMX766_I2C_BATCH_MAX];
 	u8 i2c_pkt[IMX766_I2C_BATCH_MAX][3];
 	struct work_struct prewarm_work;
+	struct work_struct ae_work;
 	spinlock_t prewarm_lock;
+	spinlock_t sof_lock;
 	struct mutex lock;
 	const struct imx766_mode *cur_mode;
+	u64 last_sof_ns;
+	u32 sof_fll;
+	u32 next_sof_fll;
+	u32 pending_vblank;
+	u32 pending_exposure;
+	u32 pending_gain;
+	u8 sof_lshift;
+	u8 next_sof_lshift;
+	bool ae_pending;
+	bool sof_streaming;
 	u8 *eeprom_data;
 	bool eeprom_attempted;
 	bool eeprom_valid;
@@ -669,6 +685,8 @@ static int imx766_upload_qsc(struct mindone_imx766 *sensor)
 
 static void imx766_reset_hw_cache(struct mindone_imx766 *sensor)
 {
+	unsigned long flags;
+
 	sensor->qsc_uploaded = false;
 	sensor->lshift_reg = -1;
 	sensor->auto_extend_reg = -1;
@@ -680,6 +698,15 @@ static void imx766_reset_hw_cache(struct mindone_imx766 *sensor)
 	sensor->hw_fll = -1;
 	sensor->hw_cit = -1;
 	sensor->hw_gain = -1;
+	spin_lock_irqsave(&sensor->sof_lock, flags);
+	sensor->last_sof_ns = 0;
+	sensor->sof_fll = 0;
+	sensor->next_sof_fll = 0;
+	sensor->sof_lshift = 0;
+	sensor->next_sof_lshift = 0;
+	sensor->ae_pending = false;
+	sensor->sof_streaming = false;
+	spin_unlock_irqrestore(&sensor->sof_lock, flags);
 }
 
 static void imx766_resolve_consumers(struct mindone_imx766 *sensor)
@@ -757,10 +784,10 @@ static int imx766_power_on(struct device *dev)
 	int ret;
 
 	gpiod_set_value_cansleep(sensor->reset_gpio, 0);
-	usleep_range(1000, 1500);
+	usleep_range(500, 700);
 
 	gpiod_set_value_cansleep(sensor->vcama_gpio, 1);
-	usleep_range(3000, 3500);
+	usleep_range(1000, 1500);
 
 	if (sensor->vcama1_reg) {
 		regulator_set_voltage(sensor->vcama1_reg, IMX766_VCAMA1_UV, IMX766_VCAMA1_UV);
@@ -779,7 +806,7 @@ static int imx766_power_on(struct device *dev)
 	}
 
 	gpiod_set_value_cansleep(sensor->vcamd_gpio, 1);
-	usleep_range(4000, 4500);
+	usleep_range(1500, 2000);
 
 	if (sensor->vcamio_reg) {
 		ret = regulator_enable(sensor->vcamio_reg);
@@ -802,7 +829,7 @@ static int imx766_power_on(struct device *dev)
 		if (ret)
 			goto err_mclk;
 	}
-	usleep_range(6000, 6500);
+	usleep_range(2000, 2500);
 
 	gpiod_set_value_cansleep(sensor->reset_gpio, 1);
 	usleep_range(5000, 5500);
@@ -876,14 +903,16 @@ static int imx766_identify(struct mindone_imx766 *sensor)
 	return 0;
 }
 
-static int imx766_apply_exposure_gain(struct mindone_imx766 *sensor)
+static int imx766_apply_exposure_gain_vals(struct mindone_imx766 *sensor,
+					   u32 vblank_val, u32 exposure_val,
+					   u32 gain_val)
 {
 	const struct imx766_mode *mode = sensor->cur_mode;
 	u32 max_shutter = IMX766_MAX_FLL - IMX766_SHUTTER_MARGIN;
-	u32 shutter = (u32)sensor->exposure->val;
-	u32 fll = mode->height + (u32)sensor->vblank->val;
+	u32 shutter = exposure_val;
+	u32 fll = mode->height + vblank_val;
 	u8 l_shift = 0;
-	u16 reg_gain = imx766_gain_to_reg((u32)sensor->analogue_gain->val, mode->is_quad_bayer);
+	u16 reg_gain = imx766_gain_to_reg(gain_val, mode->is_quad_bayer);
 	struct mindone_reg8 batch[12];
 	size_t n = 0;
 	int lshift_next = sensor->lshift_reg;
@@ -893,6 +922,7 @@ static int imx766_apply_exposure_gain(struct mindone_imx766 *sensor)
 	bool need_auto_ext;
 	bool need_cit;
 	bool need_gain;
+	unsigned long flags;
 	int ret;
 
 	if (mode->is_quad_bayer)
@@ -979,7 +1009,90 @@ static int imx766_apply_exposure_gain(struct mindone_imx766 *sensor)
 		sensor->lshift_reg = lshift_next;
 	if (need_auto_ext)
 		sensor->auto_extend_reg = 0x01;
+	spin_lock_irqsave(&sensor->sof_lock, flags);
+	sensor->next_sof_fll = fll;
+	sensor->next_sof_lshift = l_shift;
+	spin_unlock_irqrestore(&sensor->sof_lock, flags);
 	return 0;
+}
+
+static int imx766_apply_exposure_gain(struct mindone_imx766 *sensor)
+{
+	return imx766_apply_exposure_gain_vals(sensor,
+					       (u32)sensor->vblank->val,
+					       (u32)sensor->exposure->val,
+					       (u32)sensor->analogue_gain->val);
+}
+
+static bool imx766_try_defer_ae(struct mindone_imx766 *sensor,
+				u32 vblank_val, u32 exposure_val, u32 gain_val)
+{
+	const struct imx766_mode *mode = sensor->cur_mode;
+	unsigned long flags;
+	bool defer = false;
+
+	if (!sensor->streaming || !mode || !mode->pixel_rate)
+		return false;
+
+	spin_lock_irqsave(&sensor->sof_lock, flags);
+	if (sensor->sof_streaming && sensor->last_sof_ns) {
+		u32 fll = sensor->sof_fll ? sensor->sof_fll : mode->frame_length;
+		u64 frame_ns = div64_u64((u64)mode->line_length * (u64)fll * 1000000000ULL,
+					 mode->pixel_rate) << (sensor->sof_lshift & 0x07);
+		u64 guard_ns = clamp_t(u64, frame_ns >> 3,
+				       IMX766_SOF_GUARD_MIN_NS,
+				       IMX766_SOF_GUARD_MAX_NS);
+		u64 now_ns = ktime_get_boottime_ns();
+
+		if (frame_ns > guard_ns && now_ns >= sensor->last_sof_ns) {
+			u64 elapsed_ns = now_ns - sensor->last_sof_ns;
+
+			if (elapsed_ns >= frame_ns - guard_ns &&
+			    elapsed_ns < frame_ns + guard_ns) {
+				sensor->pending_vblank = vblank_val;
+				sensor->pending_exposure = exposure_val;
+				sensor->pending_gain = gain_val;
+				sensor->ae_pending = true;
+				defer = true;
+			}
+		}
+	}
+	if (!defer)
+		sensor->ae_pending = false;
+	spin_unlock_irqrestore(&sensor->sof_lock, flags);
+	return defer;
+}
+
+static void imx766_ae_work(struct work_struct *work)
+{
+	struct mindone_imx766 *sensor =
+		container_of(work, struct mindone_imx766, ae_work);
+	u32 vblank_val = 0;
+	u32 exposure_val = 0;
+	u32 gain_val = 0;
+	unsigned long flags;
+	bool run;
+
+	mutex_lock(&sensor->lock);
+	if (READ_ONCE(sensor->removing) || !sensor->streaming) {
+		mutex_unlock(&sensor->lock);
+		return;
+	}
+	spin_lock_irqsave(&sensor->sof_lock, flags);
+	run = sensor->ae_pending;
+	if (run) {
+		vblank_val = sensor->pending_vblank;
+		exposure_val = sensor->pending_exposure;
+		gain_val = sensor->pending_gain;
+		sensor->ae_pending = false;
+	}
+	spin_unlock_irqrestore(&sensor->sof_lock, flags);
+	if (run && pm_runtime_get_if_in_use(&sensor->client->dev) > 0) {
+		imx766_apply_exposure_gain_vals(sensor, vblank_val, exposure_val, gain_val);
+		pm_runtime_mark_last_busy(&sensor->client->dev);
+		pm_runtime_put_autosuspend(&sensor->client->dev);
+	}
+	mutex_unlock(&sensor->lock);
 }
 
 static int imx766_apply_orientation(struct mindone_imx766 *sensor, bool hflip, bool vflip)
@@ -1028,7 +1141,10 @@ static int imx766_set_ctrl(struct v4l2_ctrl *ctrl)
 	case V4L2_CID_VBLANK:
 	case V4L2_CID_EXPOSURE:
 	case V4L2_CID_ANALOGUE_GAIN:
-		ret = imx766_apply_exposure_gain(sensor);
+		if (!imx766_try_defer_ae(sensor, (u32)sensor->vblank->val,
+					 (u32)sensor->exposure->val,
+					 (u32)sensor->analogue_gain->val))
+			ret = imx766_apply_exposure_gain(sensor);
 		break;
 	case V4L2_CID_HFLIP:
 	case V4L2_CID_VFLIP:
@@ -1072,9 +1188,61 @@ static void imx766_update_mode_controls(struct mindone_imx766 *sensor,
 				 1, IMX766_MIN_GAIN_64);
 }
 
+static int imx766_prepare_mode_locked(struct mindone_imx766 *sensor)
+{
+	bool was_initialized = READ_ONCE(sensor->hw_initialized);
+	int ret;
+
+	if (!was_initialized) {
+		ret = imx766_write_table(sensor, mindone_imx766_init_regs,
+					 ARRAY_SIZE(mindone_imx766_init_regs));
+		if (ret)
+			return ret;
+		ret = imx766_write_reg8(sensor, IMX766_REG_TEMP_EN, 0x01);
+		if (ret)
+			return ret;
+		WRITE_ONCE(sensor->hw_initialized, true);
+		sensor->hw_mode = NULL;
+		sensor->hw_orientation = -1;
+		sensor->hw_qsc_en = -1;
+	}
+	if (sensor->hw_mode != sensor->cur_mode) {
+		ret = imx766_write_table(sensor, sensor->cur_mode->regs,
+					 sensor->cur_mode->num_regs);
+		if (ret)
+			return ret;
+		sensor->hw_mode = sensor->cur_mode;
+		sensor->hw_orientation = -1;
+		sensor->hw_qsc_en = -1;
+		sensor->hw_fll = -1;
+		sensor->hw_cit = -1;
+		sensor->hw_gain = -1;
+	}
+	if (sensor->cur_mode->is_quad_bayer) {
+		ret = imx766_upload_qsc(sensor);
+		if (ret)
+			return ret;
+		sensor->hw_qsc_en = sensor->qsc_valid ? 1 : 0;
+	} else if (sensor->hw_qsc_en != 0) {
+		ret = imx766_write_reg8(sensor, IMX766_REG_QSC_EN, 0x00);
+		if (ret)
+			return ret;
+		sensor->hw_qsc_en = 0;
+	}
+	ret = imx766_apply_orientation(sensor,
+				       sensor->hflip && sensor->hflip->cur.val,
+				       sensor->vflip && sensor->vflip->cur.val);
+	if (ret)
+		return ret;
+	if (!was_initialized)
+		sensor->cold_boot_count++;
+	return 0;
+}
+
 static int imx766_s_stream(struct v4l2_subdev *sd, int enable)
 {
 	struct mindone_imx766 *sensor = to_imx766(sd);
+	unsigned long flags;
 	int ret = 0;
 
 	mutex_lock(&sensor->lock);
@@ -1085,6 +1253,7 @@ static int imx766_s_stream(struct v4l2_subdev *sd, int enable)
 
 	if (enable) {
 		u8 temp_en = 0;
+		bool was_warm;
 
 		ret = pm_runtime_resume_and_get(&sensor->client->dev);
 		if (ret < 0)
@@ -1094,79 +1263,59 @@ static int imx766_s_stream(struct v4l2_subdev *sd, int enable)
 			if (ret || temp_en != 0x01)
 				imx766_reset_hw_cache(sensor);
 		}
-		if (!READ_ONCE(sensor->hw_initialized)) {
-			ret = imx766_write_table(sensor, mindone_imx766_init_regs,
-						 ARRAY_SIZE(mindone_imx766_init_regs));
-			if (ret)
-				goto err_pm;
-			ret = imx766_write_reg8(sensor, IMX766_REG_TEMP_EN, 0x01);
-			if (ret)
-				goto err_pm;
-			WRITE_ONCE(sensor->hw_initialized, true);
-			sensor->hw_mode = NULL;
-			sensor->hw_orientation = -1;
-			sensor->hw_qsc_en = -1;
-			sensor->cold_boot_count++;
-		} else {
-			sensor->warm_reopen_count++;
-		}
-		if (sensor->hw_mode != sensor->cur_mode) {
-			ret = imx766_write_table(sensor, sensor->cur_mode->regs,
-						 sensor->cur_mode->num_regs);
-			if (ret)
-				goto err_pm;
-			sensor->hw_mode = sensor->cur_mode;
-			sensor->hw_orientation = -1;
-			sensor->hw_qsc_en = -1;
-			sensor->hw_fll = -1;
-			sensor->hw_cit = -1;
-			sensor->hw_gain = -1;
-		}
-		if (sensor->cur_mode->is_quad_bayer) {
-			ret = imx766_upload_qsc(sensor);
-			if (ret)
-				goto err_pm;
-			sensor->hw_qsc_en = sensor->qsc_valid ? 1 : 0;
-		} else if (sensor->hw_qsc_en != 0) {
-			ret = imx766_write_reg8(sensor, IMX766_REG_QSC_EN, 0x00);
-			if (ret)
-				goto err_pm;
-			sensor->hw_qsc_en = 0;
-		}
-		ret = imx766_apply_orientation(sensor,
-					       sensor->hflip && sensor->hflip->cur.val,
-					       sensor->vflip && sensor->vflip->cur.val);
+		was_warm = READ_ONCE(sensor->hw_initialized);
+		ret = imx766_prepare_mode_locked(sensor);
 		if (ret)
 			goto err_pm;
+		if (was_warm)
+			sensor->warm_reopen_count++;
 		ret = __v4l2_ctrl_handler_setup(&sensor->ctrl_handler);
 		if (ret)
 			goto err_pm;
 		ret = imx766_write_reg8(sensor, IMX766_REG_MODE_SELECT, 0x01);
 		if (ret)
 			goto err_pm;
+		spin_lock_irqsave(&sensor->sof_lock, flags);
+		sensor->sof_fll = sensor->next_sof_fll ? sensor->next_sof_fll
+						       : sensor->cur_mode->frame_length;
+		sensor->sof_lshift = sensor->next_sof_lshift;
+		sensor->last_sof_ns = 0;
+		sensor->ae_pending = false;
+		sensor->sof_streaming = true;
+		spin_unlock_irqrestore(&sensor->sof_lock, flags);
 		sensor->streaming = true;
+		__v4l2_ctrl_grab(sensor->hflip, true);
+		__v4l2_ctrl_grab(sensor->vflip, true);
+		mutex_unlock(&sensor->lock);
+		return 0;
 	} else {
 		unsigned int delay_ms = min_t(unsigned int, READ_ONCE(autosuspend_ms),
 					      IMX766_AUTOSUSPEND_MAX_MS);
 
+		spin_lock_irqsave(&sensor->sof_lock, flags);
+		sensor->sof_streaming = false;
+		sensor->ae_pending = false;
+		sensor->last_sof_ns = 0;
+		spin_unlock_irqrestore(&sensor->sof_lock, flags);
 		ret = imx766_write_reg8(sensor, IMX766_REG_MODE_SELECT, 0x00);
 		if (ret) {
 			imx766_reset_hw_cache(sensor);
 			delay_ms = 0;
 		}
 		sensor->streaming = false;
+		__v4l2_ctrl_grab(sensor->hflip, false);
+		__v4l2_ctrl_grab(sensor->vflip, false);
 		pm_runtime_set_autosuspend_delay(&sensor->client->dev, delay_ms);
+		mutex_unlock(&sensor->lock);
+		cancel_work_sync(&sensor->ae_work);
 		pm_runtime_mark_last_busy(&sensor->client->dev);
 		pm_runtime_put_autosuspend(&sensor->client->dev);
+		return ret;
 	}
-
-	__v4l2_ctrl_grab(sensor->hflip, sensor->streaming);
-	__v4l2_ctrl_grab(sensor->vflip, sensor->streaming);
-	mutex_unlock(&sensor->lock);
-	return ret;
 
 err_pm:
 	imx766_reset_hw_cache(sensor);
+	pm_runtime_set_autosuspend_delay(&sensor->client->dev, 0);
 	pm_runtime_mark_last_busy(&sensor->client->dev);
 	pm_runtime_put_autosuspend(&sensor->client->dev);
 out_unlock:
@@ -1408,6 +1557,7 @@ static void imx766_prewarm_work(struct work_struct *work)
 {
 	struct mindone_imx766 *sensor =
 		container_of(work, struct mindone_imx766, prewarm_work);
+	unsigned int delay_ms = 0;
 	int ret;
 
 	if (READ_ONCE(sensor->removing) || READ_ONCE(sensor->hw_initialized))
@@ -1420,28 +1570,16 @@ static void imx766_prewarm_work(struct work_struct *work)
 	mutex_lock(&sensor->lock);
 	if (!READ_ONCE(sensor->removing) && !sensor->streaming &&
 	    !READ_ONCE(sensor->hw_initialized)) {
-		ret = imx766_write_table(sensor, mindone_imx766_init_regs,
-					 ARRAY_SIZE(mindone_imx766_init_regs));
-		if (!ret)
-			ret = imx766_write_reg8(sensor, IMX766_REG_TEMP_EN, 0x01);
-		if (!ret) {
-			WRITE_ONCE(sensor->hw_initialized, true);
-			sensor->hw_mode = NULL;
-			sensor->hw_orientation = -1;
-			sensor->hw_qsc_en = -1;
-			sensor->cold_boot_count++;
-		} else {
+		ret = imx766_prepare_mode_locked(sensor);
+		if (ret)
 			imx766_reset_hw_cache(sensor);
-		}
 	}
+	if (!READ_ONCE(sensor->removing) && READ_ONCE(sensor->hw_initialized))
+		delay_ms = min_t(unsigned int, READ_ONCE(autosuspend_ms),
+				 IMX766_AUTOSUSPEND_MAX_MS);
+	pm_runtime_set_autosuspend_delay(&sensor->client->dev, delay_ms);
 	mutex_unlock(&sensor->lock);
 
-	if (READ_ONCE(sensor->hw_initialized)) {
-		unsigned int delay_ms = min_t(unsigned int, READ_ONCE(autosuspend_ms),
-					      IMX766_AUTOSUSPEND_MAX_MS);
-
-		pm_runtime_set_autosuspend_delay(&sensor->client->dev, delay_ms);
-	}
 	pm_runtime_mark_last_busy(&sensor->client->dev);
 	pm_runtime_put_autosuspend(&sensor->client->dev);
 }
@@ -1601,7 +1739,32 @@ static const struct attribute_group imx766_attr_group = {
 	.bin_attrs = imx766_bin_attrs,
 };
 
+static long imx766_command(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
+{
+	struct mindone_imx766 *sensor = to_imx766(sd);
+	const struct mindone_frame_sync *sync = arg;
+	unsigned long flags;
+
+	if (cmd != MINDONE_V4L2_CMD_SOF)
+		return -ENOTTY;
+
+	spin_lock_irqsave(&sensor->sof_lock, flags);
+	if (sensor->sof_streaming) {
+		sensor->last_sof_ns = (sync && sync->sof_boottime_ns)
+				      ? sync->sof_boottime_ns
+				      : ktime_get_boottime_ns();
+		if (sensor->next_sof_fll)
+			sensor->sof_fll = sensor->next_sof_fll;
+		sensor->sof_lshift = sensor->next_sof_lshift;
+		if (sensor->ae_pending && !READ_ONCE(sensor->removing))
+			queue_work(system_highpri_wq, &sensor->ae_work);
+	}
+	spin_unlock_irqrestore(&sensor->sof_lock, flags);
+	return 0;
+}
+
 static const struct v4l2_subdev_core_ops imx766_core_ops = {
+	.command = imx766_command,
 	.subscribe_event = v4l2_ctrl_subdev_subscribe_event,
 	.unsubscribe_event = v4l2_event_subdev_unsubscribe,
 };
@@ -1725,7 +1888,9 @@ static int imx766_probe(struct i2c_client *client)
 	sensor->auto_extend_reg = -1;
 	mutex_init(&sensor->lock);
 	INIT_WORK(&sensor->prewarm_work, imx766_prewarm_work);
+	INIT_WORK(&sensor->ae_work, imx766_ae_work);
 	spin_lock_init(&sensor->prewarm_lock);
+	spin_lock_init(&sensor->sof_lock);
 
 	sensor->mclk = devm_clk_get_optional(&client->dev, "mclk");
 	if (IS_ERR(sensor->mclk))
@@ -1849,7 +2014,12 @@ err_pm:
 		spin_lock_irqsave(&sensor->prewarm_lock, flags);
 		WRITE_ONCE(sensor->removing, true);
 		spin_unlock_irqrestore(&sensor->prewarm_lock, flags);
+		spin_lock_irqsave(&sensor->sof_lock, flags);
+		sensor->sof_streaming = false;
+		sensor->ae_pending = false;
+		spin_unlock_irqrestore(&sensor->sof_lock, flags);
 	}
+	disable_work_sync(&sensor->ae_work);
 	disable_work_sync(&sensor->prewarm_work);
 	sysfs_remove_group(&client->dev.kobj, &imx766_attr_group);
 	pm_runtime_disable(&client->dev);
@@ -1878,7 +2048,12 @@ static void imx766_remove(struct i2c_client *client)
 	spin_lock_irqsave(&sensor->prewarm_lock, flags);
 	WRITE_ONCE(sensor->removing, true);
 	spin_unlock_irqrestore(&sensor->prewarm_lock, flags);
+	spin_lock_irqsave(&sensor->sof_lock, flags);
+	sensor->sof_streaming = false;
+	sensor->ae_pending = false;
+	spin_unlock_irqrestore(&sensor->sof_lock, flags);
 	v4l2_async_unregister_subdev(&sensor->sd);
+	disable_work_sync(&sensor->ae_work);
 	disable_work_sync(&sensor->prewarm_work);
 	sysfs_remove_group(&client->dev.kobj, &imx766_attr_group);
 	pm_runtime_disable(&client->dev);
@@ -1900,16 +2075,20 @@ static int imx766_suspend(struct device *dev)
 	int ret;
 
 	disable_work_sync(&sensor->prewarm_work);
+	disable_work_sync(&sensor->ae_work);
 	mutex_lock(&sensor->lock);
 	if (sensor->streaming) {
 		mutex_unlock(&sensor->lock);
+		enable_work(&sensor->ae_work);
 		enable_work(&sensor->prewarm_work);
 		return -EBUSY;
 	}
 	mutex_unlock(&sensor->lock);
 	ret = pm_runtime_force_suspend(dev);
-	if (ret)
+	if (ret) {
+		enable_work(&sensor->ae_work);
 		enable_work(&sensor->prewarm_work);
+	}
 	return ret;
 }
 
@@ -1920,6 +2099,7 @@ static int imx766_resume(struct device *dev)
 	int ret;
 
 	ret = pm_runtime_force_resume(dev);
+	enable_work(&sensor->ae_work);
 	enable_work(&sensor->prewarm_work);
 	return ret;
 }

@@ -99,6 +99,7 @@ struct mtk_isp6s_v4l2 {
 	struct v4l2_device v4l2_dev;
 	struct v4l2_async_notifier notifier;
 	struct v4l2_subdev *seninf_sd;
+	struct v4l2_subdev *seninf_sync_sd;
 	struct v4l2_subdev *vcm_sd;
 	struct v4l2_subdev *flash_sd;
 	struct clk_bulk_data *camsv_clks;
@@ -358,8 +359,11 @@ static void isp6s_notify_sync(struct isp6s_video_node *node, unsigned int cmd,
 			sync.vcm_code = vcm.position;
 	}
 
-	if (cmd == MINDONE_V4L2_CMD_SOF)
+	if (cmd == MINDONE_V4L2_CMD_SOF) {
 		isp->last_sync = sync;
+		if (isp->seninf_sync_sd)
+			v4l2_subdev_call(isp->seninf_sync_sd, core, command, cmd, &sync);
+	}
 
 	if (isp->flash_sd)
 		v4l2_subdev_call(isp->flash_sd, core, command, cmd, &sync);
@@ -1220,10 +1224,6 @@ static int isp6s_async_bound(struct v4l2_async_notifier *notifier,
 	if (sd->entity.function != MEDIA_ENT_F_VID_IF_BRIDGE)
 		return 0;
 
-	mutex_lock(&isp->stream_lock);
-	isp->seninf_sd = sd;
-	mutex_unlock(&isp->stream_lock);
-
 	ret = media_create_pad_link(&sd->entity, SENINF_PAD_SRC_RAW,
 				    &isp->raw_node.vdev.entity, 0,
 				    MEDIA_LNK_FL_ENABLED);
@@ -1232,14 +1232,28 @@ static int isp6s_async_bound(struct v4l2_async_notifier *notifier,
 	ret = media_create_pad_link(&sd->entity, SENINF_PAD_SRC_PDAF,
 				    &isp->pdaf_node.vdev.entity, 0,
 				    MEDIA_LNK_FL_ENABLED);
-	if (ret)
+	if (ret) {
+		media_entity_remove_links(&isp->raw_node.vdev.entity);
 		return ret;
+	}
 	if (isp->cama_node.registered) {
 		ret = media_create_pad_link(&sd->entity, SENINF_PAD_SRC_CAM_A,
 					    &isp->cama_node.vdev.entity, 0, 0);
-		if (ret)
+		if (ret) {
+			media_entity_remove_links(&isp->pdaf_node.vdev.entity);
+			media_entity_remove_links(&isp->raw_node.vdev.entity);
 			return ret;
+		}
 	}
+
+	mutex_lock(&isp->stream_lock);
+	isp->seninf_sd = sd;
+	mutex_unlock(&isp->stream_lock);
+
+	spin_lock_irqsave(&isp->sync_lock, flags);
+	isp->seninf_sync_sd = sd;
+	spin_unlock_irqrestore(&isp->sync_lock, flags);
+
 	return 0;
 }
 
@@ -1258,6 +1272,10 @@ static void isp6s_async_unbind(struct v4l2_async_notifier *notifier,
 	mutex_unlock(&isp->stream_lock);
 
 	spin_lock_irqsave(&isp->sync_lock, flags);
+	if (isp->seninf_sync_sd == sd) {
+		isp->seninf_sync_sd = NULL;
+		sync_irqs = true;
+	}
 	if (isp->vcm_sd == sd) {
 		isp->vcm_sd = NULL;
 		sync_irqs = true;

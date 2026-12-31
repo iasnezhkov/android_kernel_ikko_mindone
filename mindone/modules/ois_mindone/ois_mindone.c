@@ -315,8 +315,10 @@ static int ois_power_event(struct notifier_block *nb, unsigned long action,
 				 msecs_to_jiffies(READ_ONCE(boot_delay_ms)));
 		break;
 	case IMGSENSOR_POWER_OFF:
+		spin_lock_irqsave(&ois->pwr_lock, flags);
 		atomic_inc(&ois->seq);
 		atomic_set(&ois->powered, 0);
+		spin_unlock_irqrestore(&ois->pwr_lock, flags);
 		cancel_delayed_work_sync(&ois->boot_work);
 		mutex_lock(&ois->lock);
 		if (ois->ready && ois->active_mode != OIS_MODE_OFF)
@@ -372,7 +374,12 @@ static ssize_t mode_store(struct device *dev, struct device_attribute *attr,
 			if (ret && !atomic_read(&ois->powered))
 				ret = 0;
 		} else {
-			queue_delayed_work(system_wq, &ois->boot_work, 0);
+			unsigned long flags;
+
+			spin_lock_irqsave(&ois->pwr_lock, flags);
+			if (atomic_read(&ois->powered))
+				queue_delayed_work(system_wq, &ois->boot_work, 0);
+			spin_unlock_irqrestore(&ois->pwr_lock, flags);
 		}
 	}
 	mutex_unlock(&ois->lock);
@@ -527,12 +534,15 @@ static int ois_mindone_probe(struct i2c_client *client)
 static void ois_mindone_remove(struct i2c_client *client)
 {
 	struct ois_mindone *ois = i2c_get_clientdata(client);
+	unsigned long flags;
 
 	pm_runtime_disable(&client->dev);
 	pm_runtime_set_suspended(&client->dev);
 	blocking_notifier_chain_unregister(&ois_power_chain, &ois->nb);
+	spin_lock_irqsave(&ois->pwr_lock, flags);
 	atomic_inc(&ois->seq);
 	atomic_set(&ois->powered, 0);
+	spin_unlock_irqrestore(&ois->pwr_lock, flags);
 	cancel_delayed_work_sync(&ois->boot_work);
 	mutex_lock(&ois->lock);
 	if (ois->ready && ois->active_mode != OIS_MODE_OFF)
