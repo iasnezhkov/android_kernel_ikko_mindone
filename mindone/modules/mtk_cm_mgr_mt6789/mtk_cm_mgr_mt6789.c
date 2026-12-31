@@ -331,15 +331,7 @@ static int platform_cm_mgr_probe(struct platform_device *pdev)
 	struct icc_path *bw_path;
 
 	spin_lock_init(&cm_mgr_lock);
-	ret = cm_mgr_common_init();
-	if (ret) {
-		pr_info("[CM_MGR] FAILED TO INIT(%d)\n", ret);
-		return ret;
-	}
 
-	(void)cm_mgr_get_idx();
-
-	/* required-opps */
 	ret = of_count_phandle_with_args(node, "required-opps", NULL);
 	cm_mgr_set_num_perf(ret);
 	pr_info("#@# %s(%d) cm_mgr_num_perf %d\n",
@@ -356,8 +348,11 @@ static int platform_cm_mgr_probe(struct platform_device *pdev)
 		cm_mgr_perfs = devm_kzalloc(&pdev->dev,
 				ret * sizeof(u32),
 				GFP_KERNEL);
-		if (!cm_mgr_perfs)
+		if (!cm_mgr_perfs) {
+			icc_put(cm_mgr_get_bw_path());
+			cm_mgr_set_bw_path(NULL);
 			return -ENOMEM;
+		}
 
 #if IS_ENABLED(CONFIG_MTK_DVFSRC)
 		for (i = 0; i < ret; i++) {
@@ -365,7 +360,7 @@ static int platform_cm_mgr_probe(struct platform_device *pdev)
 				dvfsrc_get_required_opp_peak_bw(node, i);
 				pr_info("#@# cm_mgr_perfs[%d]=%d\n", i, cm_mgr_perfs[i]);
 		}
-#endif /* CONFIG_MTK_DVFSRC */
+#endif
 		cm_mgr_set_num_array(ret - 1);
 	} else
 		cm_mgr_set_num_array(0);
@@ -375,8 +370,21 @@ static int platform_cm_mgr_probe(struct platform_device *pdev)
 	ret = cm_mgr_check_dts_setting(pdev);
 	if (ret) {
 		pr_info("[CM_MGR] FAILED TO GET DTS DATA(%d)\n", ret);
+		icc_put(cm_mgr_get_bw_path());
+		cm_mgr_set_bw_path(NULL);
 		return ret;
 	}
+
+	ret = cm_mgr_common_init();
+	if (ret) {
+		pr_info("[CM_MGR] FAILED TO INIT(%d)\n", ret);
+		cm_mgr_set_num_array(0);
+		icc_put(cm_mgr_get_bw_path());
+		cm_mgr_set_bw_path(NULL);
+		return ret;
+	}
+
+	(void)cm_mgr_get_idx();
 
 	INIT_DELAYED_WORK(&cm_mgr_timeout_work, cm_mgr_timeout_process);
 	timer_setup(&cm_mgr_perf_timeout_timer, cm_mgr_perf_timeout_timer_fn,

@@ -695,6 +695,8 @@ static int panfrost_device_resume(struct device *dev)
 	if (ret)
 		goto err_resume;
 
+	panfrost_job_set_irq_affinity(pfdev);
+
 	return 0;
 
 err_resume:

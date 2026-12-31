@@ -5,6 +5,7 @@
  */
 
 #include <linux/capability.h>
+#include <linux/cpumask.h>
 #include <linux/delay.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
@@ -483,6 +484,12 @@ void panfrost_job_enable_interrupts(struct panfrost_device *pfdev)
 	job_write(pfdev, JOB_INT_MASK, irq_mask);
 }
 
+void panfrost_job_set_irq_affinity(struct panfrost_device *pfdev)
+{
+	if (pfdev->js && pfdev->js->irq >= 0 && nr_cpu_ids > 1 && cpu_online(1))
+		irq_set_affinity(pfdev->js->irq, cpumask_of(1));
+}
+
 void panfrost_job_suspend_irq(struct panfrost_device *pfdev)
 {
 	set_bit(PANFROST_COMP_BIT_JOB, pfdev->is_suspended);
@@ -950,6 +957,8 @@ int panfrost_job_init(struct panfrost_device *pfdev)
 		dev_err(pfdev->dev, "failed to request job irq");
 		return ret;
 	}
+
+	panfrost_job_set_irq_affinity(pfdev);
 
 	pfdev->reset.wq = alloc_ordered_workqueue("panfrost-reset", 0);
 	if (!pfdev->reset.wq)

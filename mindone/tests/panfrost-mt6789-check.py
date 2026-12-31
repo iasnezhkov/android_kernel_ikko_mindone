@@ -302,7 +302,7 @@ REQUIRED_EXPORTS = ('__pm_runtime_suspend', 'dev_pm_domain_detach', 'device_link
                     'pid_task', 'drm_debugfs_create_files',
                     'dev_pm_qos_add_request', 'dev_pm_qos_update_request',
                     'dev_pm_qos_remove_request', 'devm_of_icc_get',
-                    'icc_set_bw',
+                    'icc_set_bw', 'irq_set_affinity',
                     'kvfree_call_rcu', '__rcu_read_lock', '__rcu_read_unlock')
 
 SYMVERS_BUILD = 'ci-17093686'
@@ -447,7 +447,7 @@ SOURCE_INVARIANTS = (
     ('panfrost_devfreq.c', (
         '#define PANFROST_PERF_BW_FREQ_HZ\t700000000UL',
         '#define PANFROST_MID_BW_FREQ_HZ\t\t545000000UL',
-        '#define PANFROST_BOOST_IDLE_GAP_NS\t(12ULL * NSEC_PER_MSEC)',
+        '#define PANFROST_BOOST_IDLE_GAP_NS\t(40ULL * NSEC_PER_MSEC)',
         '.polling_ms = 8,',
         'status->total_time >= 100 ? status->busy_time / (status->total_time / 100) : 0,',
         'pfdevfreq->gov_data.upthreshold = 30;',
@@ -488,7 +488,14 @@ SOURCE_INVARIANTS = (
         '#include "gpu_scheduler_trace.h"',
         'drm_sched_run_job_queue(sched);')),
     ('panfrost_job.h', (
-        'struct drm_gem_object *inline_bos[PANFROST_JOB_INLINE_BOS];',)),
+        'struct drm_gem_object *inline_bos[PANFROST_JOB_INLINE_BOS];',
+        'void panfrost_job_set_irq_affinity(struct panfrost_device *pfdev);')),
+    ('panfrost_job.c', (
+        'void panfrost_job_set_irq_affinity(struct panfrost_device *pfdev)',
+        'nr_cpu_ids > 1 && cpu_online(1)',
+        'irq_set_affinity(pfdev->js->irq, cpumask_of(1));')),
+    ('panfrost_device.c', (
+        'panfrost_job_set_irq_affinity(pfdev);',)),
     ('panfrost_gki_compat.c', (
         'panfrost_compat_gem_objects_lookup_into(',)),
     ('panfrost_devfreq.c', (

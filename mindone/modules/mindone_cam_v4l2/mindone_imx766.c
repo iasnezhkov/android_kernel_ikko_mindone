@@ -15,6 +15,7 @@
 #include <linux/slab.h>
 #include <linux/sysfs.h>
 #include <linux/unaligned.h>
+#include <linux/workqueue.h>
 #include <media/v4l2-async.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-device.h>
@@ -240,6 +241,8 @@ struct mindone_imx766 {
 	bool lens_linked;
 	struct i2c_msg i2c_msgs[IMX766_I2C_BATCH_MAX];
 	u8 i2c_pkt[IMX766_I2C_BATCH_MAX][3];
+	struct work_struct prewarm_work;
+	spinlock_t prewarm_lock;
 	struct mutex lock;
 	const struct imx766_mode *cur_mode;
 	u8 *eeprom_data;
@@ -256,6 +259,7 @@ struct mindone_imx766 {
 	bool ois_powered;
 	bool streaming;
 	bool hw_initialized;
+	bool removing;
 	const struct imx766_mode *hw_mode;
 	int hw_orientation;
 	int hw_qsc_en;
@@ -1400,6 +1404,61 @@ static int imx766_get_frame_desc(struct v4l2_subdev *sd, unsigned int pad,
 	return 0;
 }
 
+static void imx766_prewarm_work(struct work_struct *work)
+{
+	struct mindone_imx766 *sensor =
+		container_of(work, struct mindone_imx766, prewarm_work);
+	int ret;
+
+	if (READ_ONCE(sensor->removing) || READ_ONCE(sensor->hw_initialized))
+		return;
+
+	ret = pm_runtime_resume_and_get(&sensor->client->dev);
+	if (ret < 0)
+		return;
+
+	mutex_lock(&sensor->lock);
+	if (!READ_ONCE(sensor->removing) && !sensor->streaming &&
+	    !READ_ONCE(sensor->hw_initialized)) {
+		ret = imx766_write_table(sensor, mindone_imx766_init_regs,
+					 ARRAY_SIZE(mindone_imx766_init_regs));
+		if (!ret)
+			ret = imx766_write_reg8(sensor, IMX766_REG_TEMP_EN, 0x01);
+		if (!ret) {
+			WRITE_ONCE(sensor->hw_initialized, true);
+			sensor->hw_mode = NULL;
+			sensor->hw_orientation = -1;
+			sensor->hw_qsc_en = -1;
+			sensor->cold_boot_count++;
+		} else {
+			imx766_reset_hw_cache(sensor);
+		}
+	}
+	mutex_unlock(&sensor->lock);
+
+	if (READ_ONCE(sensor->hw_initialized)) {
+		unsigned int delay_ms = min_t(unsigned int, READ_ONCE(autosuspend_ms),
+					      IMX766_AUTOSUSPEND_MAX_MS);
+
+		pm_runtime_set_autosuspend_delay(&sensor->client->dev, delay_ms);
+	}
+	pm_runtime_mark_last_busy(&sensor->client->dev);
+	pm_runtime_put_autosuspend(&sensor->client->dev);
+}
+
+static int imx766_subdev_open(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
+{
+	struct mindone_imx766 *sensor = to_imx766(sd);
+	unsigned long flags;
+
+	spin_lock_irqsave(&sensor->prewarm_lock, flags);
+	if (!sensor->removing && !READ_ONCE(sensor->hw_initialized) &&
+	    READ_ONCE(autosuspend_ms) > 0)
+		schedule_work(&sensor->prewarm_work);
+	spin_unlock_irqrestore(&sensor->prewarm_lock, flags);
+	return 0;
+}
+
 static int imx766_init_state(struct v4l2_subdev *sd, struct v4l2_subdev_state *sd_state)
 {
 	struct mindone_imx766 *sensor = to_imx766(sd);
@@ -1570,6 +1629,7 @@ static const struct v4l2_subdev_ops imx766_subdev_ops = {
 };
 
 static const struct v4l2_subdev_internal_ops imx766_internal_ops = {
+	.open = imx766_subdev_open,
 	.init_state = imx766_init_state,
 };
 
@@ -1664,6 +1724,8 @@ static int imx766_probe(struct i2c_client *client)
 	sensor->lshift_reg = -1;
 	sensor->auto_extend_reg = -1;
 	mutex_init(&sensor->lock);
+	INIT_WORK(&sensor->prewarm_work, imx766_prewarm_work);
+	spin_lock_init(&sensor->prewarm_lock);
 
 	sensor->mclk = devm_clk_get_optional(&client->dev, "mclk");
 	if (IS_ERR(sensor->mclk))
@@ -1781,6 +1843,14 @@ static int imx766_probe(struct i2c_client *client)
 	return 0;
 
 err_pm:
+	{
+		unsigned long flags;
+
+		spin_lock_irqsave(&sensor->prewarm_lock, flags);
+		WRITE_ONCE(sensor->removing, true);
+		spin_unlock_irqrestore(&sensor->prewarm_lock, flags);
+	}
+	disable_work_sync(&sensor->prewarm_work);
 	sysfs_remove_group(&client->dev.kobj, &imx766_attr_group);
 	pm_runtime_disable(&client->dev);
 	pm_runtime_put_noidle(&client->dev);
@@ -1803,8 +1873,13 @@ static void imx766_remove(struct i2c_client *client)
 {
 	struct v4l2_subdev *sd = i2c_get_clientdata(client);
 	struct mindone_imx766 *sensor = to_imx766(sd);
+	unsigned long flags;
 
+	spin_lock_irqsave(&sensor->prewarm_lock, flags);
+	WRITE_ONCE(sensor->removing, true);
+	spin_unlock_irqrestore(&sensor->prewarm_lock, flags);
 	v4l2_async_unregister_subdev(&sensor->sd);
+	disable_work_sync(&sensor->prewarm_work);
 	sysfs_remove_group(&client->dev.kobj, &imx766_attr_group);
 	pm_runtime_disable(&client->dev);
 	pm_runtime_dont_use_autosuspend(&client->dev);
@@ -1822,19 +1897,31 @@ static int imx766_suspend(struct device *dev)
 {
 	struct v4l2_subdev *sd = dev_get_drvdata(dev);
 	struct mindone_imx766 *sensor = to_imx766(sd);
+	int ret;
 
+	disable_work_sync(&sensor->prewarm_work);
 	mutex_lock(&sensor->lock);
 	if (sensor->streaming) {
 		mutex_unlock(&sensor->lock);
+		enable_work(&sensor->prewarm_work);
 		return -EBUSY;
 	}
 	mutex_unlock(&sensor->lock);
-	return pm_runtime_force_suspend(dev);
+	ret = pm_runtime_force_suspend(dev);
+	if (ret)
+		enable_work(&sensor->prewarm_work);
+	return ret;
 }
 
 static int imx766_resume(struct device *dev)
 {
-	return pm_runtime_force_resume(dev);
+	struct v4l2_subdev *sd = dev_get_drvdata(dev);
+	struct mindone_imx766 *sensor = to_imx766(sd);
+	int ret;
+
+	ret = pm_runtime_force_resume(dev);
+	enable_work(&sensor->prewarm_work);
+	return ret;
 }
 
 static const struct dev_pm_ops imx766_pm_ops = {

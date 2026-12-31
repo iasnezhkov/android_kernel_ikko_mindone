@@ -77,6 +77,7 @@ static int cm_mgr_num_perf;
 static int *cm_mgr_cpu_opp_to_dram;
 static int cm_mgr_num_array;
 static int *cm_mgr_buf;
+static u8 cm_mgr_dt_arrays_valid;
 int cm_mgr_cpu_opp_size;
 static struct icc_path *cm_mgr_bw_path;
 static struct cm_mgr_hook hk;
@@ -1039,24 +1040,32 @@ int cm_mgr_check_dts_setting(struct platform_device *pdev)
 	vcore_power_ratio_down = debounce_times_up_adb + cm_mgr_num_array;
 	vcore_power_ratio_up = vcore_power_ratio_down + cm_mgr_num_array;
 
-	ret = of_property_read_u32_array(node, "cm_mgr,cp_down",
-			cpu_power_ratio_down, cm_mgr_num_array);
-	ret = of_property_read_u32_array(node, "cm_mgr,cp_up",
-			cpu_power_ratio_up, cm_mgr_num_array);
-	ret = of_property_read_u32_array(node, "cm_mgr,dt_down",
-			debounce_times_down_adb, cm_mgr_num_array);
-	ret = of_property_read_u32_array(node, "cm_mgr,dt_up",
-			debounce_times_up_adb, cm_mgr_num_array);
-	ret = of_property_read_u32_array(node, "cm_mgr,vp_down",
-			vcore_power_ratio_down, cm_mgr_num_array);
-	ret = of_property_read_u32_array(node, "cm_mgr,vp_up",
-			vcore_power_ratio_up, cm_mgr_num_array);
+	cm_mgr_dt_arrays_valid = 0;
+	if (!of_property_read_u32_array(node, "cm_mgr,cp_down",
+			cpu_power_ratio_down, cm_mgr_num_array))
+		cm_mgr_dt_arrays_valid |= BIT(0);
+	if (!of_property_read_u32_array(node, "cm_mgr,cp_up",
+			cpu_power_ratio_up, cm_mgr_num_array))
+		cm_mgr_dt_arrays_valid |= BIT(1);
+	if (!of_property_read_u32_array(node, "cm_mgr,dt_down",
+			debounce_times_down_adb, cm_mgr_num_array))
+		cm_mgr_dt_arrays_valid |= BIT(2);
+	if (!of_property_read_u32_array(node, "cm_mgr,dt_up",
+			debounce_times_up_adb, cm_mgr_num_array))
+		cm_mgr_dt_arrays_valid |= BIT(3);
+	if (!of_property_read_u32_array(node, "cm_mgr,vp_down",
+			vcore_power_ratio_down, cm_mgr_num_array))
+		cm_mgr_dt_arrays_valid |= BIT(4);
+	if (!of_property_read_u32_array(node, "cm_mgr,vp_up",
+			vcore_power_ratio_up, cm_mgr_num_array))
+		cm_mgr_dt_arrays_valid |= BIT(5);
 
 
 	return 0;
 
 ERROR1:
-	kfree(cm_mgr_cpu_opp_to_dram);
+	cm_mgr_cpu_opp_to_dram = NULL;
+	cm_mgr_cpu_opp_size = 0;
 ERROR:
 	return ret;
 }
@@ -1196,27 +1205,27 @@ int cm_mgr_common_init(void)
 	spin_lock_init(&cm_mgr_disp_lock);
 
 	cm_mgr_kobj = kobject_create_and_add("cm_mgr", kernel_kobj);
-	if (!cm_mgr_kobj)
-		return -ENOMEM;
+	if (!cm_mgr_kobj) {
+		ret = -ENOMEM;
+		goto err_clear;
+	}
 
 	ret = sysfs_create_group(cm_mgr_kobj, &attr_group);
 	if (ret) {
 		pr_info("[CM_MGR] FAILED TO CREATE FILESYSTEM (%d)\n", ret);
-		kobject_put(cm_mgr_kobj);
-
-		return ret;
+		goto err_kobj;
 	}
 
 	ret = mtk_disp_notifier_register("cm_mgr", &cm_mgr_fb_notifier);
 	if (ret) {
 		pr_info("[CM_MGR] FAILED TO REGISTER FB CLIENT (%d)\n", ret);
-		return ret;
+		goto err_sysfs;
 	}
 
 	ret = mtk_disp_sub_notifier_register("cm_mgr", &cm_mgr_fb_sub_notifier);
 	if (ret) {
 		pr_info("[CM_MGR] FAILED TO REGISTER FB SUB-CLIENT (%d)\n", ret);
-		return ret;
+		goto err_fb;
 	}
 
 
@@ -1229,7 +1238,8 @@ int cm_mgr_common_init(void)
 	if (ret) {
 		pr_info("[SSPM] IPIS_C_CM ipi_register fail, ret %d\n", ret);
 		cm_sspm_ready = -1;
-		return -1;
+		ret = -1;
+		goto err_sub_fb;
 	}
 	pr_info("SSPM is ready to service CM IPI\n");
 	cm_sspm_ready = 1;
@@ -1244,7 +1254,8 @@ int cm_mgr_common_init(void)
 			pr_info("[CM_MGR] Error, %s not found\n",
 					cm_mgr_tracepoints[i].name);
 			tracepoint_cleanup();
-			return -1;
+			ret = -1;
+			goto err_sub_fb;
 		}
 	}
 	ret = tracepoint_probe_register(cm_mgr_tracepoints[0].tp,
@@ -1295,6 +1306,35 @@ fail_reg_cpu_frequency_entry:
 				cpu_power_bbcpu_weight_min);
 	}
 
+	if (cm_mgr_buf && cm_mgr_num_array > 0 && cm_mgr_dt_arrays_valid) {
+		for (i = 0; i < cm_mgr_num_array; i++) {
+			if (cm_mgr_dt_arrays_valid & BIT(1))
+				cm_mgr_to_sspm_command(
+					IPI_CM_MGR_CPU_POWER_RATIO_UP,
+					(i << 16) | (cpu_power_ratio_up[i] & 0xffff));
+			if (cm_mgr_dt_arrays_valid & BIT(0))
+				cm_mgr_to_sspm_command(
+					IPI_CM_MGR_CPU_POWER_RATIO_DOWN,
+					(i << 16) | (cpu_power_ratio_down[i] & 0xffff));
+			if (cm_mgr_dt_arrays_valid & BIT(5))
+				cm_mgr_to_sspm_command(
+					IPI_CM_MGR_VCORE_POWER_RATIO_UP,
+					(i << 16) | (vcore_power_ratio_up[i] & 0xffff));
+			if (cm_mgr_dt_arrays_valid & BIT(4))
+				cm_mgr_to_sspm_command(
+					IPI_CM_MGR_VCORE_POWER_RATIO_DOWN,
+					(i << 16) | (vcore_power_ratio_down[i] & 0xffff));
+			if (cm_mgr_dt_arrays_valid & BIT(3))
+				cm_mgr_to_sspm_command(
+					IPI_CM_MGR_DEBOUNCE_UP,
+					(i << 16) | (debounce_times_up_adb[i] & 0xffff));
+			if (cm_mgr_dt_arrays_valid & BIT(2))
+				cm_mgr_to_sspm_command(
+					IPI_CM_MGR_DEBOUNCE_DOWN,
+					(i << 16) | (debounce_times_down_adb[i] & 0xffff));
+		}
+	}
+
 	if (cm_mgr_use_cpu_to_dram_map) {
 		cm_mgr_add_cpu_opp_to_ddr_req();
 		cm_work_flag = 1;
@@ -1302,6 +1342,29 @@ fail_reg_cpu_frequency_entry:
 	}
 
 	return 0;
+
+err_sub_fb:
+	mtk_disp_sub_notifier_unregister(&cm_mgr_fb_sub_notifier);
+err_fb:
+	mtk_disp_notifier_unregister(&cm_mgr_fb_notifier);
+err_sysfs:
+	sysfs_remove_group(cm_mgr_kobj, &attr_group);
+err_kobj:
+	kobject_put(cm_mgr_kobj);
+	cm_mgr_kobj = NULL;
+err_clear:
+	cm_mgr_num_array = 0;
+	cm_mgr_dt_arrays_valid = 0;
+	cm_mgr_buf = NULL;
+	cpu_power_ratio_down = NULL;
+	cpu_power_ratio_up = NULL;
+	debounce_times_down_adb = NULL;
+	debounce_times_up_adb = NULL;
+	vcore_power_ratio_down = NULL;
+	vcore_power_ratio_up = NULL;
+	cm_mgr_cpu_opp_to_dram = NULL;
+	cm_mgr_cpu_opp_size = 0;
+	return ret;
 }
 EXPORT_SYMBOL_GPL(cm_mgr_common_init);
 
@@ -1309,18 +1372,31 @@ void cm_mgr_common_exit(void)
 {
 	int ret;
 
-	kfree(cm_mgr_cpu_opp_to_dram);
-	kfree(cm_mgr_buf);
-
-	kobject_put(cm_mgr_kobj);
+	ret = mtk_disp_sub_notifier_unregister(&cm_mgr_fb_sub_notifier);
+	if (ret)
+		pr_info("[CM_MGR] FAILED TO UNREGISTER FB SUB-CLIENT (%d)\n", ret);
 
 	ret = mtk_disp_notifier_unregister(&cm_mgr_fb_notifier);
 	if (ret)
 		pr_info("[CM_MGR] FAILED TO UNREGISTER FB CLIENT (%d)\n", ret);
 
-	ret = mtk_disp_sub_notifier_unregister(&cm_mgr_fb_sub_notifier);
-	if (ret)
-		pr_info("[CM_MGR] FAILED TO UNREGISTER FB SUB-CLIENT (%d)\n", ret);
+	if (cm_mgr_kobj) {
+		sysfs_remove_group(cm_mgr_kobj, &attr_group);
+		kobject_put(cm_mgr_kobj);
+		cm_mgr_kobj = NULL;
+	}
+
+	cm_mgr_num_array = 0;
+	cm_mgr_dt_arrays_valid = 0;
+	cm_mgr_buf = NULL;
+	cpu_power_ratio_down = NULL;
+	cpu_power_ratio_up = NULL;
+	debounce_times_down_adb = NULL;
+	debounce_times_up_adb = NULL;
+	vcore_power_ratio_down = NULL;
+	vcore_power_ratio_up = NULL;
+	cm_mgr_cpu_opp_to_dram = NULL;
+	cm_mgr_cpu_opp_size = 0;
 }
 EXPORT_SYMBOL_GPL(cm_mgr_common_exit);
 MODULE_LICENSE("GPL");

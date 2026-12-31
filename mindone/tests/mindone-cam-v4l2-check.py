@@ -173,6 +173,27 @@ def check_static_invariants(sources, mindone):
         errors.append('mindone_imx766.c missing PROBE_PREFER_ASYNCHRONOUS')
     if 'struct i2c_msg i2c_msgs[IMX766_I2C_BATCH_MAX];' not in imx:
         errors.append('mindone_imx766.c must keep i2c_msgs on sensor struct, not stack')
+    if ('.open = imx766_subdev_open,' not in imx or
+            'enable_work(&sensor->prewarm_work);' not in imx or
+            'disable_work_sync(&sensor->prewarm_work);' not in imx):
+        errors.append('mindone_imx766.c missing async prewarm_work lifecycle hooks')
+    if 'cancel_work_sync(&sensor->prewarm_work);' in imx:
+        errors.append('mindone_imx766.c must use disable_work_sync() rather than cancel_work_sync() for prewarm_work')
+
+    cm_mgr = (mindone / 'modules/mtk_cm_mgr/mtk_cm_mgr_common.c').read_text(encoding='utf-8')
+    if 'kfree(cm_mgr_cpu_opp_to_dram)' in cm_mgr or 'kfree(cm_mgr_buf)' in cm_mgr:
+        errors.append('mtk_cm_mgr_common.c must not kfree() devm-managed cm_mgr_cpu_opp_to_dram or cm_mgr_buf')
+
+    gki_symvers = sorted((mindone.parent / 'gki-prebuilt').glob('android17-6.18-*/ci-*/vmlinux.symvers'))
+    if gki_symvers:
+        exported = set()
+        for line in gki_symvers[-1].read_text(errors='replace').splitlines():
+            fields = line.split('\t')
+            if len(fields) >= 2:
+                exported.add(fields[1])
+        for sym in ('disable_work_sync', 'enable_work', 'pm_runtime_set_autosuspend_delay'):
+            if sym not in exported:
+                errors.append(f'{gki_symvers[-1].parent.name} missing required export {sym}')
 
     flash = sources['mindone_flash_gpio.c']
     if 'devm_led_classdev_flash_register' in flash:

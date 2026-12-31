@@ -346,14 +346,18 @@ struct work_struct {
 	work_func_t func;
 	int scheduled;
 	int cancelled;
+	int disabled;
 };
 
-#define INIT_WORK(w, fn) do { (w)->func = (fn); (w)->scheduled = 0; (w)->cancelled = 0; } while (0)
+#define INIT_WORK(w, fn) do { (w)->func = (fn); (w)->scheduled = 0; (w)->cancelled = 0; (w)->disabled = 0; } while (0)
 
 static inline bool schedule_work(struct work_struct *w)
 {
-	bool was = w->scheduled != 0;
+	bool was;
 
+	if (w->disabled)
+		return false;
+	was = w->scheduled != 0;
 	w->scheduled = 1;
 	return !was;
 }
@@ -370,6 +374,19 @@ static inline bool cancel_work(struct work_struct *w)
 static inline bool cancel_work_sync(struct work_struct *w)
 {
 	return cancel_work(w);
+}
+
+static inline bool disable_work_sync(struct work_struct *w)
+{
+	w->disabled++;
+	return cancel_work(w);
+}
+
+static inline bool enable_work(struct work_struct *w)
+{
+	assert(w->disabled > 0);
+	w->disabled--;
+	return w->disabled == 0;
 }
 
 enum hrtimer_restart {

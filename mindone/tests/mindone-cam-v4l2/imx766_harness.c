@@ -774,6 +774,7 @@ static void case_power_symmetry_and_ois(void)
 	assert(sensor->cold_boot_count == 1 && sensor->warm_reopen_count == 0);
 	assert(sensor->hw_initialized);
 	assert(imx766_suspend(&client.dev) == -EBUSY);
+	assert(sensor->prewarm_work.disabled == 0);
 	size_t cold_writes = isim.i2c_log_n;
 	assert(cold_writes > 50);
 	assert(imx766_s_stream(&sensor->sd, 0) == 0);
@@ -791,6 +792,9 @@ static void case_power_symmetry_and_ois(void)
 	assert(imx766_suspend(&client.dev) == 0);
 	assert(!sensor->hw_initialized && !sensor->ois_powered);
 	assert(isim.ois_client.dev.pm_usage == 0 && isim.vcama1_reg.enabled == 0);
+	assert(sensor->prewarm_work.disabled == 1);
+	assert(imx766_resume(&client.dev) == 0);
+	assert(sensor->prewarm_work.disabled == 0);
 
 	assert(imx766_s_stream(&sensor->sd, 1) == 0);
 	assert(sensor->cold_boot_count == 2 && sensor->warm_reopen_count == 1);
@@ -802,8 +806,50 @@ static void case_power_symmetry_and_ois(void)
 	assert(sensor->cold_boot_count == 3 && sensor->warm_reopen_count == 1);
 	assert(imx766_s_stream(&sensor->sd, 0) == 0);
 
+	client.dev.pm_active = 1;
+	assert(imx766_suspend(&client.dev) == 0);
+	assert(!sensor->hw_initialized);
+	assert(sensor->prewarm_work.disabled == 1);
+	assert(sensor->sd.internal_ops && sensor->sd.internal_ops->open);
+	assert(sensor->sd.internal_ops->open(&sensor->sd, NULL) == 0);
+	assert(sensor->prewarm_work.scheduled == 0);
+	assert(imx766_resume(&client.dev) == 0);
+	assert(sensor->prewarm_work.disabled == 0);
+	assert(sensor->sd.internal_ops->open(&sensor->sd, NULL) == 0);
+	assert(sensor->prewarm_work.scheduled == 1);
+	sensor->prewarm_work.scheduled = 0;
+	sensor->prewarm_work.func(&sensor->prewarm_work);
+	assert(sensor->hw_initialized);
+	assert(sensor->cold_boot_count == 4);
+	assert(client.dev.pm_usage == 0);
+	assert(client.dev.pm_autosuspend_ms == 1500);
+
+	isim.i2c_log_n = 0;
+	assert(imx766_s_stream(&sensor->sd, 1) == 0);
+	assert(sensor->cold_boot_count == 4 && sensor->warm_reopen_count == 2);
+	assert(isim.i2c_log_n < cold_writes / 2);
+	assert(imx766_s_stream(&sensor->sd, 0) == 0);
+
+	client.dev.pm_active = 1;
+	assert(imx766_suspend(&client.dev) == 0);
+	assert(imx766_resume(&client.dev) == 0);
+	assert(sensor->sd.internal_ops->open(&sensor->sd, NULL) == 0);
+	assert(sensor->prewarm_work.scheduled == 1);
+	assert(imx766_suspend(&client.dev) == 0);
+	assert(sensor->prewarm_work.scheduled == 0);
+	assert(sensor->prewarm_work.disabled == 1);
+	assert(imx766_resume(&client.dev) == 0);
+	assert(sensor->prewarm_work.disabled == 0);
+
 	client.dev.pm_active = 0;
 	imx766_remove(&client);
+	assert(sensor->removing);
+	assert(sensor->prewarm_work.disabled == 1);
+	assert(sensor->prewarm_work.scheduled == 0);
+	assert(sensor->sd.internal_ops->open(&sensor->sd, NULL) == 0);
+	assert(sensor->prewarm_work.scheduled == 0);
+	assert(!schedule_work(&sensor->prewarm_work));
+	assert(sensor->prewarm_work.scheduled == 0);
 	assert(stub_slow_target_hz == 0);
 	stub_free_devm();
 }
