@@ -99,6 +99,7 @@ struct mtk_ddp {
 	struct mtk_disp_mutex mutex[10];
 	const struct mtk_disp_ddp_data *data;
 	struct cmdq_base *cmdq_base;
+	int irq;
 };
 
 struct mtk_mmsys_reg_data {

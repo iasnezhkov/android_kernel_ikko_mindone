@@ -24,7 +24,11 @@
 #include <linux/sched.h>
 #include <linux/sched/clock.h>
 #include <linux/component.h>
+#include <linux/cpu.h>
+#include <linux/cpumask.h>
+#include <linux/interrupt.h>
 #include <linux/irq.h>
+#include <linux/pm.h>
 #include <linux/of.h>
 #include <linux/of_irq.h>
 #include <linux/of_platform.h>
@@ -9971,6 +9975,36 @@ static void mindone_lk_probe_check(struct mtk_dsi *dsi, struct device *dev)
 }
 #endif
 
+static void mtk_dsi_set_irq_affinity(int irq)
+{
+	static const unsigned int cpus[] = { 4, 3, 1 };
+	unsigned int i;
+
+	if (irq <= 0)
+		return;
+
+	cpus_read_lock();
+	for (i = 0; i < ARRAY_SIZE(cpus); i++) {
+		unsigned int cpu = cpus[i];
+
+		if (cpu < nr_cpu_ids && cpu_online(cpu) &&
+		    irq_set_affinity(irq, cpumask_of(cpu)) == 0)
+			break;
+	}
+	cpus_read_unlock();
+}
+
+static int mtk_dsi_resume(struct device *dev)
+{
+	struct mtk_dsi *dsi = dev_get_drvdata(dev);
+
+	if (dsi)
+		mtk_dsi_set_irq_affinity(dsi->irq_num);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(mtk_dsi_pm_ops, NULL, mtk_dsi_resume);
+
 static int mtk_dsi_probe(struct platform_device *pdev)
 {
 	struct mtk_dsi *dsi;
@@ -10119,6 +10153,9 @@ static int mtk_dsi_probe(struct platform_device *pdev)
 		goto error;
 	}
 
+	dsi->irq_num = irq_num;
+	mtk_dsi_set_irq_affinity(dsi->irq_num);
+
 	init_waitqueue_head(&dsi->irq_wait_queue);
 
 	pm_runtime_enable(dev);
@@ -10204,6 +10241,7 @@ struct platform_driver mtk_dsi_driver = {
 	.driver = {
 
 			.name = "mtk-dsi", .of_match_table = mtk_dsi_of_match,
+			.pm = pm_sleep_ptr(&mtk_dsi_pm_ops),
 		},
 };
 

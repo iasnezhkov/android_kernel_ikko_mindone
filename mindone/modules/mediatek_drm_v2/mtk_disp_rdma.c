@@ -5,6 +5,10 @@
 
 #include <drm/drm_fourcc.h>
 #include <linux/clk.h>
+#include <linux/cpu.h>
+#include <linux/cpumask.h>
+#include <linux/interrupt.h>
+#include <linux/pm.h>
 #include <linux/sched.h>
 #include <linux/sched/clock.h>
 #include <linux/component.h>
@@ -258,6 +262,7 @@ struct mtk_disp_rdma {
 	struct mtk_rdma_backup_info backup_info;
 	struct mtk_rdma_cfg_info cfg_info;
 	struct clk *wrot_clk;
+	int irq;
 };
 
 static inline struct mtk_disp_rdma *comp_to_rdma(struct mtk_ddp_comp *comp)
@@ -1847,6 +1852,37 @@ static const struct component_ops mtk_disp_rdma_component_ops = {
 	.bind = mtk_disp_rdma_bind, .unbind = mtk_disp_rdma_unbind,
 };
 
+static void mtk_disp_rdma_set_irq_affinity(int irq)
+{
+	static const unsigned int cpus[] = { 4, 3, 1 };
+	unsigned int i;
+
+	if (irq <= 0)
+		return;
+
+	cpus_read_lock();
+	for (i = 0; i < ARRAY_SIZE(cpus); i++) {
+		unsigned int cpu = cpus[i];
+
+		if (cpu < nr_cpu_ids && cpu_online(cpu) &&
+		    irq_set_affinity(irq, cpumask_of(cpu)) == 0)
+			break;
+	}
+	cpus_read_unlock();
+}
+
+static int mtk_disp_rdma_resume(struct device *dev)
+{
+	struct mtk_disp_rdma *priv = dev_get_drvdata(dev);
+
+	if (priv)
+		mtk_disp_rdma_set_irq_affinity(priv->irq);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(mtk_disp_rdma_pm_ops, NULL,
+				mtk_disp_rdma_resume);
+
 static int mtk_disp_rdma_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -1892,6 +1928,9 @@ static int mtk_disp_rdma_probe(struct platform_device *pdev)
 				irq, ret, comp_id);
 		return ret;
 	}
+
+	priv->irq = irq;
+	mtk_disp_rdma_set_irq_affinity(priv->irq);
 
 	priv->data = of_device_get_match_data(dev);
 
@@ -2199,5 +2238,6 @@ struct platform_driver mtk_disp_rdma_driver = {
 			.name = "mediatek-disp-rdma",
 			.owner = THIS_MODULE,
 			.of_match_table = mtk_disp_rdma_driver_dt_match,
+			.pm = pm_sleep_ptr(&mtk_disp_rdma_pm_ops),
 		},
 };

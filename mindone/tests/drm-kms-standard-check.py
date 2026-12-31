@@ -16,14 +16,17 @@ GEM = "mtk_drm_gem.c"
 OVL = "mtk_disp_ovl.c"
 LOWPOWER = "mtk_drm_lowpower.c"
 DSI = "mtk_dsi.c"
+RDMA = "mtk_disp_rdma.c"
+DDP = "mtk_drm_ddp.c"
 PMQOS = "mtk_disp_pmqos.c"
 RECOVERY = "mtk_disp_recovery.c"
 DEBUG = "mtk_debug.c"
 CRTC_H = "mtk_drm_crtc.h"
 DRIVER_H = "mtk_drm_drv.h"
 LOWPOWER_H = "mtk_drm_lowpower.h"
-SOURCES = (DRIVER, PLANE, CRTC, LAYERING, LAYERING_RULE, FB, GEM, OVL, LOWPOWER, DSI, PMQOS, RECOVERY, DEBUG)
-HEADERS = (CRTC_H, DRIVER_H, LOWPOWER_H)
+DDP_H = "mtk_drm_ddp.h"
+SOURCES = (DRIVER, PLANE, CRTC, LAYERING, LAYERING_RULE, FB, GEM, OVL, LOWPOWER, DSI, RDMA, DDP, PMQOS, RECOVERY, DEBUG)
+HEADERS = (CRTC_H, DRIVER_H, LOWPOWER_H, DDP_H)
 
 LYE_GATE = "prop_val[CRTC_PROP_LYE_IDX] == 0"
 STD_KMS_GATES = ("mtk_crtc_is_standard_kms", "mtk_crtc_state_is_standard_kms",
@@ -54,7 +57,8 @@ KMI = ("drm_atomic_helper_wait_for_fences", "drm_atomic_helper_unprepare_planes"
        "prepare_to_wait_event", "finish_wait", "schedule_timeout",
        "kthread_create_worker_on_node", "kthread_queue_work",
        "kthread_flush_worker", "kthread_destroy_worker",
-       "sched_set_fifo_low", "wake_up_process")
+       "sched_set_fifo_low", "wake_up_process",
+       "cpus_read_lock", "cpus_read_unlock", "irq_set_affinity")
 
 HEADER_FIELDS = (
     (DRIVER_H, "struct mtk_drm_private", "struct drm_file *mtk_hwc_file;"),
@@ -67,6 +71,7 @@ HEADER_FIELDS = (
     (DRIVER_H, "struct mtk_drm_private", "struct kthread_worker *nonblock_worker;"),
     (DRIVER_H, "struct mtk_drm_private", "atomic_t nonblock_inflight;"),
     (LOWPOWER_H, "struct mtk_drm_idlemgr_context", "bool vfp_idle_applied;"),
+    (DDP_H, "struct mtk_ddp", "int irq;"),
 )
 
 HEADER_TAILS = (
@@ -89,6 +94,9 @@ HEADER_TAILS = (
     (LOWPOWER_H, "struct mtk_drm_idlemgr_context",
      "\tint cur_lp_cust_mode;\n"
      "\tbool vfp_idle_applied;\n}"),
+    (DDP_H, "struct mtk_ddp",
+     "\tstruct cmdq_base *cmdq_base;\n"
+     "\tint irq;\n}"),
 )
 
 HEADER_COPIES = (
@@ -105,6 +113,9 @@ HEADER_EXCEPTIONS = {
         "#else\n#include <linux/soc/mediatek/mtk-cmdq-ext.h>\n#endif\n",
         "#else\n#include \"mtk-cmdq-ext.h\"\n#endif\n"),
     ("mtk_disp_sec", LOWPOWER_H): (
+        "#else\n#include <linux/soc/mediatek/mtk-cmdq-ext.h>\n#endif\n",
+        "#else\n#include \"mtk-cmdq-ext.h\"\n#endif\n"),
+    ("mtk_disp_sec", DDP_H): (
         "#else\n#include <linux/soc/mediatek/mtk-cmdq-ext.h>\n#endif\n",
         "#else\n#include \"mtk-cmdq-ext.h\"\n#endif\n"),
 }
@@ -411,6 +422,43 @@ REQUIRED = (
         "!pending->prop_val[PLANE_PROP_COMPRESS] &&",
         "dst_w > 0 && dst_h > 0 &&",
         "state->base.rotation != DRM_MODE_ROTATE_0) {")),
+    (OVL, "compr_l_config_AFBC_V1_2", (
+        "if (!src_w || !src_h) {",
+        "pending->enable = false;",
+        "return 0;")),
+    (RDMA, "mtk_disp_rdma_set_irq_affinity", (
+        "static const unsigned int cpus[] = { 4, 3, 1 };",
+        "cpus_read_lock();",
+        "if (cpu < nr_cpu_ids && cpu_online(cpu) &&",
+        "irq_set_affinity(irq, cpumask_of(cpu)) == 0)",
+        "cpus_read_unlock();")),
+    (RDMA, "mtk_disp_rdma_resume", (
+        "mtk_disp_rdma_set_irq_affinity(priv->irq);",)),
+    (RDMA, "mtk_disp_rdma_probe", (
+        "priv->irq = irq;",
+        "mtk_disp_rdma_set_irq_affinity(priv->irq);")),
+    (DDP, "mtk_ddp_set_irq_affinity", (
+        "static const unsigned int cpus[] = { 4, 3, 1 };",
+        "cpus_read_lock();",
+        "if (cpu < nr_cpu_ids && cpu_online(cpu) &&",
+        "irq_set_affinity(irq, cpumask_of(cpu)) == 0)",
+        "cpus_read_unlock();")),
+    (DDP, "mtk_ddp_resume", (
+        "mtk_ddp_set_irq_affinity(ddp->irq);",)),
+    (DDP, "mtk_ddp_probe", (
+        "ddp->irq = irq;",
+        "mtk_ddp_set_irq_affinity(ddp->irq);")),
+    (DSI, "mtk_dsi_set_irq_affinity", (
+        "static const unsigned int cpus[] = { 4, 3, 1 };",
+        "cpus_read_lock();",
+        "if (cpu < nr_cpu_ids && cpu_online(cpu) &&",
+        "irq_set_affinity(irq, cpumask_of(cpu)) == 0)",
+        "cpus_read_unlock();")),
+    (DSI, "mtk_dsi_resume", (
+        "mtk_dsi_set_irq_affinity(dsi->irq_num);",)),
+    (DSI, "mtk_dsi_probe", (
+        "dsi->irq_num = irq_num;",
+        "mtk_dsi_set_irq_affinity(dsi->irq_num);")),
     (OVL, "mtk_ovl_layer_config", (
         "con |= CON_HORI_FLIP;",
         "con |= CON_VERTICAL_FLIP;")),
@@ -767,6 +815,11 @@ ORDERED = (
       "sched_set_fifo_low(worker->task);",
       "wake_up_process(worker->task);",
       "private->nonblock_worker = worker;")),
+    (OVL, "compr_l_config_AFBC_V1_2",
+     ("if (!src_w || !src_h) {",
+      "pending->enable = false;",
+      "(src_x + src_w - 1) / tile_w",
+      "(src_y + src_h - 1) / tile_h")),
     (DRIVER, "mtk_drm_remove",
      ("drm_dev_unregister(drm);",
       "kthread_destroy_worker(private->nonblock_worker);",
@@ -1951,6 +2004,16 @@ def check_invariants(sources):
         for snippet in snippets:
             if snippet not in body:
                 raise ValueError(f"{name}:{target} changed the proprietary-HWC path: {snippet.strip()}")
+    for name, pm_decl, pm_wire in (
+        (RDMA, "DEFINE_SIMPLE_DEV_PM_OPS(mtk_disp_rdma_pm_ops, NULL,",
+         ".pm = pm_sleep_ptr(&mtk_disp_rdma_pm_ops),"),
+        (DDP, "DEFINE_SIMPLE_DEV_PM_OPS(mtk_ddp_pm_ops, NULL, mtk_ddp_resume);",
+         ".pm = pm_sleep_ptr(&mtk_ddp_pm_ops),"),
+        (DSI, "DEFINE_SIMPLE_DEV_PM_OPS(mtk_dsi_pm_ops, NULL, mtk_dsi_resume);",
+         ".pm = pm_sleep_ptr(&mtk_dsi_pm_ops),"),
+    ):
+        if pm_decl not in sources[name] or pm_wire not in sources[name]:
+            raise ValueError(f"{name} missing resume PM ops wiring")
 
 
 def canonical_header(directory, header, text):
@@ -1984,6 +2047,17 @@ def check_header_sync(copies):
             if not structure(copies[(directory, header)], target).endswith(tail):
                 raise ValueError(
                     f"{directory}/{header}:{target} does not keep the mindone fields at its end")
+
+
+def check_dsi_header_sync(modules):
+    inc = (modules / "include/drivers/gpu/drm/mediatek/mediatek_v2/mtk_dsi.h").read_text()
+    sec = (modules / "mtk_disp_sec/mtk_dsi.h").read_text().replace(
+        "#else\n#include <linux/soc/mediatek/mtk-cmdq-ext.h>\n#endif\n",
+        "#else\n#include \"mtk-cmdq-ext.h\"\n#endif\n", 1)
+    if inc != sec:
+        raise ValueError("header drift: mtk_disp_sec/mtk_dsi.h differs from include/.../mtk_dsi.h")
+    if not structure(inc, "struct mtk_dsi").endswith("\tbool pending_switch;\n\tint irq_num;\n}"):
+        raise ValueError("mtk_dsi.h:struct mtk_dsi does not keep irq_num at its end")
 
 
 def check_symbols(symvers, sources, headers):
@@ -2042,6 +2116,7 @@ def main():
     check_invariants(sources)
     copies = read_header_copies(modules)
     check_header_sync(copies)
+    check_dsi_header_sync(modules)
     print("PASS %d shared DRM headers identical across %d module copies" % (
         len(HEADERS), len(HEADER_COPIES)))
     drifted = 0

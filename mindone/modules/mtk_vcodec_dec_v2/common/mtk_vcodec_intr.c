@@ -2,6 +2,7 @@
 /* Copyright (c) 2016 MediaTek Inc. */
 
 #include <linux/errno.h>
+#include <linux/ratelimit.h>
 #include <linux/wait.h>
 #include <linux/module.h>
 
@@ -251,10 +252,16 @@ irqreturn_t mtk_vcodec_enc_irq_handler(int irq, void *priv)
 	}
 
 	spin_lock_irqsave(&dev->irqlock, flags);
+	if (!dev->enc_reg_base[VENC_SYS]) {
+		spin_unlock_irqrestore(&dev->irqlock, flags);
+		disable_irq_nosync(irq);
+		pr_err_ratelimited("[MTK_V4L2][ERROR] %s: VENC_SYS reg_base is NULL, disabling irq %d\n",
+			__func__, irq);
+		return IRQ_NONE;
+	}
 	ctx = dev->curr_enc_ctx[0];
 	if (ctx == NULL) {
-		if (READ_ONCE(dev->pm.hw_clk_held[MTK_VENC_CORE_0]) &&
-		    dev->enc_reg_base[VENC_SYS]) {
+		if (READ_ONCE(dev->pm.hw_clk_held[MTK_VENC_CORE_0])) {
 			addr = dev->enc_reg_base[VENC_SYS] + MTK_VENC_IRQ_ACK_OFFSET;
 			irq_status = readl(dev->enc_reg_base[VENC_SYS] +
 				(MTK_VENC_IRQ_STATUS_OFFSET));
@@ -296,10 +303,16 @@ irqreturn_t mtk_vcodec_c1_enc_irq_handler(int irq, void *priv)
 	}
 
 	spin_lock_irqsave(&dev->irqlock, flags);
+	if (!dev->enc_reg_base[VENC_C1_SYS]) {
+		spin_unlock_irqrestore(&dev->irqlock, flags);
+		disable_irq_nosync(irq);
+		pr_err_ratelimited("[MTK_V4L2][ERROR] %s: VENC_C1_SYS reg_base is NULL, disabling irq %d\n",
+			__func__, irq);
+		return IRQ_NONE;
+	}
 	ctx = dev->curr_enc_ctx[1];
 	if (ctx == NULL) {
-		if (READ_ONCE(dev->pm.hw_clk_held[MTK_VENC_CORE_1]) &&
-		    dev->enc_reg_base[VENC_C1_SYS]) {
+		if (READ_ONCE(dev->pm.hw_clk_held[MTK_VENC_CORE_1])) {
 			addr = dev->enc_reg_base[VENC_C1_SYS] + MTK_VENC_IRQ_ACK_OFFSET;
 			irq_status = readl(dev->enc_reg_base[VENC_C1_SYS] +
 				(MTK_VENC_IRQ_STATUS_OFFSET));

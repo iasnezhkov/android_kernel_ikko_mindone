@@ -172,6 +172,7 @@ ORDERED_BODIES = (
       'goto err_opp;',
       'ret = clk_enable(pfdev->clock);',
       'ret = pm_runtime_force_resume(dev);',
+      'panfrost_job_set_irq_affinity(pfdev);',
       'err_opp:',
       'dev_pm_opp_set_opp(dev, NULL);')),
     ('panfrost_device.c', 'panfrost_vendor_opp_release',
@@ -195,8 +196,25 @@ ORDERED_BODIES = (
       'if (pfdev->pfdevfreq.opp_suspended) {',
       'WRITE_ONCE(pfdev->pfdevfreq.current_frequency, *freq);',
       'mutex_unlock(&pfdev->pfdevfreq.opp_lock);',
+      'if (pfdev->pfdevfreq.current_frequency == *freq) {',
+      'panfrost_devfreq_update_bw_locked(&pfdev->pfdevfreq, *freq,',
+      'READ_ONCE(pfdev->pfdevfreq.last_util));',
+      'mutex_unlock(&pfdev->pfdevfreq.opp_lock);',
       'err = dev_pm_opp_set_opp(dev, opp);',
+      'panfrost_devfreq_update_bw_locked(&pfdev->pfdevfreq, *freq,',
       'mutex_unlock(&pfdev->pfdevfreq.opp_lock);')),
+    ('panfrost_devfreq.c', 'panfrost_devfreq_get_dev_status',
+     ('if (cur_util == 0U) {',
+      'if (pfdevfreq->empty_windows >= 4U)',
+      'pfdevfreq->ewma_util = 0U;',
+      'WRITE_ONCE(pfdevfreq->last_util, smoothed);')),
+    ('panfrost_job.c', 'panfrost_job_set_irq_affinity',
+     ('static const unsigned int cpus[] = { 5, 4, 1 };',
+      'cpus_read_lock();',
+      'if (cpu < nr_cpu_ids && cpu_online(cpu) &&',
+      'irq_set_affinity(pfdev->js->irq, cpumask_of(cpu)) == 0)',
+      'break;',
+      'cpus_read_unlock();')),
     ('panfrost_job.c', 'panfrost_job_handle_irq',
      ('struct panfrost_job *canceled[NUM_JOB_SLOTS] = {};',
       'canceled[j] = panfrost_dequeue_job(pfdev, j);',
@@ -233,13 +251,17 @@ ORDERED_BODIES = (
       'mutex_lock(&pfdev->shrinker_lock);',
       'list_del_init(&bo->base.madv_list);')),
     ('panfrost_devfreq.c', 'panfrost_devfreq_update_bw_locked',
-     ('if (!pfdevfreq->opp_suspended) {',
+     ('u32 want_bw = 0;',
+      'if (!pfdevfreq->opp_suspended) {',
       'if (freq >= PANFROST_PERF_BW_FREQ_HZ ||',
       '(freq >= PANFROST_BOOST_FREQ_HZ &&',
       '(util >= pfdevfreq->gov_data.upthreshold || boosted)))',
       'want_bw = PANFROST_GPU_PERF_BW_KBPS;',
       'else if (freq >= PANFROST_MID_BW_FREQ_HZ)',
       'want_bw = PANFROST_GPU_MID_BW_KBPS;',
+      'else if (util >= PANFROST_GPU_LOW_BW_UTIL)',
+      'want_bw = PANFROST_GPU_LOW_BW_KBPS;',
+      'if (want_bw == pfdevfreq->cur_bw_kbps)',
       'if (!icc_set_bw(pfdevfreq->icc_path, 0, want_bw))',
       'pfdevfreq->cur_bw_kbps = want_bw;')),
     ('panfrost_devfreq.c', 'panfrost_devfreq_suspend',
@@ -303,6 +325,7 @@ REQUIRED_EXPORTS = ('__pm_runtime_suspend', 'dev_pm_domain_detach', 'device_link
                     'dev_pm_qos_add_request', 'dev_pm_qos_update_request',
                     'dev_pm_qos_remove_request', 'devm_of_icc_get',
                     'icc_set_bw', 'irq_set_affinity',
+                    'cpus_read_lock', 'cpus_read_unlock',
                     'kvfree_call_rcu', '__rcu_read_lock', '__rcu_read_unlock')
 
 SYMVERS_BUILD = 'ci-17093686'
@@ -448,14 +471,17 @@ SOURCE_INVARIANTS = (
         '#define PANFROST_PERF_BW_FREQ_HZ\t700000000UL',
         '#define PANFROST_MID_BW_FREQ_HZ\t\t545000000UL',
         '#define PANFROST_BOOST_IDLE_GAP_NS\t(40ULL * NSEC_PER_MSEC)',
+        '#define PANFROST_BOOST_HOLD_MS\t\t80U',
         '.polling_ms = 8,',
         'status->total_time >= 100 ? status->busy_time / (status->total_time / 100) : 0,',
-        'pfdevfreq->gov_data.upthreshold = 30;',
-        'pfdevfreq->gov_data.downdifferential = 10;',
+        'pfdevfreq->gov_data.upthreshold = 20;',
+        'pfdevfreq->gov_data.downdifferential = 6;',
         'PANFROST_MIN_SAMPLE_NS',
         'PANFROST_BOOST_DELAY_MS',
         'DEV_PM_QOS_MIN_FREQUENCY',
         'devm_of_icc_get(dev, "gpu-perf-bw")',
+        '#define PANFROST_GPU_LOW_BW_UTIL\t12U',
+        '#define PANFROST_GPU_LOW_BW_KBPS\t5100000U',
         'PANFROST_GPU_MID_BW_KBPS',
         'PANFROST_GPU_PERF_BW_KBPS',
         'pfdevfreq->total_busy_ns += ktime_to_ns(delta);',
@@ -491,9 +517,12 @@ SOURCE_INVARIANTS = (
         'struct drm_gem_object *inline_bos[PANFROST_JOB_INLINE_BOS];',
         'void panfrost_job_set_irq_affinity(struct panfrost_device *pfdev);')),
     ('panfrost_job.c', (
+        '#include <linux/cpu.h>',
         'void panfrost_job_set_irq_affinity(struct panfrost_device *pfdev)',
-        'nr_cpu_ids > 1 && cpu_online(1)',
-        'irq_set_affinity(pfdev->js->irq, cpumask_of(1));')),
+        'static const unsigned int cpus[] = { 5, 4, 1 };',
+        'cpus_read_lock();',
+        'irq_set_affinity(pfdev->js->irq, cpumask_of(cpu)) == 0',
+        'cpus_read_unlock();')),
     ('panfrost_device.c', (
         'panfrost_job_set_irq_affinity(pfdev);',)),
     ('panfrost_gki_compat.c', (
@@ -811,6 +840,33 @@ def check_invariants(tree):
                     'pd->supply = NULL;'):
         if snippet not in pm_src:
             raise ValueError('mtk-pm-domains.c lost domain-supply invariant: ' + snippet)
+    irq_sites = (
+        ('mindone/modules/mtk_cmdq_drv_ext/mtk-cmdq-mailbox-ext.c',
+         'cmdq_set_irq_affinity', 'cmdq_probe', 'cmdq_resume',
+         '{ 4, 3, 1 }', 'cmdq_set_irq_affinity(cmdq->irq);', '.resume = cmdq_resume,'),
+        ('mindone/modules/ufs_mediatek/ufs-mediatek.c',
+         'ufs_mtk_set_irq_affinity', 'ufs_mtk_probe', 'ufs_mtk_system_resume',
+         '{ 3, 2, 1 }', 'ufs_mtk_set_irq_affinity(hba);',
+         'SYSTEM_SLEEP_PM_OPS(ufs_mtk_system_suspend, ufs_mtk_system_resume)'),
+    )
+    for rel, helper, probe_fn, resume_fn, cpus_lit, call_stmt, pm_stmt in irq_sites:
+        src = (tree / rel).read_text()
+        if '#include <linux/cpu.h>' not in src:
+            raise ValueError(f'{rel} missing <linux/cpu.h>')
+        if pm_stmt not in src:
+            raise ValueError(f'{rel} missing PM ops: {pm_stmt}')
+        hbody = function(src, helper)
+        pos = -1
+        for tok in (cpus_lit, 'cpus_read_lock();', 'cpu < nr_cpu_ids && cpu_online(cpu) &&',
+                    'irq_set_affinity(', '== 0)', 'break;', 'cpus_read_unlock();'):
+            idx = hbody.find(tok, pos + 1)
+            if idx < 0:
+                raise ValueError(f'{rel}:{helper} missing {tok}')
+            pos = idx
+        if call_stmt not in function(src, probe_fn):
+            raise ValueError(f'{rel}:{probe_fn} missing {call_stmt}')
+        if call_stmt not in function(src, resume_fn):
+            raise ValueError(f'{rel}:{resume_fn} missing {call_stmt}')
 
 
 LICENSE_COMMENT = re.compile(r'^\**\s*(?:SPDX-License-Identifier:|SPDX-FileCopyrightText:|Copyright\b)'

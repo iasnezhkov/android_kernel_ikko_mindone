@@ -2783,6 +2783,11 @@ bool compr_l_config_AFBC_V1_2(struct mtk_ddp_comp *comp,
 		return 0;
 	}
 
+	if (!src_w || !src_h) {
+		pending->enable = false;
+		return 0;
+	}
+
 	/* 2. pre-calculation */
 	src_buf_tile_num = ALIGN_TO(pitch / Bpp, tile_w) *
 	    ALIGN_TO(vpitch, tile_h);

@@ -4,10 +4,14 @@
  */
 
 #include <linux/clk.h>
+#include <linux/cpu.h>
+#include <linux/cpumask.h>
+#include <linux/interrupt.h>
 #include <linux/iopoll.h>
 #include <linux/module.h>
 #include <linux/of_device.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/regmap.h>
 
 #ifndef DRM_CMDQ_DISABLE
@@ -18027,6 +18031,36 @@ void mmsys_config_dump_analysis_mt6855(void __iomem *config_regs)
 #endif
 }
 
+static void mtk_ddp_set_irq_affinity(int irq)
+{
+	static const unsigned int cpus[] = { 4, 3, 1 };
+	unsigned int i;
+
+	if (irq <= 0)
+		return;
+
+	cpus_read_lock();
+	for (i = 0; i < ARRAY_SIZE(cpus); i++) {
+		unsigned int cpu = cpus[i];
+
+		if (cpu < nr_cpu_ids && cpu_online(cpu) &&
+		    irq_set_affinity(irq, cpumask_of(cpu)) == 0)
+			break;
+	}
+	cpus_read_unlock();
+}
+
+static int mtk_ddp_resume(struct device *dev)
+{
+	struct mtk_ddp *ddp = dev_get_drvdata(dev);
+
+	if (ddp)
+		mtk_ddp_set_irq_affinity(ddp->irq);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(mtk_ddp_pm_ops, NULL, mtk_ddp_resume);
+
 static int mtk_ddp_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -18121,6 +18155,9 @@ SKIP_SIDE_DISP:
 		return ret;
 	}
 
+	ddp->irq = irq;
+	mtk_ddp_set_irq_affinity(ddp->irq);
+
 	platform_set_drvdata(pdev, ddp);
 	DDPINFO("%s-\n", __func__);
 
@@ -18180,5 +18217,6 @@ struct platform_driver mtk_ddp_driver = {
 			.name = "mediatek-ddp",
 			.owner = THIS_MODULE,
 			.of_match_table = ddp_driver_dt_match,
+			.pm = pm_sleep_ptr(&mtk_ddp_pm_ops),
 		},
 };

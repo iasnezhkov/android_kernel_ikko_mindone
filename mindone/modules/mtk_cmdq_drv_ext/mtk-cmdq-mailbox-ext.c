@@ -10,6 +10,8 @@
 #include <linux/clk-provider.h>
 #include <linux/dma-mapping.h>
 
+#include <linux/cpu.h>
+#include <linux/cpumask.h>
 #include <linux/errno.h>
 #include <linux/interrupt.h>
 #include <linux/iopoll.h>
@@ -2069,6 +2071,25 @@ static int cmdq_suspend(struct device *dev)
 	return 0;
 }
 
+static void cmdq_set_irq_affinity(u32 irq)
+{
+	static const unsigned int cpus[] = { 4, 3, 1 };
+	unsigned int i;
+
+	if (!irq)
+		return;
+
+	cpus_read_lock();
+	for (i = 0; i < ARRAY_SIZE(cpus); i++) {
+		unsigned int cpu = cpus[i];
+
+		if (cpu < nr_cpu_ids && cpu_online(cpu) &&
+		    irq_set_affinity(irq, cpumask_of(cpu)) == 0)
+			break;
+	}
+	cpus_read_unlock();
+}
+
 static int cmdq_resume(struct device *dev)
 {
 	struct cmdq *cmdq = dev_get_drvdata(dev);
@@ -2077,6 +2098,7 @@ static int cmdq_resume(struct device *dev)
 		WARN_ON(clk_prepare(cmdq->clock_timer) < 0);
 	}
 	cmdq->suspended = false;
+	cmdq_set_irq_affinity(cmdq->irq);
 	return 0;
 }
 
@@ -2327,6 +2349,8 @@ static int cmdq_probe(struct platform_device *pdev)
 		cmdq_err("failed to register ISR (%d)", err);
 		return err;
 	}
+
+	cmdq_set_irq_affinity(cmdq->irq);
 
 	INIT_LIST_HEAD(&cmdq->irq_removes);
 	spin_lock_init(&cmdq->irq_removes_lock);

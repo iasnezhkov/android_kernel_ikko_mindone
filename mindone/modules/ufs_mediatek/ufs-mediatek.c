@@ -9,7 +9,10 @@
 #include <linux/arm-smccc.h>
 #include <linux/bitfield.h>
 #include <linux/clk.h>
+#include <linux/cpu.h>
+#include <linux/cpumask.h>
 #include <linux/delay.h>
+#include <linux/interrupt.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
@@ -2335,6 +2338,25 @@ static const struct ufs_hba_variant_ops ufs_hba_mtk_vops = {
  *
  * Return: zero for success and non-zero for failure.
  */
+static void ufs_mtk_set_irq_affinity(struct ufs_hba *hba)
+{
+	static const unsigned int cpus[] = { 3, 2, 1 };
+	unsigned int i;
+
+	if (!hba || hba->irq <= 0)
+		return;
+
+	cpus_read_lock();
+	for (i = 0; i < ARRAY_SIZE(cpus); i++) {
+		unsigned int cpu = cpus[i];
+
+		if (cpu < nr_cpu_ids && cpu_online(cpu) &&
+		    irq_set_affinity(hba->irq, cpumask_of(cpu)) == 0)
+			break;
+	}
+	cpus_read_unlock();
+}
+
 static int ufs_mtk_probe(struct platform_device *pdev)
 {
 	int err;
@@ -2400,6 +2422,8 @@ skip_phy:
 	hba = platform_get_drvdata(pdev);
 	if (!hba)
 		goto out;
+
+	ufs_mtk_set_irq_affinity(hba);
 
 	if (phy_node && phy_dev) {
 		host = ufshcd_get_variant(hba);
@@ -2473,6 +2497,7 @@ static int ufs_mtk_system_resume(struct device *dev)
 
 out:
 	ret = ufshcd_system_resume(dev);
+	ufs_mtk_set_irq_affinity(hba);
 
 	return ret;
 }

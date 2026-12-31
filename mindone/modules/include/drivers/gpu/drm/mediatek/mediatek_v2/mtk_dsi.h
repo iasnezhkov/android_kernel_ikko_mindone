@@ -127,6 +127,7 @@ struct mtk_dsi {
 	struct drm_property *connector_property[CONNECTOR_PROP_MAX];
 	unsigned int prop_val[CONNECTOR_PROP_MAX];
 	bool pending_switch;
+	int irq_num;
 };
 
 enum dsi_porch_type;

@@ -5,6 +5,7 @@
  */
 
 #include <linux/capability.h>
+#include <linux/cpu.h>
 #include <linux/cpumask.h>
 #include <linux/delay.h>
 #include <linux/interrupt.h>
@@ -486,8 +487,21 @@ void panfrost_job_enable_interrupts(struct panfrost_device *pfdev)
 
 void panfrost_job_set_irq_affinity(struct panfrost_device *pfdev)
 {
-	if (pfdev->js && pfdev->js->irq >= 0 && nr_cpu_ids > 1 && cpu_online(1))
-		irq_set_affinity(pfdev->js->irq, cpumask_of(1));
+	static const unsigned int cpus[] = { 5, 4, 1 };
+	unsigned int i;
+
+	if (!pfdev->js || pfdev->js->irq < 0)
+		return;
+
+	cpus_read_lock();
+	for (i = 0; i < ARRAY_SIZE(cpus); i++) {
+		unsigned int cpu = cpus[i];
+
+		if (cpu < nr_cpu_ids && cpu_online(cpu) &&
+		    irq_set_affinity(pfdev->js->irq, cpumask_of(cpu)) == 0)
+			break;
+	}
+	cpus_read_unlock();
 }
 
 void panfrost_job_suspend_irq(struct panfrost_device *pfdev)
