@@ -48,6 +48,12 @@
 static bool unstable_ioctls;
 module_param_unsafe(unstable_ioctls, bool, 0600);
 
+static unsigned int sync_range_flush_max_kb = 64;
+module_param(sync_range_flush_max_kb, uint, 0644);
+
+static bool allow_gpu_uncached;
+module_param(allow_gpu_uncached, bool, 0644);
+
 static int panfrost_ioctl_query_timestamp(struct panfrost_device *pfdev,
 					  u64 *arg)
 {
@@ -68,7 +74,8 @@ static int panfrost_ioctl_query_timestamp(struct panfrost_device *pfdev,
 
 static bool panfrost_supports_gpu_uncached(struct panfrost_device *pfdev)
 {
-	return !!(pfdev->comp->gpu_quirks & BIT(GPU_QUIRK_FORCE_AARCH64_PGTABLE));
+	return READ_ONCE(allow_gpu_uncached) &&
+	       !!(pfdev->comp->gpu_quirks & BIT(GPU_QUIRK_FORCE_AARCH64_PGTABLE));
 }
 
 static int panfrost_ioctl_get_param(struct drm_device *ddev, void *data, struct drm_file *file)
@@ -150,7 +157,8 @@ static int panfrost_ioctl_get_param(struct drm_device *ddev, void *data, struct 
 		if (panfrost_has_hw_feature(pfdev, HW_FEATURE_CLEAN_ONLY_SAFE) &&
 		    panfrost_has_hw_feature(pfdev, HW_FEATURE_FLUSH_INV_SHADER_OTHER))
 			param->value |= PANFROST_SUBMIT_CAP_L2_HINT |
-					PANFROST_SUBMIT_CAP_L2_CLEAN_OP;
+					PANFROST_SUBMIT_CAP_L2_CLEAN_OP |
+					PANFROST_SUBMIT_CAP_L2_RANGE_INV;
 		break;
 
 	default:
@@ -616,9 +624,49 @@ static int panfrost_ioctl_jm_ctx_destroy(struct drm_device *ddev, void *data,
 	return panfrost_jm_ctx_destroy(file, args->handle);
 }
 
+static bool panfrost_try_range_flush_bo(struct panfrost_device *pfdev,
+					struct drm_file *file_priv,
+					struct drm_gem_object *obj,
+					struct panfrost_gem_object *bo,
+					size_t start, size_t end)
+{
+	struct panfrost_file_priv *priv = file_priv->driver_priv;
+	struct panfrost_gem_mapping *first;
+	unsigned int max_kb = READ_ONCE(sync_range_flush_max_kb);
+	size_t len = end - start;
+	bool flushed = false;
+
+	if (!max_kb || !len || len > (size_t)max_kb * SZ_1K)
+		return false;
+
+	if (drm_gem_is_imported(obj) || READ_ONCE(obj->dma_buf) ||
+	    READ_ONCE(bo->is_exported) || READ_ONCE(obj->handle_count) != 1)
+		return false;
+
+	mutex_lock(&bo->mappings.lock);
+	if (list_is_singular(&bo->mappings.list)) {
+		first = list_first_entry(&bo->mappings.list,
+					 struct panfrost_gem_mapping, node);
+		if (first->mmu == priv->mmu && first->active) {
+			u64 iova = ((u64)first->mmnode.start << PAGE_SHIFT) +
+				   start;
+
+			flushed = panfrost_mmu_flush_mem_range(
+				pfdev, priv->mmu, iova, len);
+		}
+	}
+	mutex_unlock(&bo->mappings.lock);
+
+	if (flushed)
+		atomic64_inc(&pfdev->l2_range_inv_count);
+
+	return flushed;
+}
+
 static int panfrost_sync_bo_op(struct panfrost_device *pfdev,
 			       struct drm_file *file_priv,
-			       const struct drm_panfrost_bo_sync_op *op)
+			       const struct drm_panfrost_bo_sync_op *op,
+			       bool *range_flushed)
 {
 	struct drm_gem_object *obj;
 	struct panfrost_gem_object *bo;
@@ -628,14 +676,20 @@ static int panfrost_sync_bo_op(struct panfrost_device *pfdev,
 	size_t start, end, pos = 0;
 	int ret = 0;
 
+	*range_flushed = false;
+
 	if (op->type == PANFROST_BO_SYNC_GPU_L2_CLEAN) {
 		if (op->handle || op->offset || op->size)
 			return -EINVAL;
-		return panfrost_gpu_clean_l2(pfdev, false);
+		ret = panfrost_gpu_clean_l2(pfdev, false);
+		if (!ret)
+			*range_flushed = true;
+		return ret;
 	}
 
 	if (op->type != PANFROST_BO_SYNC_CPU_CACHE_FLUSH &&
-	    op->type != PANFROST_BO_SYNC_CPU_CACHE_FLUSH_AND_INVALIDATE)
+	    op->type != PANFROST_BO_SYNC_CPU_CACHE_FLUSH_AND_INVALIDATE &&
+	    op->type != PANFROST_BO_SYNC_GPU_L2_RANGE_INV)
 		return -EINVAL;
 
 	obj = drm_gem_object_lookup(file_priv, op->handle);
@@ -654,8 +708,26 @@ static int panfrost_sync_bo_op(struct panfrost_device *pfdev,
 		goto out_put;
 	}
 
-	if (!op->size || pfdev->coherent)
+	if (!op->size || pfdev->coherent) {
+		*range_flushed = true;
 		goto out_put;
+	}
+
+	start = round_down((size_t)op->offset, cache_line_size());
+	end = min(obj->size, round_up(end, cache_line_size()));
+
+	if (op->type == PANFROST_BO_SYNC_GPU_L2_RANGE_INV) {
+		if (bo->base.map_wc)
+			wmb();
+		if (bo->gpu_uncached ||
+		    panfrost_try_range_flush_bo(pfdev, file_priv, obj, bo,
+						start, end)) {
+			*range_flushed = true;
+		} else {
+			panfrost_job_bump_cpu_write_epoch(pfdev);
+		}
+		goto out_put;
+	}
 
 	if (op->type == PANFROST_BO_SYNC_CPU_CACHE_FLUSH_AND_INVALIDATE &&
 	    !bo->gpu_uncached) {
@@ -665,13 +737,18 @@ static int panfrost_sync_bo_op(struct panfrost_device *pfdev,
 	}
 
 	if (bo->base.map_wc) {
-		if (!bo->gpu_uncached)
+		wmb();
+		if (bo->gpu_uncached) {
+			*range_flushed = true;
+		} else if (op->type == PANFROST_BO_SYNC_CPU_CACHE_FLUSH &&
+			   panfrost_try_range_flush_bo(pfdev, file_priv, obj,
+						       bo, start, end)) {
+			*range_flushed = true;
+		} else {
 			panfrost_job_bump_cpu_write_epoch(pfdev);
+		}
 		goto out_put;
 	}
-
-	start = round_down((size_t)op->offset, cache_line_size());
-	end = min(obj->size, round_up(end, cache_line_size()));
 
 	ret = dma_resv_lock_interruptible(obj->resv, NULL);
 	if (ret)
@@ -707,9 +784,7 @@ static int panfrost_sync_bo_op(struct panfrost_device *pfdev,
 		if (op->type == PANFROST_BO_SYNC_CPU_CACHE_FLUSH_AND_INVALIDATE)
 			dma_sync_sgtable_for_cpu(pfdev->dev, sgt,
 						 DMA_FROM_DEVICE);
-		if (!bo->gpu_uncached)
-			panfrost_job_bump_cpu_write_epoch(pfdev);
-		goto out_unlock;
+		goto out_synced;
 	}
 
 	for_each_sgtable_dma_sg(sgt, sgl, si) {
@@ -740,8 +815,18 @@ static int panfrost_sync_bo_op(struct panfrost_device *pfdev,
 			break;
 	}
 
-	if (!bo->gpu_uncached)
+out_synced:
+	dma_resv_unlock(obj->resv);
+	if (bo->gpu_uncached) {
+		*range_flushed = true;
+	} else if (op->type == PANFROST_BO_SYNC_CPU_CACHE_FLUSH &&
+		   panfrost_try_range_flush_bo(pfdev, file_priv, obj, bo,
+					       start, end)) {
+		*range_flushed = true;
+	} else {
 		panfrost_job_bump_cpu_write_epoch(pfdev);
+	}
+	goto out_put;
 
 out_unlock:
 	dma_resv_unlock(obj->resv);
@@ -757,6 +842,8 @@ static int panfrost_ioctl_sync_bo(struct drm_device *ddev, void *data,
 	struct drm_panfrost_sync_bo *args = data;
 	struct drm_panfrost_bo_sync_op stack_ops[8];
 	struct drm_panfrost_bo_sync_op *ops;
+	bool all_range_flushed = true;
+	bool had_range_inv_op = false;
 	u32 i;
 	int ret = 0;
 
@@ -784,10 +871,20 @@ static int panfrost_ioctl_sync_bo(struct drm_device *ddev, void *data,
 	}
 
 	for (i = 0; i < args->op_count; i++) {
-		ret = panfrost_sync_bo_op(pfdev, file, &ops[i]);
+		bool op_flushed = false;
+
+		if (ops[i].type == PANFROST_BO_SYNC_GPU_L2_RANGE_INV)
+			had_range_inv_op = true;
+
+		ret = panfrost_sync_bo_op(pfdev, file, &ops[i], &op_flushed);
 		if (ret)
 			break;
+		if (!op_flushed)
+			all_range_flushed = false;
 	}
+
+	if (!ret && had_range_inv_op && all_range_flushed)
+		args->pad = PANFROST_SYNC_BO_OUT_GPU_RANGE_FLUSHED;
 
 out_free:
 	if (ops != stack_ops)
@@ -1264,6 +1361,16 @@ static ssize_t l2_end_no_flush_count_show(struct device *dev,
 			  atomic64_read(&pfdev->l2_end_no_flush_count));
 }
 
+static ssize_t l2_range_inv_count_show(struct device *dev,
+				       struct device_attribute *attr,
+				       char *buf)
+{
+	struct panfrost_device *pfdev = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%lld\n",
+			  atomic64_read(&pfdev->l2_range_inv_count));
+}
+
 static DEVICE_ATTR_RW(profiling);
 static DEVICE_ATTR_RO(busy_time_ns);
 static DEVICE_ATTR_RO(gpu_utilization);
@@ -1271,6 +1378,7 @@ static DEVICE_ATTR_RW(l2_retention);
 static DEVICE_ATTR_RO(l2_clean_count);
 static DEVICE_ATTR_RO(l2_start_no_inv_count);
 static DEVICE_ATTR_RO(l2_end_no_flush_count);
+static DEVICE_ATTR_RO(l2_range_inv_count);
 
 static struct attribute *panfrost_attrs[] = {
 	&dev_attr_profiling.attr,
@@ -1280,6 +1388,7 @@ static struct attribute *panfrost_attrs[] = {
 	&dev_attr_l2_clean_count.attr,
 	&dev_attr_l2_start_no_inv_count.attr,
 	&dev_attr_l2_end_no_flush_count.attr,
+	&dev_attr_l2_range_inv_count.attr,
 	NULL,
 };
 

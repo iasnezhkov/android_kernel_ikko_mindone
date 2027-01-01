@@ -1641,6 +1641,40 @@ def run_flush_unit_test(tree, work, compiler):
           'FLUSH_REDUCTION restricted to legacy non-CLEAN_ONLY_SAFE')
 
 
+def run_sync_range_unit_test(tree, work, compiler):
+    drv_c = (tree / PANFROST_DIR / 'panfrost_drv.c').read_text()
+    mmu_c = (tree / PANFROST_DIR / 'panfrost_mmu.c').read_text()
+    uapi_h = (tree / PANFROST_DIR / 'panfrost_uapi_ext.h').read_text()
+    defines = [line for line in uapi_h.splitlines()
+               if re.match(r'^#define\s+PANFROST_(?:BO_SYNC_|SYNC_BO_OUT_)', line)]
+    for required in ('PANFROST_BO_SYNC_GPU_L2_RANGE_INV',
+                     'PANFROST_SYNC_BO_OUT_GPU_RANGE_FLUSHED'):
+        if not any(required in line for line in defines):
+            raise ValueError('panfrost_uapi_ext.h does not define ' + required)
+    extracted = '\n'.join([
+        function(mmu_c, 'panfrost_mmu_flush_mem_range'),
+        function(drv_c, 'panfrost_supports_gpu_uncached'),
+        function(drv_c, 'panfrost_try_range_flush_bo'),
+        function(drv_c, 'panfrost_sync_bo_op'),
+        function(drv_c, 'panfrost_ioctl_sync_bo'),
+    ])
+    here = Path(__file__).resolve().parent / 'panfrost-mt6789'
+    prelude = (here / 'sync_range_stubs.h').read_text()
+    cases = (here / 'sync_range_cases.c').read_text()
+    src = work / 'sync_range_check.c'
+    out = work / 'sync_range_check'
+    src.write_text(prelude + '\n' + '\n'.join(defines) + '\n' + extracted + '\n' + cases)
+    subprocess.run([compiler, '-std=gnu11', '-Wall', '-Wextra', '-Werror',
+                    '-Wno-unused-parameter', '-Wno-unused-function',
+                    '-ftrivial-auto-var-init=pattern',
+                    '-fsanitize=address,undefined', str(src), '-o', str(out)],
+                   check=True, timeout=60)
+    subprocess.run([str(out)], check=True, timeout=60)
+    print('PASS sync_range_inv: pm_runtime_get_if_active PM-safe AS_COMMAND_FLUSH_MEM + '
+          'allow_gpu_uncached=false default + WC wmb() + private/singular/size-cap/reset/AS filters + '
+          'OUT_GPU_RANGE_FLUSHED gated on GPU_L2_RANGE_INV preserving legacy pad=0')
+
+
 def main():
     parser = argparse.ArgumentParser(description='Verify the opt-in MT6789 panfrost port: GPU voltage coupling invariants, GKI KMI resolution, the DTBO and shipping isolation')
     parser.add_argument('kernel_tree', type=Path)
@@ -1712,6 +1746,7 @@ def main():
 
         run_devfreq_unit_test(tree, work, compiler)
         run_flush_unit_test(tree, work, compiler)
+        run_sync_range_unit_test(tree, work, compiler)
 
         original = (tree / COUPLER).read_text()
         rejected = 0

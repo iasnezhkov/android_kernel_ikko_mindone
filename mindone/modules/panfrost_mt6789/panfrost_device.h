@@ -161,6 +161,7 @@ struct panfrost_device {
 	atomic64_t l2_clean_count;
 	atomic64_t l2_start_no_inv_count;
 	atomic64_t l2_end_no_flush_count;
+	atomic64_t l2_range_inv_count;
 
 	struct {
 		struct workqueue_struct *wq;
