@@ -85,7 +85,62 @@ def main():
         if req not in nb_vcp:
             fail(f'mtk_vcodec_dec_suspend_notifier missing unconditional {req!r} when VCP_SUPPORT=1')
 
-    print(f'{CHECK}: PASS (res_chg, get_free_buffer, stop_streaming, zero-alloc DMA sync, uncached bypass, VCP-safe larb_hold)')
+    m_find = re.search(r'static struct mtk_video_fmt \*mtk_find_fmt_by_pixel\(.*?\n\}', src, re.S)
+    if not m_find:
+        fail('mtk_find_fmt_by_pixel not found')
+    fb_find = m_find.group(0)
+    if 'pixelformat != 0' not in fb_find or 'mtk_vdec_formats[k].fourcc != 0' not in fb_find:
+        fail('mtk_find_fmt_by_pixel must skip fourcc==0 slots')
+    if 'default_cap_fmt_idx' not in fb_find:
+        fail('mtk_find_fmt_by_pixel must fall back to default_cap_fmt_idx')
+
+    m_gfmt = re.search(r'static int vidioc_vdec_g_fmt\(.*?\n\}', src, re.S)
+    if not m_gfmt:
+        fail('vidioc_vdec_g_fmt not found')
+    fb_gfmt = m_gfmt.group(0)
+    if 'ctx->picinfo.fourcc ? &ctx->picinfo : &ctx->last_decoded_picinfo' not in fb_gfmt:
+        fail('vidioc_vdec_g_fmt missing last_decoded_picinfo fallback when picinfo.fourcc==0')
+    if 'q_data->bytesperline[i] = pic->buf_w;' not in fb_gfmt:
+        fail('vidioc_vdec_g_fmt must derive bytesperline from pic->buf_w')
+    if 'q_data->fmt = fmt;' not in fb_gfmt or fb_gfmt.index('q_data->fmt = fmt;') < fb_gfmt.index('return -EINVAL;'):
+        fail('vidioc_vdec_g_fmt must validate fmt before mutating q_data->fmt')
+
+    m_gctrl = re.search(r'static int mtk_vdec_g_v_ctrl\(.*?\n\}', src, re.S)
+    if not m_gctrl or 'ctx->dpb_size ? ctx->dpb_size : ctx->last_dpb_size' not in m_gctrl.group(0):
+        fail('mtk_vdec_g_v_ctrl missing last_dpb_size fallback')
+
+    m_start = re.search(r'static int vb2ops_vdec_start_streaming\(.*?\n\}', src, re.S)
+    if not m_start:
+        fail('vb2ops_vdec_start_streaming not found')
+    fb_start = m_start.group(0)
+    for required in (
+        'if (V4L2_TYPE_IS_CAPTURE(q->type) && ctx->picinfo.fb_sz[0] > 0) {',
+        'unsigned long hw_total = (unsigned long)ctx->picinfo.fb_sz[0] +',
+        '(unsigned long)ctx->picinfo.fb_sz[1];',
+        'struct vb2_buffer *vb = vb2_get_buffer(q, i);',
+        'if (vb->num_planes == 1) {',
+        'if (vb2_plane_size(vb, 0) >= hw_total)',
+        'for (j = 0; j < vb->num_planes && j < VIDEO_MAX_PLANES; j++) {',
+        '(unsigned long)ctx->picinfo.fb_sz[j])',
+        'return -EINVAL;',
+    ):
+        if required not in fb_start:
+            fail(f'vb2ops_vdec_start_streaming missing {required!r}')
+    guard = fb_start.index('if (V4L2_TYPE_IS_CAPTURE(q->type) && ctx->picinfo.fb_sz[0] > 0) {')
+    for mutator, why in (
+        ('ctx->state = MTK_STATE_HEADER;', 'promotes ctx->state'),
+        ('mtk_vdec_check_vcp_active(ctx', 'pokes VCP'),
+        ('*(ctx->ipi_blocked) = false;', 'unblocks IPI'),
+        ('mtk_vdec_dvfs_begin_inst(ctx);', 'begins DVFS'),
+        ('mtk_vdec_pmqos_begin_inst(ctx);', 'begins PMQoS'),
+        ('mtk_vdec_set_param(ctx);', 'pushes decoder params'),
+    ):
+        if mutator not in fb_start:
+            fail(f'vb2ops_vdec_start_streaming lost {mutator!r}')
+        if fb_start.index(mutator) < guard:
+            fail(f'vb2ops_vdec_start_streaming {why} before rejecting an undersized CAPTURE buffer')
+
+    print(f'{CHECK}: PASS (res_chg, get_free_buffer, stop_streaming, zero-alloc DMA sync, uncached bypass, VCP-safe larb_hold, g_fmt/g_ctrl DRC fallback, start_streaming plane-size gate before state/VCP mutation)')
 
 
 if __name__ == '__main__':

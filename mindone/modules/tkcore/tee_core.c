@@ -226,38 +226,39 @@ int tee_put(struct tee *tee)
 	return ret;
 }
 
-static int tee_supp_open(struct tee *tee)
+static int tee_supp_open(struct tee *tee, struct file *filp, int *is_supp)
 {
 	int ret = 0;
 
 	WARN_ON(!tee->rpc);
+	*is_supp = 0;
 
-	if (strncmp(_tee_supp_app_name, current->comm,
-			strlen(_tee_supp_app_name)) == 0) {
-		if (atomic_add_return(1, &tee->rpc->used) > 1) {
+	if ((filp->f_mode & FMODE_WRITE) &&
+	    strcmp(current->comm, _tee_supp_app_name) == 0) {
+		if (atomic_cmpxchg(&tee->rpc->used, 0, 1) != 0) {
 			ret = -EBUSY;
 			pr_err("Only one teed is allowed\n");
-			atomic_sub(1, &tee->rpc->used);
+		} else {
+			*is_supp = 1;
 		}
 	}
 
 	return ret;
 }
 
-static void tee_supp_release(struct tee *tee)
+static void tee_supp_release(struct tee *tee, int is_supp)
 {
 	WARN_ON(!tee->rpc);
 
-	if ((atomic_read(&tee->rpc->used) == 1) &&
-			(strncmp(_tee_supp_app_name, current->comm,
-					strlen(_tee_supp_app_name)) == 0))
-		atomic_sub(1, &tee->rpc->used);
+	if (is_supp)
+		atomic_dec_if_positive(&tee->rpc->used);
 }
 
 static int tee_ctx_open(struct inode *inode, struct file *filp)
 {
 	struct tee_context *ctx;
 	struct tee *tee;
+	int is_supp = 0;
 	int ret;
 
 	tee = container_of(filp->private_data, struct tee, miscdev);
@@ -268,17 +269,18 @@ static int tee_ctx_open(struct inode *inode, struct file *filp)
 	if (WARN_ON(tee->miscdev.minor != iminor(inode)))
 		return -1;
 
-	ret = tee_supp_open(tee);
+	ret = tee_supp_open(tee, filp, &is_supp);
 	if (ret)
 		return ret;
 
 	ctx = tee_context_create(tee);
 	if (IS_ERR_OR_NULL(ctx)) {
-		tee_supp_release(tee);
+		tee_supp_release(tee, is_supp);
 		return ctx ? PTR_ERR(ctx) : -ENOMEM;
 	}
 
 	ctx->usr_client = 1;
+	ctx->is_supp = is_supp;
 	filp->private_data = ctx;
 
 	return 0;
@@ -288,6 +290,7 @@ static int tee_ctx_release(struct inode *inode, struct file *filp)
 {
 	struct tee_context *ctx = filp->private_data;
 	struct tee *tee;
+	int is_supp;
 
 	if (!ctx)
 		return -EINVAL;
@@ -296,8 +299,9 @@ static int tee_ctx_release(struct inode *inode, struct file *filp)
 	tee = ctx->tee;
 	WARN_ON(tee->miscdev.minor != iminor(inode));
 
+	is_supp = ctx->is_supp;
 	tee_context_destroy(ctx);
-	tee_supp_release(tee);
+	tee_supp_release(tee, is_supp);
 
 	return 0;
 }
@@ -452,7 +456,8 @@ exit:
 	return ret;
 }
 
-static long tee_internal_ioctl(struct tee_context *ctx,
+static long tee_internal_ioctl(struct file *filp,
+				struct tee_context *ctx,
 				unsigned int cmd,
 				void __user *u_arg)
 {
@@ -465,6 +470,8 @@ static long tee_internal_ioctl(struct tee_context *ctx,
 		break;
 
 	case TEE_ALLOC_SHM_PERM_IOC:
+		if (!(filp->f_mode & FMODE_WRITE))
+			return -EPERM;
 		ret = tee_do_shm_alloc_perm(ctx,
 			(struct tee_shm_io __user *) u_arg);
 		break;
@@ -475,20 +482,28 @@ static long tee_internal_ioctl(struct tee_context *ctx,
 		break;
 
 	case TEE_GET_FD_FOR_RPC_SHM_IOC:
+		if (!ctx->is_supp || !(filp->f_mode & FMODE_WRITE))
+			return -EPERM;
 		ret = tee_do_get_fd_for_rpc_shm(ctx,
 			(struct tee_shm_io __user *) u_arg);
 		break;
 
 	case TEE_INSTALL_TA_IOC:
+		if (!(filp->f_mode & FMODE_WRITE))
+			return -EPERM;
 		ret = tee_install_sp_ta(ctx, u_arg);
 		break;
 
 	case TEE_INSTALL_TA_RESP_IOC:
+		if (!ctx->is_supp || !(filp->f_mode & FMODE_WRITE))
+			return -EPERM;
 		ret = tee_install_sp_ta_response(
 			ctx, u_arg);
 		break;
 
 	case TEE_DELETE_TA_IOC:
+		if (!(filp->f_mode & FMODE_WRITE))
+			return -EPERM;
 		ret = tee_delete_sp_ta(ctx, u_arg);
 		break;
 
@@ -692,7 +707,7 @@ static long tee_compat_ioctl(struct file *filp, unsigned int cmd,
 		break;
 	}
 
-	return tee_internal_ioctl(ctx, cmd, u_arg);
+	return tee_internal_ioctl(filp, ctx, cmd, u_arg);
 }
 #endif
 
@@ -703,7 +718,7 @@ static long tee_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 	WARN_ON(!ctx);
 	WARN_ON(!ctx->tee);
 
-	return tee_internal_ioctl(ctx, cmd, (void __user *) arg);
+	return tee_internal_ioctl(filp, ctx, cmd, (void __user *) arg);
 }
 
 const struct file_operations tee_fops = {

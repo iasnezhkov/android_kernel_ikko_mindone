@@ -556,6 +556,8 @@ void panfrost_device_reset(struct panfrost_device *pfdev)
 	if (pfdev->comp->pre_reset_quirk)
 		pfdev->comp->pre_reset_quirk(pfdev);
 
+	panfrost_job_force_l2_inv(pfdev);
+
 	panfrost_gpu_soft_reset(pfdev);
 
 	panfrost_gpu_power_on(pfdev);
@@ -637,6 +639,7 @@ static int panfrost_device_runtime_suspend(struct device *dev)
 	panfrost_job_suspend_irq(pfdev);
 	panfrost_mmu_suspend_irq(pfdev);
 	panfrost_gpu_suspend_irq(pfdev);
+	panfrost_job_force_l2_inv(pfdev);
 	panfrost_gpu_power_off(pfdev);
 	panfrost_vendor_opp_park(pfdev);
 
@@ -694,6 +697,8 @@ static int panfrost_device_resume(struct device *dev)
 		goto err_resume;
 
 	panfrost_job_set_irq_affinity(pfdev);
+	panfrost_mmu_set_irq_affinity(pfdev);
+	panfrost_gpu_set_irq_affinity(pfdev);
 
 	return 0;
 

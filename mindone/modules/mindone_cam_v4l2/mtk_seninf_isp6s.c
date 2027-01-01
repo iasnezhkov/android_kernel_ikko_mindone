@@ -484,13 +484,14 @@ static long seninf_command(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 			.which = V4L2_SUBDEV_FORMAT_ACTIVE,
 		};
 		u32 *out_fps = arg;
+		int ret;
 
 		mutex_lock(&seninf->lock);
 		remote_pad = media_pad_remote_pad_first(&seninf->pads[SENINF_PAD_SINK]);
 		src_sd = remote_pad ? media_entity_to_v4l2_subdev(remote_pad->entity) : seninf->src_sd;
+		ret = src_sd ? v4l2_subdev_call(src_sd, pad, get_frame_interval, NULL, &fi) : -ENODATA;
 		mutex_unlock(&seninf->lock);
-		if (!src_sd || v4l2_subdev_call(src_sd, pad, get_frame_interval, NULL, &fi) != 0 ||
-		    !fi.interval.numerator || !fi.interval.denominator)
+		if (ret != 0 || !fi.interval.numerator || !fi.interval.denominator)
 			return -ENODATA;
 		*out_fps = clamp_t(u32, DIV_ROUND_UP(fi.interval.denominator,
 						     fi.interval.numerator),

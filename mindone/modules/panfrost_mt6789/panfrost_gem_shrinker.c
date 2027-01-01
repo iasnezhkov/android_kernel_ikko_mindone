@@ -4,6 +4,7 @@
  * Copyright (C) 2016 Red Hat
  */
 
+#include <linux/dma-resv.h>
 #include <linux/list.h>
 
 #include <drm/drm_device.h>
@@ -49,10 +50,15 @@ static bool panfrost_gem_purge(struct drm_gem_object *obj)
 	if (!dma_resv_trylock(shmem->base.resv))
 		goto unlock_mappings;
 
+	if (atomic_read(&bo->gpu_usecount) ||
+	    !dma_resv_test_signaled(shmem->base.resv, DMA_RESV_USAGE_READ))
+		goto unlock_resv;
+
 	panfrost_gem_teardown_mappings_locked(bo);
 	drm_gem_shmem_purge_locked(&bo->base);
 	ret = true;
 
+unlock_resv:
 	dma_resv_unlock(shmem->base.resv);
 
 unlock_mappings:

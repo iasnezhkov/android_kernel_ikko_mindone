@@ -7,6 +7,8 @@
 
 #include <linux/bitfield.h>
 #include <linux/bitmap.h>
+#include <linux/cpu.h>
+#include <linux/cpumask.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/interrupt.h>
@@ -534,9 +536,30 @@ int panfrost_gpu_init(struct panfrost_device *pfdev)
 		return err;
 	}
 
+	panfrost_gpu_set_irq_affinity(pfdev);
+
 	panfrost_gpu_power_on(pfdev);
 
 	return 0;
+}
+
+void panfrost_gpu_set_irq_affinity(struct panfrost_device *pfdev)
+{
+	static const unsigned int cpus[] = { 6, 7, 5 };
+	unsigned int i;
+
+	if (pfdev->gpu_irq <= 0)
+		return;
+
+	cpus_read_lock();
+	for (i = 0; i < ARRAY_SIZE(cpus); i++) {
+		unsigned int cpu = cpus[i];
+
+		if (cpu < nr_cpu_ids && cpu_online(cpu) &&
+		    irq_set_affinity(pfdev->gpu_irq, cpumask_of(cpu)) == 0)
+			break;
+	}
+	cpus_read_unlock();
 }
 
 void panfrost_gpu_fini(struct panfrost_device *pfdev)

@@ -587,7 +587,6 @@ static void mtk_vcodec_dec_remove(struct platform_device *pdev)
 		VCU_FPTR(vcu_ipi_register)(dev->vcu_plat_dev, IPI_VDEC_RESOURCE, NULL, NULL, NULL);
 	}
 	mtk_unprepare_vdec_emi_bw(dev);
-	mtk_unprepare_vdec_dvfs(dev);
 	if (dev->m2m_dev_dec)
 		v4l2_m2m_release(dev->m2m_dev_dec);
 
@@ -596,6 +595,7 @@ static void mtk_vcodec_dec_remove(struct platform_device *pdev)
 
 	v4l2_device_unregister(&dev->v4l2_dev);
 	mtk_vcodec_release_dec_pm(dev);
+	mtk_unprepare_vdec_dvfs(dev);
 	return;
 }
 

@@ -72,6 +72,12 @@ static void reset_fixture(struct fixture *f)
 	clk_unprepare_calls = 0;
 	clk_enable_calls = 0;
 	clk_disable_calls = 0;
+	nr_cpu_ids = 8;
+	fake_cpu_online_mask = 0xffUL;
+	cpus_read_depth = 0;
+	affinity_irq = -1;
+	affinity_cpu = ~0U;
+	affinity_calls = 0;
 
 	f->phy.otg = &f->otg;
 	f->otg.state = OTG_STATE_A_SUSPEND;
@@ -323,6 +329,42 @@ int main(int argc, char **argv)
 		assert(musb_resume_noirq(&f.musb_dev) == 0);
 		assert(clk_prepare_calls == clk_unprepare_calls);
 		assert(clk_enable_calls == clk_disable_calls);
+	} else if (!strcmp(argv[1], "resume-restores-irq-affinity")) {
+		reset_fixture(&f);
+		assert(musb_resume(&f.musb_dev) == 0);
+		assert(affinity_calls == 1);
+		assert(affinity_irq == f.musb.nIrq);
+		assert(affinity_cpu == 3U);
+		assert(cpus_read_depth == 0);
+
+		reset_fixture(&f);
+		fake_cpu_online_mask = 0xffUL & ~(1UL << 3);
+		assert(musb_resume(&f.musb_dev) == 0);
+		assert(affinity_calls == 1);
+		assert(affinity_cpu == 2U);
+		assert(cpus_read_depth == 0);
+
+		reset_fixture(&f);
+		fake_cpu_online_mask = 0xffUL & ~((1UL << 3) | (1UL << 2) | (1UL << 1));
+		assert(musb_resume(&f.musb_dev) == 0);
+		assert(affinity_calls == 0);
+		assert(cpus_read_depth == 0);
+
+		reset_fixture(&f);
+		nr_cpu_ids = 2;
+		assert(musb_resume(&f.musb_dev) == 0);
+		assert(affinity_calls == 1);
+		assert(affinity_cpu == 1U);
+
+		reset_fixture(&f);
+		f.musb.nIrq = 0;
+		assert(musb_resume(&f.musb_dev) == 0);
+		assert(affinity_calls == 0);
+
+		reset_fixture(&f);
+		f.musb_dev.drvdata = NULL;
+		assert(musb_resume(&f.musb_dev) == 0);
+		assert(affinity_calls == 0);
 	} else {
 		fprintf(stderr, "unknown case: %s\n", argv[1]);
 		return 2;

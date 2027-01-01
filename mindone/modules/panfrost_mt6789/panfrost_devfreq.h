@@ -7,6 +7,7 @@
 #define __PANFROST_DEVFREQ_H__
 
 #include <linux/devfreq.h>
+#include <linux/hrtimer.h>
 #include <linux/mutex.h>
 #include <linux/pm_qos.h>
 #include <linux/spinlock.h>
@@ -24,7 +25,8 @@ struct panfrost_devfreq {
 	struct thermal_cooling_device *cooling;
 	struct devfreq_simple_ondemand_data gov_data;
 	struct dev_pm_qos_request boost_req;
-	struct delayed_work boost_work;
+	struct work_struct boost_work;
+	struct hrtimer boost_timer;
 	struct delayed_work boost_release_work;
 	struct icc_path *icc_path;
 	bool opp_of_table_added;
@@ -32,6 +34,8 @@ struct panfrost_devfreq {
 	bool boost_req_added;
 	bool boost_pending;
 	bool boost_active;
+	bool boost_compute;
+	bool compute_boost;
 	u32 cur_bw_kbps;
 	u32 boost_target_khz;
 	u32 boost_active_khz;
@@ -51,6 +55,7 @@ struct panfrost_devfreq {
 	u32 last_util;
 	u32 empty_windows;
 	int busy_count;
+	int compute_count;
 
 	spinlock_t lock;
 };
@@ -65,8 +70,8 @@ void panfrost_devfreq_suspend(struct panfrost_device *pfdev);
 void panfrost_devfreq_update_bw_locked(struct panfrost_devfreq *pfdevfreq,
 				       unsigned long freq, u32 util);
 
-void panfrost_devfreq_record_busy(struct panfrost_devfreq *devfreq);
-void panfrost_devfreq_record_idle(struct panfrost_devfreq *devfreq);
+void panfrost_devfreq_record_busy(struct panfrost_devfreq *devfreq, bool compute);
+void panfrost_devfreq_record_idle(struct panfrost_devfreq *devfreq, bool compute);
 u64 panfrost_devfreq_get_busy_time_ns(struct panfrost_device *pfdev);
 
 #endif

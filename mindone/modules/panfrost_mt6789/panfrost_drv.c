@@ -41,7 +41,9 @@
 #include "panfrost_uapi_ext.h"
 
 #define JOB_REQUIREMENTS (PANFROST_JD_REQ_FS | PANFROST_JD_REQ_CYCLE_COUNT | \
-			  PANFROST_JD_REQ_RW_SPLIT)
+			  PANFROST_JD_REQ_RW_SPLIT | \
+			  PANFROST_JD_REQ_END_NO_FLUSH | \
+			  PANFROST_JD_REQ_START_NO_INV)
 
 static bool unstable_ioctls;
 module_param_unsafe(unstable_ioctls, bool, 0600);
@@ -138,6 +140,9 @@ static int panfrost_ioctl_get_param(struct drm_device *ddev, void *data, struct 
 
 	case DRM_PANFROST_PARAM_SUBMIT_CAPS_EXT:
 		param->value = PANFROST_SUBMIT_CAP_RW_SPLIT;
+		if (panfrost_has_hw_feature(pfdev, HW_FEATURE_CLEAN_ONLY_SAFE) &&
+		    panfrost_has_hw_feature(pfdev, HW_FEATURE_FLUSH_INV_SHADER_OTHER))
+			param->value |= PANFROST_SUBMIT_CAP_L2_HINT;
 		break;
 
 	default:
@@ -188,6 +193,9 @@ out:
 	return ret;
 }
 
+#define PANFROST_MAX_SUBMIT_BOS		65536U
+#define PANFROST_MAX_SUBMIT_IN_SYNCS	4096U
+
 static int
 panfrost_lookup_bos(struct drm_device *dev,
 		  struct drm_file *file_priv,
@@ -222,7 +230,7 @@ panfrost_lookup_bos(struct drm_device *dev,
 	} else {
 		job->mappings = kvmalloc_array(job->bo_count,
 					       sizeof(struct panfrost_gem_mapping *),
-					       GFP_KERNEL | __GFP_ZERO);
+					       GFP_KERNEL | __GFP_ZERO | __GFP_NOWARN);
 		if (!job->mappings)
 			return -ENOMEM;
 	}
@@ -253,7 +261,7 @@ panfrost_copy_in_sync(struct drm_device *dev,
 	u32 stack_handles[8];
 	u32 *handles = NULL;
 	int ret = 0;
-	int i, in_fence_count;
+	u32 i, in_fence_count;
 
 	in_fence_count = args->in_sync_count;
 
@@ -263,7 +271,8 @@ panfrost_copy_in_sync(struct drm_device *dev,
 	if (in_fence_count <= ARRAY_SIZE(stack_handles)) {
 		handles = stack_handles;
 	} else {
-		handles = kvmalloc_array(in_fence_count, sizeof(u32), GFP_KERNEL);
+		handles = kvmalloc_array(in_fence_count, sizeof(u32),
+					 GFP_KERNEL | __GFP_NOWARN);
 		if (!handles) {
 			ret = -ENOMEM;
 			DRM_DEBUG("Failed to allocate incoming syncobj handles\n");
@@ -310,6 +319,10 @@ static int panfrost_ioctl_submit(struct drm_device *dev, void *data,
 		return -EINVAL;
 
 	if (args->requirements & ~JOB_REQUIREMENTS)
+		return -EINVAL;
+
+	if (args->bo_handle_count > PANFROST_MAX_SUBMIT_BOS ||
+	    args->in_sync_count > PANFROST_MAX_SUBMIT_IN_SYNCS)
 		return -EINVAL;
 
 	if (args->requirements & PANFROST_JD_REQ_RW_SPLIT) {
@@ -480,6 +493,10 @@ static int panfrost_ioctl_madvise(struct drm_device *dev, void *data,
 	struct drm_gem_object *gem_obj;
 	struct panfrost_gem_object *bo;
 	int ret = 0;
+
+	if (args->madv != PANFROST_MADV_WILLNEED &&
+	    args->madv != PANFROST_MADV_DONTNEED)
+		return -EINVAL;
 
 	gem_obj = drm_gem_object_lookup(file_priv, args->handle);
 	if (!gem_obj) {

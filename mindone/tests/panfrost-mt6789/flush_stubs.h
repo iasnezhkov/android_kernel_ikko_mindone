@@ -23,6 +23,10 @@ typedef struct { s64 v; } atomic64_t;
 static inline s64 atomic64_inc_return(atomic64_t *a) { return ++a->v; }
 static inline s64 atomic64_read_acquire(const atomic64_t *a) { return a->v; }
 
+typedef struct { int locked; } spinlock_t;
+#define spin_lock_irqsave(l, f) do { (void)(f); assert(!(l)->locked); (l)->locked = 1; } while (0)
+#define spin_unlock_irqrestore(l, f) do { (void)(f); assert((l)->locked); (l)->locked = 0; } while (0)
+
 struct drm_device { int id; };
 struct dma_fence_ops { int dummy; };
 struct dma_fence {
@@ -79,8 +83,10 @@ struct panfrost_queue_state {
 
 struct panfrost_job_slot {
 	struct panfrost_queue_state queue[NUM_JOB_SLOTS];
+	spinlock_t job_lock;
 	atomic64_t submit_seq;
 	u64 clean_inv_done_upto;
+	bool need_l2_inv;
 };
 
 struct panfrost_features {
@@ -97,6 +103,7 @@ struct panfrost_job {
 	struct drm_sched_job base;
 	struct panfrost_device *pfdev;
 	struct dma_fence *done_fence;
+	u32 requirements;
 	u64 jc;
 	u64 submit_seq;
 	u64 inv_capture_seq;

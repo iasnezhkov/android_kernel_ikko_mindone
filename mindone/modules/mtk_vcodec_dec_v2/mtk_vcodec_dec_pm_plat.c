@@ -249,16 +249,19 @@ static void mtk_dec_tput_deinit(struct mtk_vcodec_dev *dev)
 		vfree(dev->vdec_dflt_op_rate);
 		dev->vdec_dflt_op_rate = 0;
 	}
+	dev->vdec_op_rate_cnt = 0;
 
 	if (dev->vdec_tput) {
 		vfree(dev->vdec_tput);
 		dev->vdec_tput = 0;
 	}
+	dev->vdec_tput_cnt = 0;
 
 	if (dev->vdec_port_bw) {
 		vfree(dev->vdec_port_bw);
 		dev->vdec_port_bw = 0;
 	}
+	dev->vdec_port_cnt = 0;
 }
 
 void mtk_prepare_vdec_dvfs(struct mtk_vcodec_dev *dev)
@@ -274,15 +277,16 @@ void mtk_prepare_vdec_dvfs(struct mtk_vcodec_dev *dev)
 
 	ret = dev_pm_opp_of_add_table(&dev->plat_dev->dev);
 	if (ret < 0) {
-		dev->vdec_reg = 0;
+		dev->vdec_reg = NULL;
 		mtk_v4l2_debug(0, "[VDEC] Failed to get opp table (%d)", ret);
 		return;
 	}
 
 	dev->vdec_reg = devm_regulator_get(&dev->plat_dev->dev,
 						"dvfsrc-vcore");
-	if (dev->vdec_reg == 0) {
+	if (IS_ERR_OR_NULL(dev->vdec_reg)) {
 		mtk_v4l2_debug(0, "[VDEC] Failed to get regulator");
+		dev->vdec_reg = NULL;
 		return;
 	}
 
@@ -303,8 +307,9 @@ void mtk_prepare_vdec_dvfs(struct mtk_vcodec_dev *dev)
 void mtk_unprepare_vdec_dvfs(struct mtk_vcodec_dev *dev)
 {
 #if DEC_DVFS
-
+	mutex_lock(&dev->dec_dvfs_mutex);
 	mtk_dec_tput_deinit(dev);
+	mutex_unlock(&dev->dec_dvfs_mutex);
 #endif
 }
 
@@ -357,8 +362,13 @@ void set_vdec_opp(struct mtk_vcodec_dev *dev, u32 freq)
 	int ret = 0;
 	unsigned long freq_64 = (unsigned long)freq;
 
-	if (dev->vdec_reg != 0) {
+	if (!IS_ERR_OR_NULL(dev->vdec_reg)) {
 		opp = dev_pm_opp_find_freq_ceil(&dev->plat_dev->dev, &freq_64);
+		if (IS_ERR(opp)) {
+			mtk_v4l2_debug(0, "[VDEC] Failed to find opp for freq %u (%ld)",
+				freq, PTR_ERR(opp));
+			return;
+		}
 		volt = dev_pm_opp_get_voltage(opp);
 		dev_pm_opp_put(opp);
 
@@ -411,7 +421,8 @@ void mtk_vdec_pmqos_begin_inst(struct mtk_vcodec_ctx *ctx)
 
 	mtk_v4l2_debug(8, "[VDEC] ctx = %p",  ctx);
 	dev = ctx->dev;
-	if (dev->vdec_reg == 0)
+	if (!dev->vdec_reg || !dev->vdec_port_bw ||
+	    !dev->vdec_dvfs_params.min_freq)
 		return;
 
 	for (i = 0; i < dev->vdec_port_cnt; i++) {
@@ -441,7 +452,8 @@ void mtk_vdec_pmqos_end_inst(struct mtk_vcodec_ctx *ctx)
 
 	mtk_v4l2_debug(8, "[VDEC] ctx = %p",  ctx);
 	dev = ctx->dev;
-	if (dev->vdec_reg == 0)
+	if (!dev->vdec_reg || !dev->vdec_port_bw ||
+	    !dev->vdec_dvfs_params.min_freq)
 		return;
 
 	for (i = 0; i < dev->vdec_port_cnt; i++) {
@@ -471,7 +483,7 @@ void mtk_vdec_dvfs_idle_park_locked(struct mtk_vcodec_dev *dev)
 {
 	int i;
 
-	if (!dev || dev->vdec_reg == 0)
+	if (!dev || !dev->vdec_reg)
 		return;
 	if (list_empty(&dev->vdec_dvfs_inst))
 		return;
@@ -479,6 +491,9 @@ void mtk_vdec_dvfs_idle_park_locked(struct mtk_vcodec_dev *dev)
 	if (dev->vdec_dvfs_params.min_freq &&
 	    dev->vdec_dvfs_params.target_freq != dev->vdec_dvfs_params.min_freq)
 		set_vdec_opp(dev, dev->vdec_dvfs_params.min_freq);
+
+	if (!dev->vdec_port_bw)
+		return;
 
 	for (i = 0; i < dev->vdec_port_cnt; i++) {
 		if (dev->vdec_port_bw[i].port_type < VCODEC_PORT_LARB_SUM) {
@@ -494,7 +509,7 @@ void mtk_vdec_dvfs_begin_frame(struct mtk_vcodec_ctx *ctx, int hw_id)
 	struct mtk_vcodec_dev *dev = 0;
 
 	dev = ctx->dev;
-	if (dev->vdec_reg == 0)
+	if (!dev->vdec_reg)
 		return;
 
 	if (unlikely(READ_ONCE(dev->pm.dvfs_parked))) {
@@ -527,7 +542,7 @@ void mtk_vdec_dvfs_end_frame(struct mtk_vcodec_ctx *ctx, int hw_id)
 	struct mtk_vcodec_dev *dev = 0;
 
 	dev = ctx->dev;
-	if (dev->vdec_reg == 0)
+	if (!dev->vdec_reg)
 		return;
 
 	dev->vdec_dvfs_params.frame_need_update = 1;
@@ -547,7 +562,7 @@ void mtk_vdec_pmqos_begin_frame(struct mtk_vcodec_ctx *ctx)
 	struct mtk_vcodec_dev *dev = 0;
 
 	dev = ctx->dev;
-	if (dev->vdec_reg == 0)
+	if (!dev->vdec_reg)
 		return;
 
 	if (dev->vdec_dvfs_params.frame_need_update)
@@ -563,7 +578,7 @@ void mtk_vdec_pmqos_end_frame(struct mtk_vcodec_ctx *ctx)
 	u64 target_bw = 0;
 
 	dev = ctx->dev;
-	if (dev->vdec_reg == 0)
+	if (!dev->vdec_reg || !dev->vdec_port_bw)
 		return;
 
 	if (!dev->vdec_dvfs_params.frame_need_update)

@@ -12,6 +12,7 @@ static void init_gpu(struct panfrost_device *pfdev, struct panfrost_job_slot *js
 	pfdev->ddev = &g_ddev;
 	pfdev->js = js;
 	pfdev->features.hw_features_mask = feats;
+	js->need_l2_inv = true;
 	for (int i = 0; i < NUM_JOB_SLOTS; i++)
 		js->queue[i].sched.id = i;
 }
@@ -162,9 +163,11 @@ int main(void)
 	d1.error = -ECANCELED;
 	panfrost_job_complete_flush(&pfdev, &j1);
 	assert(js.clean_inv_done_upto == 0);
+	assert(js.need_l2_inv);
 
 	cfg = panfrost_job_select_flush_cfg(&pfdev, &j2);
 	assert(cfg == (JS_CONFIG_START_FLUSH_CLEAN_INVALIDATE | JS_CONFIG_END_FLUSH_CLEAN));
+	assert(!js.need_l2_inv);
 
 	init_gpu(&pfdev, &js, BIT_ULL(HW_FEATURE_CLEAN_ONLY_SAFE) | BIT_ULL(HW_FEATURE_FLUSH_REDUCTION));
 	init_job(&j1, &pfdev, &d1, 0x7000);
@@ -237,6 +240,148 @@ int main(void)
 		add_dep(&j2, &pf_foreign.base);
 		panfrost_job_record_submit(&pfdev, &j2);
 		assert(j2.has_ext_dep);
+	}
+
+	init_gpu(&pfdev, &js, g57_feats);
+	init_job(&j1, &pfdev, &d1, 0xb000);
+	j1.requirements = PANFROST_JD_REQ_FS | PANFROST_JD_REQ_END_NO_FLUSH;
+	panfrost_job_record_submit(&pfdev, &j1);
+	cfg = panfrost_job_select_flush_cfg(&pfdev, &j1);
+	assert(cfg == (JS_CONFIG_START_FLUSH_CLEAN_INVALIDATE | JS_CONFIG_END_FLUSH_NO_ACTION));
+	assert(j1.inv_capture_seq == 1);
+	assert(!js.need_l2_inv);
+
+	init_gpu(&pfdev, &js, g57_feats);
+	init_job(&j1, &pfdev, &d1, 0xb100);
+	j1.requirements = PANFROST_JD_REQ_END_NO_FLUSH;
+	add_dep(&j1, &ext_unsig);
+	panfrost_job_record_submit(&pfdev, &j1);
+	assert(j1.has_ext_dep);
+	cfg = panfrost_job_select_flush_cfg(&pfdev, &j1);
+	assert(cfg == (JS_CONFIG_START_FLUSH_CLEAN_INVALIDATE | JS_CONFIG_END_FLUSH_CLEAN));
+
+	init_gpu(&pfdev, &js, BIT_ULL(HW_FEATURE_CLEAN_ONLY_SAFE) |
+			      BIT_ULL(HW_FEATURE_FLUSH_REDUCTION));
+	init_job(&j1, &pfdev, &d1, 0xb200);
+	j1.requirements = PANFROST_JD_REQ_FS | PANFROST_JD_REQ_END_NO_FLUSH;
+	panfrost_job_record_submit(&pfdev, &j1);
+	cfg = panfrost_job_select_flush_cfg(&pfdev, &j1);
+	assert(cfg == (JS_CONFIG_START_FLUSH_CLEAN_INVALIDATE | JS_CONFIG_END_FLUSH_CLEAN));
+	assert((cfg & JS_CONFIG_END_FLUSH_CLEAN_INVALIDATE) != JS_CONFIG_END_FLUSH_NO_ACTION);
+	assert(j1.inv_capture_seq == 1);
+	panfrost_job_complete_flush(&pfdev, &j1);
+	assert(js.clean_inv_done_upto == 1);
+
+	init_gpu(&pfdev, &js, BIT_ULL(HW_FEATURE_CLEAN_ONLY_SAFE));
+	init_job(&j1, &pfdev, &d1, 0xb300);
+	init_job(&j2, &pfdev, &d2, 0xb400);
+	j1.requirements = PANFROST_JD_REQ_END_NO_FLUSH;
+	panfrost_job_record_submit(&pfdev, &j1);
+	cfg = panfrost_job_select_flush_cfg(&pfdev, &j1);
+	assert(cfg == (JS_CONFIG_START_FLUSH_CLEAN_INVALIDATE | JS_CONFIG_END_FLUSH_CLEAN));
+	panfrost_job_complete_flush(&pfdev, &j1);
+	assert(js.clean_inv_done_upto == 1);
+	panfrost_job_record_submit(&pfdev, &j2);
+	j2.requirements = PANFROST_JD_REQ_END_NO_FLUSH | PANFROST_JD_REQ_START_NO_INV;
+	cfg = panfrost_job_select_flush_cfg(&pfdev, &j2);
+	assert(cfg == (JS_CONFIG_START_FLUSH_CLEAN_INVALIDATE | JS_CONFIG_END_FLUSH_CLEAN));
+	assert(j2.inv_capture_seq == 2);
+
+	init_gpu(&pfdev, &js, g57_feats);
+	init_job(&j1, &pfdev, &d1, 0xc000);
+	init_job(&j2, &pfdev, &d2, 0xc100);
+	panfrost_job_record_submit(&pfdev, &j1);
+	cfg = panfrost_job_select_flush_cfg(&pfdev, &j1);
+	assert(cfg == (JS_CONFIG_START_FLUSH_CLEAN_INVALIDATE | JS_CONFIG_END_FLUSH_CLEAN));
+	panfrost_job_complete_flush(&pfdev, &j1);
+	assert(js.clean_inv_done_upto == 1);
+	panfrost_job_record_submit(&pfdev, &j2);
+	assert(j2.submit_seq == 2);
+	cfg = panfrost_job_select_flush_cfg(&pfdev, &j2);
+	assert(cfg == (JS_CONFIG_START_FLUSH_CLEAN_INVALIDATE | JS_CONFIG_END_FLUSH_CLEAN));
+	assert(j2.inv_capture_seq == 2);
+
+	init_gpu(&pfdev, &js, g57_feats);
+	init_job(&j1, &pfdev, &d1, 0xc200);
+	init_job(&j2, &pfdev, &d2, 0xc300);
+	panfrost_job_record_submit(&pfdev, &j1);
+	cfg = panfrost_job_select_flush_cfg(&pfdev, &j1);
+	panfrost_job_complete_flush(&pfdev, &j1);
+	assert(js.clean_inv_done_upto == 1);
+	panfrost_job_record_submit(&pfdev, &j2);
+	j2.requirements = PANFROST_JD_REQ_START_NO_INV;
+	cfg = panfrost_job_select_flush_cfg(&pfdev, &j2);
+	assert(cfg == (JS_CONFIG_START_FLUSH_INV_SHADER_OTHER | JS_CONFIG_END_FLUSH_CLEAN));
+	assert(j2.inv_capture_seq == 0);
+	assert(js.clean_inv_done_upto == 1);
+
+	init_gpu(&pfdev, &js, BIT_ULL(HW_FEATURE_CLEAN_ONLY_SAFE));
+	init_job(&j1, &pfdev, &d1, 0xc400);
+	init_job(&j2, &pfdev, &d2, 0xc500);
+	panfrost_job_record_submit(&pfdev, &j1);
+	cfg = panfrost_job_select_flush_cfg(&pfdev, &j1);
+	panfrost_job_complete_flush(&pfdev, &j1);
+	panfrost_job_record_submit(&pfdev, &j2);
+	j2.requirements = PANFROST_JD_REQ_START_NO_INV;
+	cfg = panfrost_job_select_flush_cfg(&pfdev, &j2);
+	assert(cfg == (JS_CONFIG_START_FLUSH_CLEAN_INVALIDATE | JS_CONFIG_END_FLUSH_CLEAN));
+	assert(j2.inv_capture_seq == 2);
+
+	init_gpu(&pfdev, &js, g57_feats);
+	init_job(&j1, &pfdev, &d1, 0xd000);
+	init_job(&j2, &pfdev, &d2, 0xd100);
+	panfrost_job_record_submit(&pfdev, &j1);
+	cfg = panfrost_job_select_flush_cfg(&pfdev, &j1);
+	assert(cfg == (JS_CONFIG_START_FLUSH_CLEAN_INVALIDATE | JS_CONFIG_END_FLUSH_CLEAN));
+	assert(j1.inv_capture_seq == 1);
+	assert(!js.need_l2_inv);
+	d1.error = -ETIMEDOUT;
+	panfrost_job_complete_flush(&pfdev, &j1);
+	assert(js.need_l2_inv);
+	assert(js.clean_inv_done_upto == 0);
+	panfrost_job_record_submit(&pfdev, &j2);
+	j2.requirements = PANFROST_JD_REQ_START_NO_INV | PANFROST_JD_REQ_END_NO_FLUSH;
+	cfg = panfrost_job_select_flush_cfg(&pfdev, &j2);
+	assert(cfg == (JS_CONFIG_START_FLUSH_CLEAN_INVALIDATE | JS_CONFIG_END_FLUSH_NO_ACTION));
+	assert(j2.inv_capture_seq == 2);
+	assert(!js.need_l2_inv);
+
+	init_gpu(&pfdev, &js, g57_feats);
+	init_job(&j1, &pfdev, &d1, 0xd200);
+	panfrost_job_record_submit(&pfdev, &j1);
+	cfg = panfrost_job_select_flush_cfg(&pfdev, &j1);
+	assert(!js.need_l2_inv);
+	j1.jc = 0;
+	d1.error = -ECANCELED;
+	panfrost_job_complete_flush(&pfdev, &j1);
+	assert(js.need_l2_inv);
+	assert(js.clean_inv_done_upto == 0);
+
+	init_gpu(&pfdev, &js, g57_feats);
+	init_job(&j1, &pfdev, &d1, 0xe000);
+	init_job(&j2, &pfdev, &d2, 0xe100);
+	panfrost_job_record_submit(&pfdev, &j1);
+	cfg = panfrost_job_select_flush_cfg(&pfdev, &j1);
+	panfrost_job_complete_flush(&pfdev, &j1);
+	assert(js.clean_inv_done_upto == 1);
+	assert(!js.need_l2_inv);
+	panfrost_job_force_l2_inv(&pfdev);
+	assert(js.need_l2_inv);
+	assert(js.clean_inv_done_upto == 0);
+	assert(!js.job_lock.locked);
+	panfrost_job_record_submit(&pfdev, &j2);
+	j2.requirements = PANFROST_JD_REQ_START_NO_INV;
+	cfg = panfrost_job_select_flush_cfg(&pfdev, &j2);
+	assert(cfg == (JS_CONFIG_START_FLUSH_CLEAN_INVALIDATE | JS_CONFIG_END_FLUSH_CLEAN));
+	assert(j2.inv_capture_seq == 2);
+	assert(!js.need_l2_inv);
+
+	{
+		struct panfrost_device bare;
+
+		memset(&bare, 0, sizeof(bare));
+		panfrost_job_force_l2_inv(&bare);
+		assert(bare.js == NULL);
 	}
 
 	return 0;

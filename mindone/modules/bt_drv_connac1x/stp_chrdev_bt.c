@@ -772,6 +772,7 @@ long BT_unlocked_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 			retval = -EFAULT;
 		else {
 			uint32_t* pint32 = (uint32_t*)&host_dbg_buff[0];
+			host_dbg_buff[sizeof(host_dbg_buff) - 1] = '\0';
 			BT_LOG_PRT_INFO("id[%x], value[0x%08x], desc[%s]", pint32[0], pint32[1], &host_dbg_buff[8]);
 			bthost_debug_save(pint32[0], pint32[1], (char*)&host_dbg_buff[8]);
 		}

@@ -331,7 +331,6 @@ REQUIRED = (
     (PLANE, "mtk_plane_afbc_format_supported", (
         "case DRM_FORMAT_ABGR8888:",
         "case DRM_FORMAT_XBGR8888:",
-        "case DRM_FORMAT_BGR888:",
         "case DRM_FORMAT_ABGR2101010:",
         "return false;")),
     (PLANE, "mtk_plane_format_mod_supported", (
@@ -344,10 +343,18 @@ REQUIRED = (
     (PLANE, "mtk_plane_reset", (
         "__drm_atomic_helper_plane_reset(plane, &state->base);",)),
     (PLANE, "mtk_plane_duplicate_state", (
+        "memcpy(state->prop_val, old_state->prop_val, sizeof(state->prop_val));",
+        "state->pending = old_state->pending;",
         "if (old_state->base.crtc &&",
         "mtk_crtc_is_standard_kms(old_state->base.crtc))",
         "memset(&state->comp_state, 0, sizeof(state->comp_state));",
         "state->comp_state = old_state->comp_state;")),
+    (PLANE, "mtk_plane_modifier_is_afbc", (
+        "if (modifier == DRM_FORMAT_MOD_LINEAR ||",
+        "modifier == DRM_FORMAT_MOD_INVALID)",
+        "return false;",
+        "return fourcc_mod_is_vendor(modifier, ARM) &&",
+        "((modifier >> 52) & 0xfULL) == DRM_FORMAT_MOD_ARM_TYPE_AFBC;")),
     (PLANE, "mtk_plane_opaque_format", (
         "case DRM_FORMAT_ARGB8888:", "return DRM_FORMAT_XRGB8888;",
         "case DRM_FORMAT_ABGR8888:", "return DRM_FORMAT_XBGR8888;",
@@ -367,12 +374,18 @@ REQUIRED = (
         "standard_kms = mtk_crtc_is_standard_kms(crtc);",
         "if (!(state->pending.mml_mode == MML_MODE_RACING && mtk_crtc->is_mml)) {\n\t\tmtk_plane_apply_standard_blending(plane->state, state);",
         "state->pending.addr += fb->offsets[0];",
+        "if (standard_kms || fb->modifier == MTK_AFBC_32X8_MOD) {",
         "state->pending.prop_val[PLANE_PROP_COMPRESS] = 1;",
         "ALIGN(fb->height, 16);",
         "state->pending.prop_val[PLANE_PROP_COMPRESS] = 0;",
         "state->pending.prop_val[PLANE_PROP_VPITCH] = 0;",
         "mtk_plane_std_dataspace(plane->state->color_encoding,")),
     (PLANE, "mtk_plane_atomic_check", (
+        "if (mtk_plane_modifier_is_afbc(fb->modifier)) {",
+        "unsigned int bpp = mtk_drm_format_plane_cpp(fb->format->format, 0);",
+        "if (!bpp || !fb->pitches[0] ||\n\t\t    (fb->pitches[0] % (32U * bpp)) != 0U) {",
+        "plane->base.id, fb->pitches[0], 32U * bpp,",
+        "return -EINVAL;",
         "if (mtk_crtc_state_is_standard_kms(new_state->crtc, crtc_state)) {",
         "if (to_crtc_plane_index(plane->index) >=\n\t\t    PRIMARY_OVL_PHY_LAYER_NR) {",
         "DDPDBG(\"plane %u: index %u exceeds %ld hardware OVL layers in standard KMS mode\\n\",",
@@ -436,6 +449,21 @@ REQUIRED = (
         "lx_src_size = (src_h_align << 16) | src_w_align;",
         "REG_FLD_VAL(OVL_L_CLIP_FLD_TOP,",
         "REG_FLD_VAL(OVL_L_CLIP_FLD_BOTTOM,")),
+    (OVL, "mtk_disp_ovl_set_irq_affinity", (
+        "static const unsigned int cpus[] = { 4, 3, 1 };",
+        "cpus_read_lock();",
+        "if (cpu < nr_cpu_ids && cpu_online(cpu) &&",
+        "irq_set_affinity(irq, cpumask_of(cpu)) == 0)",
+        "cpus_read_unlock();")),
+    (OVL, "mtk_disp_ovl_resume", (
+        "if (priv && priv->irq_pinned)",
+        "mtk_disp_ovl_set_irq_affinity(priv->irq);")),
+    (OVL, "mtk_disp_ovl_probe", (
+        "priv->irq = irq;",
+        "priv->irq_pinned = comp_id == DDP_COMPONENT_OVL0 ||",
+        "comp_id == DDP_COMPONENT_OVL0_2L;",
+        "if (priv->irq_pinned)",
+        "mtk_disp_ovl_set_irq_affinity(priv->irq);")),
     (RDMA, "mtk_disp_rdma_set_irq_affinity", (
         "static const unsigned int cpus[] = { 4, 3, 1 };",
         "cpus_read_lock();",
@@ -1052,6 +1080,9 @@ SINGLE = (
     (CRTC, "mtk_drm_crtc_atomic_flush", "pending_needs_vblank = true", 1),
     (PLANE, "mtk_plane_atomic_update", "mtk_crtc_is_standard_kms", 1),
     (PLANE, "mtk_plane_afbc_format_supported", "DRM_FORMAT_ARGB8888", 0),
+    (PLANE, "mtk_plane_afbc_format_supported", "DRM_FORMAT_BGR888", 0),
+    (PLANE, "mtk_plane_atomic_update", "PLANE_PROP_COMPRESS", 2),
+    (PLANE, "mtk_plane_atomic_update", "PLANE_PROP_VPITCH", 2),
     (CRTC, "mtk_drm_crtc_create", "drm_crtc_enable_color_mgmt(&mtk_crtc->base, 0, true, 0)", 1),
     (DSI, "mtk_dsi_vdo_timing_change", "cmdq_pkt_destroy(handle);", 2),
     (OVL, "compr_l_config_AFBC_V1_2", "lx_2nd_subbuf = 1", 0),
@@ -1395,6 +1426,12 @@ MUTATIONS = (
     ("afbc-allow-non-ytr-argb8888", PLANE,
      "	case DRM_FORMAT_ABGR2101010:\n		return true;\n",
      "	case DRM_FORMAT_ABGR2101010:\n	case DRM_FORMAT_ARGB8888:\n		return true;\n"),
+    ("afbc-allow-untested-bgr888", PLANE,
+     "	case DRM_FORMAT_ABGR2101010:\n		return true;\n",
+     "	case DRM_FORMAT_BGR888:\n	case DRM_FORMAT_ABGR2101010:\n		return true;\n"),
+    ("compress-stale-across-kms-transition", PLANE,
+     "	if (standard_kms || fb->modifier == MTK_AFBC_32X8_MOD) {\n",
+     "	if (standard_kms) {\n"),
     ("plane-accept-unimplemented-yvyu", PLANE,
      "	if (format == DRM_FORMAT_YVYU || format == DRM_FORMAT_VYUY)\n		return false;\n",
      ""),
@@ -2039,6 +2076,8 @@ def check_invariants(sources):
             if snippet not in body:
                 raise ValueError(f"{name}:{target} changed the proprietary-HWC path: {snippet.strip()}")
     for name, pm_decl, pm_wire in (
+        (OVL, "DEFINE_SIMPLE_DEV_PM_OPS(mtk_disp_ovl_pm_ops, NULL,",
+         ".pm = pm_sleep_ptr(&mtk_disp_ovl_pm_ops),"),
         (RDMA, "DEFINE_SIMPLE_DEV_PM_OPS(mtk_disp_rdma_pm_ops, NULL,",
          ".pm = pm_sleep_ptr(&mtk_disp_rdma_pm_ops),"),
         (DDP, "DEFINE_SIMPLE_DEV_PM_OPS(mtk_ddp_pm_ops, NULL, mtk_ddp_resume);",

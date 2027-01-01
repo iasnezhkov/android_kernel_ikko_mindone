@@ -8,6 +8,8 @@
 
 #include <linux/atomic.h>
 #include <linux/bitfield.h>
+#include <linux/cpu.h>
+#include <linux/cpumask.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/interrupt.h>
@@ -897,7 +899,28 @@ int panfrost_mmu_init(struct panfrost_device *pfdev)
 		return err;
 	}
 
+	panfrost_mmu_set_irq_affinity(pfdev);
+
 	return 0;
+}
+
+void panfrost_mmu_set_irq_affinity(struct panfrost_device *pfdev)
+{
+	static const unsigned int cpus[] = { 6, 7, 5 };
+	unsigned int i;
+
+	if (pfdev->mmu_irq <= 0)
+		return;
+
+	cpus_read_lock();
+	for (i = 0; i < ARRAY_SIZE(cpus); i++) {
+		unsigned int cpu = cpus[i];
+
+		if (cpu < nr_cpu_ids && cpu_online(cpu) &&
+		    irq_set_affinity(pfdev->mmu_irq, cpumask_of(cpu)) == 0)
+			break;
+	}
+	cpus_read_unlock();
 }
 
 void panfrost_mmu_fini(struct panfrost_device *pfdev)

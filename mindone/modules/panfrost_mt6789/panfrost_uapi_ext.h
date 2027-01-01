@@ -6,6 +6,7 @@
 #ifndef __PANFROST_UAPI_EXT_H__
 #define __PANFROST_UAPI_EXT_H__
 
+#include <linux/build_bug.h>
 #include <drm/panfrost_drm.h>
 
 #ifndef PANFROST_BO_WB_MMAP
@@ -52,10 +53,25 @@ enum drm_panfrost_gpu_coherency {
 	(DRM_PANFROST_PARAM_SYSTEM_TIMESTAMP_FREQUENCY + 3)
 
 #define PANFROST_SUBMIT_CAP_RW_SPLIT		(1ULL << 0)
+#define PANFROST_SUBMIT_CAP_L2_HINT		(1ULL << 1)
 
 #ifndef PANFROST_JD_REQ_RW_SPLIT
 #define PANFROST_JD_REQ_RW_SPLIT		(1 << 2)
 #endif
+
+#ifndef PANFROST_JD_REQ_END_NO_FLUSH
+#define PANFROST_JD_REQ_END_NO_FLUSH		(1 << 3)
+#endif
+
+#ifndef PANFROST_JD_REQ_START_NO_INV
+#define PANFROST_JD_REQ_START_NO_INV		(1 << 4)
+#endif
+
+static_assert(PANFROST_JD_REQ_RW_SPLIT == (1 << 2));
+static_assert(PANFROST_JD_REQ_END_NO_FLUSH == (1 << 3));
+static_assert(PANFROST_JD_REQ_START_NO_INV == (1 << 4));
+static_assert(PANFROST_SUBMIT_CAP_RW_SPLIT == (1ULL << 0));
+static_assert(PANFROST_SUBMIT_CAP_L2_HINT == (1ULL << 1));
 
 #ifndef PANFROST_BO_SYNC_CPU_CACHE_FLUSH
 #define PANFROST_BO_SYNC_CPU_CACHE_FLUSH			0

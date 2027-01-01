@@ -45,7 +45,7 @@ def validate(blob, merged):
     for name in ("gpu1", "gpu2"):
         trips = [("trip-point@0", "passive", 85000, 5000, ("gpufreq",))]
         schema[name] = (0, 250, trips + ([hot] if merged and name == "gpu1" else []))
-    schema["ap_ntc"] = (1000, 1000, [
+    schema["ap_ntc"] = (5000, 1000, [
         ("hot", "hot", 46000, 1000, ()),
         ("trip-point@1", "passive", 48000, 1000, ()),
         ("trip-point@2", "passive", 53000, 1000, ("cpu0", "cpu6", "gpufreq"))])

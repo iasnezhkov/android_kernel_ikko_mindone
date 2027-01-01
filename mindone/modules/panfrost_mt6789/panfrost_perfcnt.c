@@ -120,6 +120,7 @@ static int panfrost_perfcnt_enable_locked(struct panfrost_device *pfdev,
 		  GPU_IRQ_PERFCNT_SAMPLE_COMPLETED);
 	gpu_write(pfdev, GPU_CMD, GPU_CMD_PERFCNT_CLEAR);
 	gpu_write(pfdev, GPU_CMD, GPU_CMD_CLEAN_INV_CACHES);
+	panfrost_job_force_l2_inv(pfdev);
 	ret = wait_for_completion_timeout(&pfdev->perfcnt->dump_comp,
 					  msecs_to_jiffies(1000));
 	if (!ret) {

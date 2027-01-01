@@ -116,6 +116,7 @@ struct tee_context {
 	char name[TEE_MAX_CLIENT_NAME];
 	int tgid;
 	int usr_client;
+	int is_supp;
 	struct list_head entry;
 	struct list_head list_sess;
 	struct list_head list_shm;

@@ -47,6 +47,16 @@ static const uint64_t mtk_plane_modifiers_afbc[] = {
 	DRM_FORMAT_MOD_INVALID,
 };
 
+static bool mtk_plane_modifier_is_afbc(uint64_t modifier)
+{
+	if (modifier == DRM_FORMAT_MOD_LINEAR ||
+	    modifier == DRM_FORMAT_MOD_INVALID)
+		return false;
+
+	return fourcc_mod_is_vendor(modifier, ARM) &&
+	       ((modifier >> 52) & 0xfULL) == DRM_FORMAT_MOD_ARM_TYPE_AFBC;
+}
+
 static uint32_t mtk_plane_opaque_format(uint32_t format);
 
 static bool mtk_plane_is_yuv(uint32_t format)
@@ -67,7 +77,6 @@ static bool mtk_plane_afbc_format_supported(uint32_t format)
 	switch (format) {
 	case DRM_FORMAT_ABGR8888:
 	case DRM_FORMAT_XBGR8888:
-	case DRM_FORMAT_BGR888:
 	case DRM_FORMAT_ABGR2101010:
 		return true;
 	default:
@@ -311,10 +320,7 @@ mtk_plane_duplicate_state(struct drm_plane *plane)
 			__func__, __LINE__,
 			state->base.plane, plane);
 
-	state->prop_val[PLANE_PROP_ALPHA_CON] =
-		old_state->prop_val[PLANE_PROP_ALPHA_CON];
-	state->prop_val[PLANE_PROP_PLANE_ALPHA] =
-		old_state->prop_val[PLANE_PROP_PLANE_ALPHA];
+	memcpy(state->prop_val, old_state->prop_val, sizeof(state->prop_val));
 	state->pending = old_state->pending;
 	if (old_state->base.crtc &&
 	    mtk_crtc_is_standard_kms(old_state->base.crtc))
@@ -452,6 +458,18 @@ static int mtk_plane_atomic_check(struct drm_plane *plane,
 	if (!mtk_fb_get_gem_obj(fb) && fb->format->format != DRM_FORMAT_C8) {
 		DRM_DEBUG_KMS("buffer is null\n");
 		return -EFAULT;
+	}
+
+	if (mtk_plane_modifier_is_afbc(fb->modifier)) {
+		unsigned int bpp = mtk_drm_format_plane_cpp(fb->format->format, 0);
+
+		if (!bpp || !fb->pitches[0] ||
+		    (fb->pitches[0] % (32U * bpp)) != 0U) {
+			DDPPR_ERR("plane %u: AFBC pitch %u is not a multiple of %u for %p4cc\n",
+				  plane->base.id, fb->pitches[0], 32U * bpp,
+				  &fb->format->format);
+			return -EINVAL;
+		}
 	}
 
 	if (!new_state->crtc) {
@@ -795,6 +813,9 @@ static void mtk_plane_atomic_update(struct drm_plane *plane,
 	if (standard_kms) {
 		if (fb->modifier != MTK_AFBC_32X8_MOD && state->pending.addr)
 			state->pending.addr += fb->offsets[0];
+	}
+
+	if (standard_kms || fb->modifier == MTK_AFBC_32X8_MOD) {
 		if (fb->modifier == MTK_AFBC_32X8_MOD) {
 			state->pending.prop_val[PLANE_PROP_COMPRESS] = 1;
 			state->pending.prop_val[PLANE_PROP_VPITCH] =
@@ -803,6 +824,9 @@ static void mtk_plane_atomic_update(struct drm_plane *plane,
 			state->pending.prop_val[PLANE_PROP_COMPRESS] = 0;
 			state->pending.prop_val[PLANE_PROP_VPITCH] = 0;
 		}
+	}
+
+	if (standard_kms) {
 		if (mtk_plane_is_yuv(fb->format->format))
 			state->pending.prop_val[PLANE_PROP_DATASPACE] =
 				mtk_plane_std_dataspace(plane->state->color_encoding,

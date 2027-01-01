@@ -13,6 +13,7 @@ typedef uint32_t u32;
 
 #define BIT(n) (1U << (n))
 #define IS_ENABLED(x) 0
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define __iomem
 #define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
 #define READ_ONCE(x) (*(volatile typeof(x) *)&(x))
@@ -237,3 +238,34 @@ static void usb_phy_context_restore(void) {}
 static void mt_usb_clock_prepare(void) {}
 static void mt_usb_clock_unprepare(void) {}
 static bool usb_pre_clock(bool enable) { (void)enable; return 0; }
+
+struct cpumask { unsigned int cpu; };
+
+static unsigned int nr_cpu_ids = 8;
+static unsigned long fake_cpu_online_mask = 0xffUL;
+static int cpus_read_depth;
+static int affinity_irq = -1;
+static unsigned int affinity_cpu = ~0U;
+static unsigned int affinity_calls;
+
+static void cpus_read_lock(void) { cpus_read_depth++; }
+static void cpus_read_unlock(void) { assert(cpus_read_depth > 0); cpus_read_depth--; }
+static bool cpu_online(unsigned int cpu) { return cpu < 64U && (fake_cpu_online_mask >> cpu) & 1UL; }
+
+static const struct cpumask *cpumask_of(unsigned int cpu)
+{
+	static struct cpumask masks[64];
+
+	assert(cpu < 64U);
+	masks[cpu].cpu = cpu;
+	return &masks[cpu];
+}
+
+static int irq_set_affinity(int irq, const struct cpumask *mask)
+{
+	assert(cpus_read_depth > 0);
+	affinity_calls++;
+	affinity_irq = irq;
+	affinity_cpu = mask->cpu;
+	return 0;
+}

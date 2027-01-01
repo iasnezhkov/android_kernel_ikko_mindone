@@ -19,6 +19,7 @@ CASES = (
     'fail-open-module-param-off',
     'bus-notify-scope',
     'asymmetric-role-flip-noirq',
+    'resume-restores-irq-affinity',
 )
 FLAGS = ['cc', '-std=gnu11', '-g', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function', '-Wno-unused-parameter',
          '-Wno-unused-variable', '-Wno-unused-but-set-variable', '-Wno-sign-compare', '-Wno-missing-field-initializers',
@@ -32,8 +33,11 @@ def fail(message):
 def extract_unit(core):
     start = core.index('#define MT6789_SPM_WAKEUP_STA')
     end = core.index('static int musb_suspend(struct device *dev)')
+    affinity_start = core.index('static void musb_set_irq_affinity(int irq)')
+    affinity_end = core.index('\n}\n', affinity_start) + len('\n}\n')
     return '\n'.join([
         '#include "stubs.h"',
+        core[affinity_start:affinity_end],
         core[start:end],
         '#include "cases.c"',
     ]) + '\n'

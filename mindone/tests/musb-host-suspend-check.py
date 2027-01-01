@@ -78,6 +78,31 @@ def main():
     host = (tree / HOST).read_text()
     if '.suspend = musb_suspend,' not in core:
         fail('musb_dev_pm_ops missing .suspend = musb_suspend')
+    if '.resume = musb_resume,' not in core:
+        fail('musb_dev_pm_ops missing .resume = musb_resume, so the MUSB IRQ loses its CPU 3 '
+             'affinity across every system resume')
+    if '#include <linux/cpu.h>' not in core:
+        fail('musb_core.c missing <linux/cpu.h> for cpus_read_lock')
+    affinity = core[core.index('static void musb_set_irq_affinity(int irq)'):
+                    core.index('#if IS_ENABLED(CONFIG_OF)\nint musb_init_controller(')]
+    position = -1
+    for token in ('static const unsigned int cpus[] = { 3, 2, 1 };',
+                  'if (irq <= 0)', 'cpus_read_lock();',
+                  'if (cpu < nr_cpu_ids && cpu_online(cpu) &&',
+                  'irq_set_affinity(irq, cpumask_of(cpu)) == 0)',
+                  'break;', 'cpus_read_unlock();'):
+        found = affinity.find(token, position + 1)
+        if found < 0:
+            fail(f'musb_set_irq_affinity missing or out of order: {token}')
+        position = found
+    if 'musb_set_irq_affinity(musb->nIrq);' not in core:
+        fail('musb_init_controller no longer pins the MUSB IRQ off CPU 0')
+    if 'irq_set_affinity(musb->nIrq, cpumask_of(4))' in core:
+        fail('musb_core.c still hard-pins the MUSB IRQ to CPU 4 without cpus_read_lock or a fallback')
+    resume_body = core[core.index('static int musb_resume(struct device *dev)'):
+                       core.index('static int musb_suspend(struct device *dev)')]
+    if 'musb_set_irq_affinity(musb->nIrq);' not in resume_body:
+        fail('musb_resume does not restore the MUSB IRQ affinity')
     exit_fn = core[core.index('static int mt_usb_exit(struct musb *musb)'):core.index('static void mt_usb_enable_clk')]
     if 'cancel_delayed_work_sync(&idle_work);' not in exit_fn:
         fail('mt_usb_exit missing cancel_delayed_work_sync(&idle_work)')

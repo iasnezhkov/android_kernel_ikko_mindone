@@ -2073,7 +2073,7 @@ static int cmdq_suspend(struct device *dev)
 
 static void cmdq_set_irq_affinity(u32 irq)
 {
-	static const unsigned int cpus[] = { 4, 3, 1 };
+	static const unsigned int cpus[] = { 5, 4, 1 };
 	unsigned int i;
 
 	if (!irq)

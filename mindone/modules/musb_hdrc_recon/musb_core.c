@@ -7,7 +7,9 @@
 #include <mindone/compat-timer.h>
 
 #include <linux/delay.h>
+#include <linux/cpu.h>
 #include <linux/cpumask.h>
+#include <linux/interrupt.h>
 #include <linux/kernel.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
@@ -2440,6 +2442,25 @@ void musb_isoc_qos_sync(struct musb *musb)
  * @ctrl: virtual address of controller registers,
  *	not yet corrected for platform-specific offsets
  */
+static void musb_set_irq_affinity(int irq)
+{
+	static const unsigned int cpus[] = { 3, 2, 1 };
+	unsigned int i;
+
+	if (irq <= 0)
+		return;
+
+	cpus_read_lock();
+	for (i = 0; i < ARRAY_SIZE(cpus); i++) {
+		unsigned int cpu = cpus[i];
+
+		if (cpu < nr_cpu_ids && cpu_online(cpu) &&
+		    irq_set_affinity(irq, cpumask_of(cpu)) == 0)
+			break;
+	}
+	cpus_read_unlock();
+}
+
 #if IS_ENABLED(CONFIG_OF)
 int musb_init_controller(struct device *dev, int nIrq,
 				void __iomem *ctrl, void __iomem *ctrlp)
@@ -2588,8 +2609,7 @@ int musb_init_controller(struct device *dev, int nIrq, void __iomem *ctrl)
 		status = -ENODEV;
 		goto fail3;
 	}
-	if (cpu_online(4))
-		irq_set_affinity(musb->nIrq, cpumask_of(4));
+	musb_set_irq_affinity(musb->nIrq);
 #ifdef NEVER
 	musb->nIrq = nIrq;
 	/* FIXME this handles wakeup irqs wrong */
@@ -3351,6 +3371,15 @@ static int musb_resume_noirq(struct device *dev)
 	return 0;
 }
 
+static int musb_resume(struct device *dev)
+{
+	struct musb *musb = dev_to_musb(dev);
+
+	if (musb)
+		musb_set_irq_affinity(musb->nIrq);
+	return 0;
+}
+
 static int musb_suspend(struct device *dev)
 {
 	struct musb *musb = dev_to_musb(dev);
@@ -3365,6 +3394,7 @@ const struct dev_pm_ops musb_dev_pm_ops = {
 	.suspend = musb_suspend,
 	.suspend_noirq = musb_suspend_noirq,
 	.resume_noirq = musb_resume_noirq,
+	.resume = musb_resume,
 };
 EXPORT_SYMBOL(musb_dev_pm_ops);
 

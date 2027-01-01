@@ -77,7 +77,7 @@ MUTANTS = (
       '\t\t\t\thot {\n\t\t\t\t\ttemperature = <46000>;\n\t\t\t\t\thysteresis = <1000>;\n'
       '\t\t\t\t\ttype = "passive";')),
     ('ipa-zone-stops-polling', 'base',
-     ('ap_ntc: ap_ntc {\n\t\t\tpolling-delay = <1000>;', 'ap_ntc: ap_ntc {\n\t\t\tpolling-delay = <0>;')),
+     ('ap_ntc: ap_ntc {\n\t\t\tpolling-delay = <5000>;', 'ap_ntc: ap_ntc {\n\t\t\tpolling-delay = <0>;')),
     ('gpu-actor-loses-state2power', 'gpufreq',
      ('\t.state2power = __gpufreq_cooling_state2power,\n', '')),
 )

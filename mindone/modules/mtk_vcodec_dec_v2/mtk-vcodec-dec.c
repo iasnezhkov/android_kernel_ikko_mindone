@@ -390,14 +390,16 @@ static struct mtk_video_fmt *mtk_find_fmt_by_pixel(unsigned int pixelformat)
 	struct mtk_video_fmt *fmt;
 	unsigned int k;
 
-	for (k = 0; k < NUM_FORMATS; k++) {
-		fmt = &mtk_vdec_formats[k];
-		if (fmt->fourcc == pixelformat)
-			return fmt;
+	if (pixelformat != 0) {
+		for (k = 0; k < NUM_FORMATS && mtk_vdec_formats[k].fourcc != 0; k++) {
+			fmt = &mtk_vdec_formats[k];
+			if (fmt->fourcc == pixelformat)
+				return fmt;
+		}
 	}
 	mtk_v4l2_err("Error!! Cannot find fourcc: %d use default", pixelformat);
 
-	return &mtk_vdec_formats[default_out_fmt_idx];
+	return &mtk_vdec_formats[default_cap_fmt_idx];
 }
 
 static struct mtk_q_data *mtk_vdec_get_q_data(struct mtk_vcodec_ctx *ctx,
@@ -826,7 +828,7 @@ static void mtk_vdec_reset_decoder(struct mtk_vcodec_ctx *ctx, bool is_drain,
 	ctx->is_flushing = false;
 }
 
-static void mtk_vdec_pic_info_update(struct mtk_vcodec_ctx *ctx)
+static int mtk_vdec_pic_info_update(struct mtk_vcodec_ctx *ctx)
 {
 	unsigned int dpbsize = 0;
 	int ret;
@@ -837,7 +839,7 @@ static void mtk_vdec_pic_info_update(struct mtk_vcodec_ctx *ctx)
 						  &ctx->last_decoded_picinfo)) {
 		mtk_v4l2_err("[%d]Error!! Cannot get param : GET_PARAM_PICTURE_INFO ERR",
 					 ctx->id);
-		return;
+		return -EINVAL;
 	}
 
 	if (ctx->last_decoded_picinfo.pic_w == 0 ||
@@ -845,13 +847,14 @@ static void mtk_vdec_pic_info_update(struct mtk_vcodec_ctx *ctx)
 		ctx->last_decoded_picinfo.buf_w == 0 ||
 		ctx->last_decoded_picinfo.buf_h == 0) {
 		mtk_v4l2_err("Cannot get correct pic info");
-		return;
+		return -EINVAL;
 	}
 
 	ret = vdec_if_get_param(ctx, GET_PARAM_DPB_SIZE, &dpbsize);
 	if (dpbsize == 0)
 		mtk_v4l2_err("Incorrect dpb size, ret=%d", ret);
-	ctx->last_dpb_size = dpbsize;
+	if (dpbsize)
+		ctx->last_dpb_size = dpbsize;
 
 	ret = vdec_if_get_param(ctx, GET_PARAM_COLOR_DESC, &color_desc);
 	if (ret == 0) {
@@ -869,6 +872,8 @@ static void mtk_vdec_pic_info_update(struct mtk_vcodec_ctx *ctx)
 				   ctx->last_decoded_picinfo.buf_w,
 				   ctx->last_decoded_picinfo.buf_h,
 				   ctx->is_hdr, ctx->last_is_hdr);
+
+	return 0;
 }
 
 int mtk_vdec_put_fb(struct mtk_vcodec_ctx *ctx, enum mtk_put_buffer_type type, bool no_need_put)
@@ -1202,9 +1207,12 @@ static void mtk_vdec_worker(struct work_struct *work)
 			mtk_v4l2_debug(0, "RV30/RV40 RPR res_chg:%d\n",
 				res_chg);
 			mtk_vdec_queue_res_chg_event(ctx);
+		} else if (mtk_vdec_pic_info_update(ctx)) {
+			mtk_v4l2_err("[%d] pic info update failed, abort instead of SOURCE_CHANGE",
+				 ctx->id);
+			ctx->state = MTK_STATE_ABORT;
+			mtk_vdec_queue_error_event(ctx);
 		} else {
-			mtk_vdec_pic_info_update(ctx);
-
 			mtk_vdec_reset_decoder(ctx, 1, NULL);
 			if (ctx->input_driven != NON_INPUT_DRIVEN)
 				*(ctx->ipi_blocked) = true;
@@ -2086,7 +2094,7 @@ static int vidioc_enum_fmt(struct mtk_vcodec_ctx *ctx, struct v4l2_fmtdesc *f,
 	f->flags = 0;
 	memset(f->reserved, 0, sizeof(f->reserved));
 
-	if (mtk_vdec_formats[i].type != MTK_FMT_DEC)
+	if (mtk_vdec_formats[i].type == MTK_FMT_DEC)
 		f->flags |= V4L2_FMT_FLAG_COMPRESSED;
 
 	v4l_fill_mtk_fmtdesc(f);
@@ -2140,20 +2148,24 @@ static int vidioc_vdec_g_fmt(struct file *file, void *priv,
 
 	if ((f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) &&
 		(ctx->state >= MTK_STATE_HEADER)) {
+		const struct vdec_pic_info *pic =
+			ctx->picinfo.fourcc ? &ctx->picinfo : &ctx->last_decoded_picinfo;
+		struct mtk_video_fmt *fmt;
 
-		for (i = 0; i < q_data->fmt->num_planes; i++) {
-			q_data->sizeimage[i] = ctx->picinfo.fb_sz[i];
-			q_data->bytesperline[i] =
-				ctx->last_decoded_picinfo.buf_w;
-		}
-		q_data->coded_width = ctx->picinfo.buf_w;
-		q_data->coded_height = ctx->picinfo.buf_h;
-		fourcc = ctx->picinfo.fourcc;
-		q_data->fmt = mtk_find_fmt_by_pixel(fourcc);
-		if (!q_data->fmt || !q_data->fmt->num_planes ||
-		    q_data->fmt->num_planes > ARRAY_SIZE(q_data->sizeimage) ||
-		    q_data->fmt->num_planes > ARRAY_SIZE(q_data->bytesperline))
+		fourcc = pic->fourcc;
+		fmt = mtk_find_fmt_by_pixel(fourcc);
+		if (!fmt || !fmt->num_planes ||
+		    fmt->num_planes > ARRAY_SIZE(q_data->sizeimage) ||
+		    fmt->num_planes > ARRAY_SIZE(q_data->bytesperline))
 			return -EINVAL;
+
+		q_data->fmt = fmt;
+		for (i = 0; i < q_data->fmt->num_planes; i++) {
+			q_data->sizeimage[i] = pic->fb_sz[i];
+			q_data->bytesperline[i] = pic->buf_w;
+		}
+		q_data->coded_width = pic->buf_w;
+		q_data->coded_height = pic->buf_h;
 
 		fourcc = ctx->q_data[MTK_Q_DATA_SRC].fmt->fourcc;
 		if (fourcc == V4L2_PIX_FMT_RV30 ||
@@ -2702,7 +2714,8 @@ static void vb2ops_vdec_buf_queue(struct vb2_buffer *vb)
 	if (dpbsize == 0)
 		mtk_v4l2_err("[%d] GET_PARAM_DPB_SIZE fail=%d", ctx->id, ret);
 
-	ctx->last_dpb_size = dpbsize;
+	if (dpbsize)
+		ctx->last_dpb_size = dpbsize;
 
 	ret = vdec_if_get_param(ctx, GET_PARAM_COLOR_DESC, &color_desc);
 	if (ret == 0) {
@@ -2854,6 +2867,37 @@ static int vb2ops_vdec_start_streaming(struct vb2_queue *q, unsigned int count)
 	unsigned long total_frame_bufq_count;
 
 	mtk_v4l2_debug(4, "[%d] (%d) state=(%x)", ctx->id, q->type, ctx->state);
+
+	if (V4L2_TYPE_IS_CAPTURE(q->type) && ctx->picinfo.fb_sz[0] > 0) {
+		unsigned long hw_total = (unsigned long)ctx->picinfo.fb_sz[0] +
+					 (unsigned long)ctx->picinfo.fb_sz[1];
+		unsigned int i, j;
+
+		for (i = 0; i < q->max_num_buffers; i++) {
+			struct vb2_buffer *vb = vb2_get_buffer(q, i);
+
+			if (!vb)
+				continue;
+			if (vb->num_planes == 1) {
+				if (vb2_plane_size(vb, 0) >= hw_total)
+					continue;
+				mtk_v4l2_err("[%d] buf %u single plane too small for picinfo (%lu < %lu)",
+					ctx->id, i,
+					vb2_plane_size(vb, 0), hw_total);
+				return -EINVAL;
+			}
+			for (j = 0; j < vb->num_planes && j < VIDEO_MAX_PLANES; j++) {
+				if (vb2_plane_size(vb, j) >=
+				    (unsigned long)ctx->picinfo.fb_sz[j])
+					continue;
+				mtk_v4l2_err("[%d] buf %u plane %u too small for picinfo (%lu < %u)",
+					ctx->id, i, j,
+					vb2_plane_size(vb, j),
+					ctx->picinfo.fb_sz[j]);
+				return -EINVAL;
+			}
+		}
+	}
 
 	if (ctx->state == MTK_STATE_FLUSH) {
 		mtk_vdec_check_vcp_active(ctx, false, true, "start");
@@ -3050,7 +3094,7 @@ static int mtk_vdec_g_v_ctrl(struct v4l2_ctrl *ctrl)
 	switch (ctrl->id) {
 	case V4L2_CID_MIN_BUFFERS_FOR_CAPTURE:
 		if (ctx->state >= MTK_STATE_HEADER)
-			ctrl->val = ctx->dpb_size;
+			ctrl->val = ctx->dpb_size ? ctx->dpb_size : ctx->last_dpb_size;
 		else {
 			mtk_v4l2_debug(1, "Seqinfo not ready");
 			ctrl->val = 0;

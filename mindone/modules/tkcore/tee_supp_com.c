@@ -134,6 +134,9 @@ ssize_t tee_supp_read(struct file *filp, char __user *buffer,
 		return -EINVAL;
 	}
 
+	if (!ctx->is_supp || !(filp->f_mode & FMODE_WRITE))
+		return -EPERM;
+
 	tee = ctx->tee;
 
 	rpc = tee->rpc;
@@ -185,6 +188,9 @@ ssize_t tee_supp_write(struct file *filp, const char __user *buffer,
 		pr_err("Invalid ctx\n");
 		return -EINVAL;
 	}
+
+	if (!ctx->is_supp || !(filp->f_mode & FMODE_WRITE))
+		return -EPERM;
 
 	if (length == 0)
 		return 0;

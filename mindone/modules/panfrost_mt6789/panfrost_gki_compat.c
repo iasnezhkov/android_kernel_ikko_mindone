@@ -33,11 +33,12 @@
 #undef drm_gem_shmem_purge_locked
 
 static int panfrost_compat_objects_lookup(struct drm_file *filp, u32 *handle,
-					  int count,
+					  u32 count,
 					  struct drm_gem_object **objs)
 {
 	struct drm_gem_object *obj;
-	int i, ret = 0;
+	u32 i;
+	int ret = 0;
 
 	spin_lock(&filp->table_lock);
 
@@ -56,7 +57,7 @@ static int panfrost_compat_objects_lookup(struct drm_file *filp, u32 *handle,
 }
 
 int panfrost_compat_gem_objects_lookup_into(struct drm_file *filp,
-					    void __user *bo_handles, int count,
+					    void __user *bo_handles, u32 count,
 					    struct drm_gem_object **objs)
 {
 	u32 stack_handles[32];
@@ -69,12 +70,13 @@ int panfrost_compat_gem_objects_lookup_into(struct drm_file *filp,
 	if (count <= ARRAY_SIZE(stack_handles)) {
 		handles = stack_handles;
 	} else {
-		handles = kvmalloc_array(count, sizeof(u32), GFP_KERNEL);
+		handles = kvmalloc_array(count, sizeof(u32),
+					 GFP_KERNEL | __GFP_NOWARN);
 		if (!handles)
 			return -ENOMEM;
 	}
 
-	if (copy_from_user(handles, bo_handles, count * sizeof(u32))) {
+	if (copy_from_user(handles, bo_handles, (size_t)count * sizeof(u32))) {
 		ret = -EFAULT;
 		goto out;
 	}
@@ -87,7 +89,7 @@ out:
 }
 
 int panfrost_compat_gem_objects_lookup(struct drm_file *filp,
-				       void __user *bo_handles, int count,
+				       void __user *bo_handles, u32 count,
 				       struct drm_gem_object ***objs_out)
 {
 	struct drm_gem_object **objs;
@@ -96,7 +98,7 @@ int panfrost_compat_gem_objects_lookup(struct drm_file *filp,
 		return 0;
 
 	objs = kvmalloc_array(count, sizeof(struct drm_gem_object *),
-			      GFP_KERNEL | __GFP_ZERO);
+			      GFP_KERNEL | __GFP_ZERO | __GFP_NOWARN);
 	if (!objs)
 		return -ENOMEM;
 

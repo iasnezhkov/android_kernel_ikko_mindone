@@ -1,6 +1,15 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /* SPDX-FileCopyrightText: 2026 The LineageOS Project */
 
+_Static_assert(PANFROST_BOOST_HOLD_MS == 32U,
+	       "PANFROST_BOOST_HOLD_MS must stay at 32 ms: 3 frames at 96 Hz");
+_Static_assert(PANFROST_PURE_COMPUTE_BUSY_NS == 1500ULL * NSEC_PER_USEC,
+	       "pure-compute boost must arm after 1.5 ms of busy time");
+_Static_assert(PANFROST_COMPUTE_BUSY_NS == 9ULL * NSEC_PER_MSEC,
+	       "mixed UI workloads must sustain 9 ms before the compute boost");
+_Static_assert(PANFROST_COMPUTE_BOOST_KHZ == 1003000U,
+	       "compute boost targets the 1003 MHz OPP");
+
 static void init_fixture(struct panfrost_device *pfdev, struct device *dev,
 			 struct devfreq *df, struct clk *clk, struct icc_path *icc)
 {
@@ -20,15 +29,39 @@ static void init_fixture(struct panfrost_device *pfdev, struct device *dev,
 	pfdev->pfdevfreq.current_frequency = 390000000UL;
 	pfdev->pfdevfreq.min_freq = 390000000UL;
 	pfdev->pfdevfreq.fast_rate = 1003000000UL;
-	pfdev->pfdevfreq.gov_data.upthreshold = 20;
-	pfdev->pfdevfreq.gov_data.downdifferential = 6;
+	pfdev->pfdevfreq.gov_data.upthreshold = PANFROST_GOV_UPTHRESHOLD;
+	pfdev->pfdevfreq.gov_data.downdifferential = PANFROST_GOV_DOWNDIFFERENTIAL;
+	hrtimer_setup(&pfdev->pfdevfreq.boost_timer, panfrost_devfreq_boost_timer,
+		      CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 	fake_now_ns = 1000ULL * NSEC_PER_MSEC;
 	pfdev->pfdevfreq.time_last_update = fake_now_ns;
 	pfdev->pfdevfreq.last_idle_time = fake_now_ns - 50ULL * NSEC_PER_MSEC;
 	g_pfdev = pfdev;
 	qos_invoke_status = true;
 	cancel_boost_runs_release_probe = false;
-	trace_seq = seq_devfreq_rm = seq_boost_cancel = seq_release_cancel = seq_qos_rm = 0;
+	trace_seq = seq_devfreq_rm = seq_timer_cancel = 0;
+	seq_boost_cancel = seq_release_cancel = seq_qos_rm = 0;
+}
+
+static void fire_boost_timer(struct panfrost_devfreq *pf)
+{
+	assert(pf->boost_timer.pending);
+	assert(pf->boost_timer.delay_ns == (ktime_t)PANFROST_BOOST_DELAY_NS);
+	pf->boost_timer.pending = false;
+	assert(panfrost_devfreq_boost_timer(&pf->boost_timer) == HRTIMER_NORESTART);
+	assert(pf->boost_work.pending);
+}
+
+static void run_boost_work(struct panfrost_devfreq *pf)
+{
+	pf->boost_work.pending = false;
+	panfrost_devfreq_boost_work(&pf->boost_work);
+}
+
+static void run_release_work(struct panfrost_devfreq *pf)
+{
+	pf->boost_release_work.pending = false;
+	panfrost_devfreq_boost_release_work(&pf->boost_release_work.work);
 }
 
 int main(void)
@@ -42,43 +75,45 @@ int main(void)
 	struct panfrost_devfreq *pf = &pfdev.pfdevfreq;
 
 	init_fixture(&pfdev, &dev, &df, &clk, &icc);
-	panfrost_devfreq_record_busy(pf);
+	assert(pf->boost_timer.function == panfrost_devfreq_boost_timer);
+	panfrost_devfreq_record_busy(pf, false);
 	assert(pf->boost_target_khz == 790000U);
 	assert(pf->boost_pending);
-	assert(pf->boost_work.pending);
-	assert(pf->boost_work.delay == PANFROST_BOOST_DELAY_MS);
-	pf->boost_work.pending = false;
-	panfrost_devfreq_boost_work(&pf->boost_work.work);
+	assert(!pf->boost_compute);
+	assert(!pf->boost_work.pending);
+	fire_boost_timer(pf);
+	run_boost_work(pf);
 	assert(pf->boost_req.val == 790000);
 	assert(pf->boost_active_khz == 790000U);
 	assert(pf->boost_active);
+	assert(!pf->compute_boost);
 	assert(pf->boost_release_work.pending);
 	assert(pf->boost_release_work.delay == PANFROST_BOOST_HOLD_MS);
 	pf->current_frequency = 790000000UL;
 
-	fake_now_ns += 2ULL * NSEC_PER_MSEC;
-	panfrost_devfreq_record_busy(pf);
+	fake_now_ns += 9ULL * NSEC_PER_MSEC;
+	panfrost_devfreq_record_busy(pf, false);
 	assert(pf->boost_target_khz == 1003000U);
 	assert(pf->boost_pending);
 	assert(pf->boost_work.pending);
-	assert(pf->boost_work.delay == 0U);
-	pf->boost_work.pending = false;
-	panfrost_devfreq_boost_work(&pf->boost_work.work);
+	assert(!pf->boost_timer.pending);
+	run_boost_work(pf);
 	assert(pf->boost_req.val == 1003000);
 	assert(pf->boost_active_khz == 1003000U);
+	assert(!pf->compute_boost);
 	assert(pf->boost_release_work.pending);
 
 	{
 		unsigned int arms_before = pf->boost_work.arm_count;
+
 		pf->current_frequency = 790000000UL;
 		fake_now_ns += 1ULL * NSEC_PER_MSEC;
-		panfrost_devfreq_record_busy(pf);
+		panfrost_devfreq_record_busy(pf, false);
 		assert(pf->boost_work.arm_count == arms_before);
-		panfrost_devfreq_record_idle(pf);
+		panfrost_devfreq_record_idle(pf, false);
 	}
 
-	pf->boost_release_work.pending = false;
-	panfrost_devfreq_boost_release_work(&pf->boost_release_work.work);
+	run_release_work(pf);
 	assert(pf->boost_req.val == 1003000);
 	assert(pf->boost_active);
 	assert(pf->boost_target_khz == 1003000U);
@@ -86,13 +121,13 @@ int main(void)
 	assert(pf->boost_release_work.pending);
 	assert(pf->boost_release_work.delay == PANFROST_BOOST_HOLD_MS);
 
-	panfrost_devfreq_record_idle(pf);
-	panfrost_devfreq_record_idle(pf);
+	panfrost_devfreq_record_idle(pf, false);
+	panfrost_devfreq_record_idle(pf, false);
 	assert(pf->busy_count == 0);
+	assert(pf->compute_count == 0);
 
 	pf->boost_pending = true;
-	pf->boost_release_work.pending = false;
-	panfrost_devfreq_boost_release_work(&pf->boost_release_work.work);
+	run_release_work(pf);
 	assert(pf->boost_req.val == 1003000);
 	assert(pf->boost_target_khz == 1003000U);
 	assert(pf->boost_release_work.pending);
@@ -115,30 +150,122 @@ int main(void)
 	assert(pf->ewma_util == 0U);
 	assert(pf->boost_release_work.pending);
 	assert(pf->boost_release_work.delay == 0U);
-	pf->boost_release_work.pending = false;
-	panfrost_devfreq_boost_release_work(&pf->boost_release_work.work);
+	run_release_work(pf);
 	assert(pf->boost_req.val == 0);
 	assert(!pf->boost_active);
+	assert(!pf->compute_boost);
 	assert(pf->boost_target_khz == 0U);
 	assert(pf->boost_active_khz == 0U);
 
 	init_fixture(&pfdev, &dev, &df, &clk, &icc);
+	pf->busy_time = (ktime_t)PANFROST_PURE_COMPUTE_BUSY_NS;
+	panfrost_devfreq_record_busy(pf, true);
+	assert(pf->boost_target_khz == 1003000U);
+	assert(pf->boost_compute);
+	assert(pf->boost_pending);
+	assert(pf->compute_count == 1);
+	assert(pf->busy_count == 1);
+	assert(!pf->boost_work.pending);
+	fire_boost_timer(pf);
+	run_boost_work(pf);
+	assert(pf->boost_req.val == 1003000);
+	assert(pf->boost_active_khz == 1003000U);
+	assert(pf->boost_active);
+	assert(pf->compute_boost);
+	assert(pf->boost_release_work.pending);
+	assert(pf->boost_release_work.delay == PANFROST_BOOST_HOLD_MS);
+	panfrost_devfreq_record_idle(pf, true);
+	assert(pf->busy_count == 0);
+	assert(pf->compute_count == 0);
+
+	init_fixture(&pfdev, &dev, &df, &clk, &icc);
+	pf->busy_time = (ktime_t)PANFROST_PURE_COMPUTE_BUSY_NS;
+	panfrost_devfreq_record_busy(pf, true);
+	assert(pf->boost_compute);
+	panfrost_devfreq_record_busy(pf, true);
+	assert(pf->busy_count == 2);
+	assert(pf->compute_count == 2);
+	assert(pf->boost_compute);
+	assert(pf->boost_work.pending);
+	assert(pf->boost_timer.arm_count == 1);
+	run_boost_work(pf);
+	assert(pf->boost_req.val == 1003000);
+	assert(pf->boost_active_khz == 1003000U);
+	assert(pf->compute_boost);
+	panfrost_devfreq_record_idle(pf, true);
+	panfrost_devfreq_record_idle(pf, true);
+	assert(pf->busy_count == 0);
+	assert(pf->compute_count == 0);
+
+	init_fixture(&pfdev, &dev, &df, &clk, &icc);
+	pf->busy_time = (ktime_t)PANFROST_PURE_COMPUTE_BUSY_NS;
+	panfrost_devfreq_record_busy(pf, true);
+	assert(pf->boost_target_khz == 1003000U);
+	assert(pf->boost_compute);
+	assert(pf->boost_timer.pending);
+	panfrost_devfreq_record_busy(pf, false);
+	assert(pf->compute_count == 1);
+	assert(pf->busy_count == 2);
+	assert(pf->boost_work.pending);
+	run_boost_work(pf);
+	assert(!pf->boost_compute);
+	assert(!pf->compute_boost);
+	assert(!pf->boost_active);
+	assert(pf->boost_req.val == 0);
+	assert(pf->boost_target_khz == 0U);
+	assert(pf->boost_active_khz == 0U);
+	assert(!pf->boost_release_work.pending);
+
+	fake_now_ns += 5ULL * NSEC_PER_MSEC;
+	panfrost_devfreq_record_busy(pf, false);
+	assert(pf->boost_target_khz == 0U);
+	assert(!pf->boost_pending);
+	assert(!pf->boost_work.pending);
+	assert(pf->boost_req.val == 0);
+	assert(!pf->boost_active);
+	assert(!pf->compute_boost);
+
+	fake_now_ns += 3ULL * NSEC_PER_MSEC;
+	panfrost_devfreq_record_busy(pf, false);
+	assert(pf->boost_target_khz == 1003000U);
+	assert(!pf->boost_compute);
+	assert(pf->boost_pending);
+	assert(pf->boost_work.pending);
+	run_boost_work(pf);
+	assert(pf->boost_req.val == 1003000);
+	assert(pf->boost_active);
+	assert(!pf->compute_boost);
+	panfrost_devfreq_record_idle(pf, false);
+	panfrost_devfreq_record_idle(pf, false);
+	panfrost_devfreq_record_idle(pf, false);
+	panfrost_devfreq_record_idle(pf, true);
+	assert(pf->busy_count == 0);
+	assert(pf->compute_count == 0);
+
+	init_fixture(&pfdev, &dev, &df, &clk, &icc);
 	pf->fast_rate = 907000000UL;
-	pf->busy_time = 2ULL * NSEC_PER_MSEC;
-	panfrost_devfreq_record_busy(pf);
+	pf->busy_time = 9ULL * NSEC_PER_MSEC;
+	panfrost_devfreq_record_busy(pf, false);
 	assert(pf->boost_target_khz == 907000U);
 	init_fixture(&pfdev, &dev, &df, &clk, &icc);
 	pf->fast_rate = 1200000000UL;
-	pf->busy_time = 2ULL * NSEC_PER_MSEC;
-	panfrost_devfreq_record_busy(pf);
+	pf->busy_time = 9ULL * NSEC_PER_MSEC;
+	panfrost_devfreq_record_busy(pf, false);
 	assert(pf->boost_target_khz == 1003000U);
+	init_fixture(&pfdev, &dev, &df, &clk, &icc);
+	pf->fast_rate = 907000000UL;
+	pf->busy_time = (ktime_t)PANFROST_PURE_COMPUTE_BUSY_NS;
+	panfrost_devfreq_record_busy(pf, true);
+	assert(pf->boost_target_khz == 907000U);
+	assert(pf->boost_compute);
 
 	init_fixture(&pfdev, &dev, &df, &clk, &icc);
 	pf->last_idle_time = fake_now_ns - 15ULL * NSEC_PER_MSEC;
 	pf->busy_time = 1ULL * NSEC_PER_MSEC;
-	panfrost_devfreq_record_busy(pf);
+	panfrost_devfreq_record_busy(pf, false);
 	assert(pf->boost_target_khz == 0U);
 	assert(!pf->boost_work.pending);
+	assert(!pf->boost_timer.pending);
 
 	init_fixture(&pfdev, &dev, &df, &clk, &icc);
 	pf->ewma_util = 85;
@@ -148,17 +275,25 @@ int main(void)
 	pf->boost_target_khz = 1003000U;
 	pf->boost_active_khz = 1003000U;
 	pf->boost_active = true;
+	pf->boost_compute = true;
+	pf->compute_boost = true;
 	pf->boost_pending = true;
 	pf->boost_work.pending = true;
+	pf->boost_timer.pending = true;
 	pf->boost_release_work.pending = true;
 	pf->cur_bw_kbps = 10200000U;
 	cancel_boost_runs_release_probe = true;
 	panfrost_devfreq_suspend(&pfdev);
-	assert(seq_boost_cancel > 0 && seq_release_cancel > seq_boost_cancel);
+	assert(seq_timer_cancel > 0);
+	assert(seq_boost_cancel > seq_timer_cancel);
+	assert(seq_release_cancel > seq_boost_cancel);
+	assert(!pf->boost_timer.pending);
 	assert(!pf->boost_work.pending);
 	assert(!pf->boost_release_work.pending);
 	assert(!pf->boost_pending);
 	assert(!pf->boost_active);
+	assert(!pf->boost_compute);
+	assert(!pf->compute_boost);
 	assert(pf->boost_target_khz == 0U);
 	assert(pf->boost_active_khz == 0U);
 	assert(pf->ewma_util == 0U);
@@ -175,6 +310,8 @@ int main(void)
 	pf->boost_target_khz = 790000U;
 	pf->boost_active_khz = 790000U;
 	pf->boost_active = true;
+	pf->boost_compute = true;
+	pf->compute_boost = true;
 	pf->boost_req.val = 790000;
 	panfrost_devfreq_resume(&pfdev);
 	assert(pf->ewma_util == 0U);
@@ -184,6 +321,8 @@ int main(void)
 	assert(pf->boost_active_khz == 0U);
 	assert(!pf->boost_pending);
 	assert(!pf->boost_active);
+	assert(!pf->boost_compute);
+	assert(!pf->compute_boost);
 	assert(pf->boost_req.val == 0);
 	assert(!pf->boost_release_work.pending);
 
@@ -191,18 +330,26 @@ int main(void)
 	pf->boost_target_khz = 1003000U;
 	pf->boost_active_khz = 1003000U;
 	pf->boost_pending = true;
+	pf->boost_compute = true;
+	pf->compute_boost = true;
 	pf->boost_work.pending = true;
+	pf->boost_timer.pending = true;
 	pf->boost_release_work.pending = true;
 	pf->busy_count = 1;
+	pf->compute_count = 1;
 	pf->cur_bw_kbps = 7600000U;
 	panfrost_devfreq_fini(&pfdev);
 	assert(seq_devfreq_rm > 0);
-	assert(seq_boost_cancel > seq_devfreq_rm);
+	assert(seq_timer_cancel > seq_devfreq_rm);
+	assert(seq_boost_cancel > seq_timer_cancel);
 	assert(seq_release_cancel > seq_boost_cancel);
 	assert(seq_qos_rm > seq_release_cancel);
+	assert(!pf->boost_timer.pending);
 	assert(!pf->boost_work.pending);
 	assert(!pf->boost_release_work.pending);
 	assert(!pf->boost_req_added);
+	assert(!pf->boost_compute);
+	assert(!pf->compute_boost);
 	assert(pf->boost_target_khz == 0U);
 	assert(pf->boost_active_khz == 0U);
 	assert(pf->opp_suspended);
@@ -212,11 +359,14 @@ int main(void)
 	pf->current_frequency = 790000000UL;
 	pf->busy_count = 1;
 	pf->busy_time = 500000ULL;
-	pf->ewma_util = 20U;
-	panfrost_devfreq_record_busy(pf);
+	pf->ewma_util = PANFROST_GOV_UPTHRESHOLD;
+	panfrost_devfreq_record_busy(pf, false);
 	assert(pf->boost_target_khz == 1003000U);
+	assert(!pf->boost_compute);
 	assert(pf->boost_pending);
 	assert(pf->boost_work.pending);
+	panfrost_devfreq_record_idle(pf, false);
+	panfrost_devfreq_record_idle(pf, false);
 
 	init_fixture(&pfdev, &dev, &df, &clk, &icc);
 	pf->devfreq = NULL;
@@ -224,91 +374,98 @@ int main(void)
 	pf->boost_target_khz = 790000U;
 	pf->boost_active_khz = 790000U;
 	pf->boost_pending = true;
+	pf->boost_compute = true;
+	pf->compute_boost = true;
 	pf->lock.locked = 1;
 	panfrost_devfreq_fini(&pfdev);
 	assert(seq_devfreq_rm == 0);
+	assert(seq_timer_cancel == 0);
 	assert(seq_boost_cancel == 0);
 	assert(seq_release_cancel == 0);
 	assert(seq_qos_rm == 0);
 	assert(!pf->boost_pending);
+	assert(!pf->boost_compute);
+	assert(!pf->compute_boost);
 	assert(pf->boost_target_khz == 0U);
 	assert(pf->boost_active_khz == 0U);
 	assert(pf->opp_suspended);
 
-	if (PANFROST_BOOST_DELAY_MS) {
-		init_fixture(&pfdev, &dev, &df, &clk, &icc);
-		panfrost_devfreq_record_busy(pf);
-		assert(pf->boost_target_khz == 790000U);
-		assert(pf->boost_pending);
-		assert(pf->boost_work.pending);
-		assert(pf->boost_work.delay == PANFROST_BOOST_DELAY_MS);
-		fake_now_ns += 1ULL * NSEC_PER_MSEC;
-		panfrost_devfreq_record_idle(pf);
-		assert(!pf->boost_pending);
-		assert(pf->boost_target_khz == 0U);
-		assert(!pf->boost_work.pending);
-		assert(pf->boost_req.val == 0);
+	init_fixture(&pfdev, &dev, &df, &clk, &icc);
+	panfrost_devfreq_record_busy(pf, false);
+	assert(pf->boost_target_khz == 790000U);
+	assert(pf->boost_pending);
+	assert(pf->boost_timer.pending);
+	assert(pf->boost_timer.delay_ns == (ktime_t)PANFROST_BOOST_DELAY_NS);
+	fake_now_ns += 1ULL * NSEC_PER_MSEC;
+	panfrost_devfreq_record_idle(pf, false);
+	assert(pf->busy_count == 0);
+	assert(pf->compute_count == 0);
+	assert(pf->boost_pending);
+	assert(pf->boost_target_khz == 790000U);
 
-		init_fixture(&pfdev, &dev, &df, &clk, &icc);
-		panfrost_devfreq_record_busy(pf);
-		assert(pf->boost_work.delay == PANFROST_BOOST_DELAY_MS);
-		panfrost_devfreq_record_busy(pf);
-		assert(pf->boost_work.delay == 0U);
-		panfrost_devfreq_record_idle(pf);
-		panfrost_devfreq_record_idle(pf);
+	init_fixture(&pfdev, &dev, &df, &clk, &icc);
+	panfrost_devfreq_record_busy(pf, false);
+	assert(pf->boost_timer.pending);
+	assert(pf->boost_timer.arm_count == 1);
+	assert(!pf->boost_work.pending);
+	panfrost_devfreq_record_busy(pf, false);
+	assert(pf->boost_work.pending);
+	assert(pf->boost_timer.arm_count == 1);
+	panfrost_devfreq_record_idle(pf, false);
+	panfrost_devfreq_record_idle(pf, false);
 
-		init_fixture(&pfdev, &dev, &df, &clk, &icc);
-		pf->boost_active = true;
-		pf->boost_active_khz = 790000U;
-		pf->boost_target_khz = 790000U;
-		pf->boost_req.val = 790000;
-		pf->current_frequency = 790000000UL;
-		pf->busy_time = 2ULL * NSEC_PER_MSEC;
-		panfrost_devfreq_record_busy(pf);
-		assert(pf->boost_target_khz == 1003000U);
-		assert(pf->boost_pending);
-		assert(pf->boost_work.delay == PANFROST_BOOST_DELAY_MS);
-		pf->boost_release_work.pending = false;
-		panfrost_devfreq_boost_release_work(&pf->boost_release_work.work);
-		assert(pf->boost_req.val == 790000);
-		assert(pf->boost_release_work.pending);
-		assert(pf->boost_release_work.delay == PANFROST_BOOST_HOLD_MS);
-		panfrost_devfreq_record_idle(pf);
-		assert(!pf->boost_pending);
-		assert(pf->boost_target_khz == 790000U);
-		assert(!pf->boost_work.pending);
-		assert(pf->boost_release_work.pending);
-		pf->boost_release_work.pending = false;
-		panfrost_devfreq_boost_release_work(&pf->boost_release_work.work);
-		assert(pf->boost_req.val == 0);
-		assert(!pf->boost_active);
-		assert(pf->boost_target_khz == 0U);
-		assert(pf->boost_active_khz == 0U);
+	init_fixture(&pfdev, &dev, &df, &clk, &icc);
+	pf->boost_active = true;
+	pf->boost_active_khz = 790000U;
+	pf->boost_target_khz = 790000U;
+	pf->boost_req.val = 790000;
+	pf->current_frequency = 790000000UL;
+	pf->busy_time = 9ULL * NSEC_PER_MSEC;
+	panfrost_devfreq_record_busy(pf, false);
+	assert(pf->boost_target_khz == 1003000U);
+	assert(pf->boost_pending);
+	assert(pf->boost_timer.pending);
+	assert(pf->boost_timer.delay_ns == (ktime_t)PANFROST_BOOST_DELAY_NS);
+	run_release_work(pf);
+	assert(pf->boost_req.val == 790000);
+	assert(pf->boost_release_work.pending);
+	assert(pf->boost_release_work.delay == PANFROST_BOOST_HOLD_MS);
+	panfrost_devfreq_record_idle(pf, false);
+	assert(pf->boost_pending);
+	assert(pf->boost_target_khz == 1003000U);
+	assert(pf->boost_release_work.pending);
+	fire_boost_timer(pf);
+	run_boost_work(pf);
+	assert(pf->boost_req.val == 1003000);
+	assert(pf->boost_active_khz == 1003000U);
+	assert(!pf->compute_boost);
+	run_release_work(pf);
+	assert(pf->boost_req.val == 0);
+	assert(!pf->boost_active);
+	assert(pf->boost_target_khz == 0U);
+	assert(pf->boost_active_khz == 0U);
 
-		init_fixture(&pfdev, &dev, &df, &clk, &icc);
-		pf->boost_active = true;
-		pf->boost_active_khz = 790000U;
-		pf->boost_target_khz = 1003000U;
-		pf->boost_pending = true;
-		pf->boost_req.val = 790000;
-		pf->busy_count = 0;
-		pf->boost_release_work.pending = false;
-		panfrost_devfreq_boost_release_work(&pf->boost_release_work.work);
-		assert(pf->boost_req.val == 790000);
-		assert(pf->boost_release_work.pending);
-		assert(pf->boost_release_work.delay == PANFROST_BOOST_HOLD_MS);
+	init_fixture(&pfdev, &dev, &df, &clk, &icc);
+	pf->boost_active = true;
+	pf->boost_active_khz = 790000U;
+	pf->boost_target_khz = 1003000U;
+	pf->boost_pending = true;
+	pf->boost_req.val = 790000;
+	pf->busy_count = 0;
+	run_release_work(pf);
+	assert(pf->boost_req.val == 790000);
+	assert(pf->boost_release_work.pending);
+	assert(pf->boost_release_work.delay == PANFROST_BOOST_HOLD_MS);
 
-		init_fixture(&pfdev, &dev, &df, &clk, &icc);
-		pf->boost_pending = true;
-		pf->boost_target_khz = 790000U;
-		pf->boost_active_khz = 0U;
-		pf->boost_req.val = 0;
-		pf->busy_count = 0;
-		pf->boost_release_work.pending = false;
-		panfrost_devfreq_boost_release_work(&pf->boost_release_work.work);
-		assert(pf->boost_req.val == 0);
-		assert(!pf->boost_release_work.pending);
-	}
+	init_fixture(&pfdev, &dev, &df, &clk, &icc);
+	pf->boost_pending = true;
+	pf->boost_target_khz = 790000U;
+	pf->boost_active_khz = 0U;
+	pf->boost_req.val = 0;
+	pf->busy_count = 0;
+	run_release_work(pf);
+	assert(pf->boost_req.val == 0);
+	assert(!pf->boost_release_work.pending);
 
 	return 0;
 }
