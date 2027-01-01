@@ -12,6 +12,7 @@ static void init_gpu(struct panfrost_device *pfdev, struct panfrost_job_slot *js
 	pfdev->ddev = &g_ddev;
 	pfdev->js = js;
 	pfdev->features.hw_features_mask = feats;
+	pfdev->l2_retention = true;
 	js->need_l2_inv = true;
 	for (int i = 0; i < NUM_JOB_SLOTS; i++)
 		js->queue[i].sched.id = i;
@@ -540,6 +541,28 @@ int main(void)
 	assert(cfg == (JS_CONFIG_START_FLUSH_CLEAN_INVALIDATE |
 		       JS_CONFIG_END_FLUSH_NO_ACTION));
 	assert(j2.did_clean_inv);
+
+	init_gpu(&pfdev, &js, g57_feats);
+	init_job(&j1, &pfdev, &d1, 0xf500);
+	init_job(&j2, &pfdev, &d2, 0xf600);
+	panfrost_job_record_submit(&pfdev, &j1);
+	cfg = panfrost_job_select_flush_cfg(&pfdev, &j1);
+	panfrost_job_complete_flush(&pfdev, &j1);
+	assert(atomic64_read(&pfdev.l2_start_no_inv_count) == 0);
+	assert(atomic64_read(&pfdev.l2_end_no_flush_count) == 0);
+	j2.requirements = PANFROST_JD_REQ_START_NO_INV | PANFROST_JD_REQ_END_NO_FLUSH;
+	panfrost_job_record_submit(&pfdev, &j2);
+	cfg = panfrost_job_select_flush_cfg(&pfdev, &j2);
+	assert(cfg == (JS_CONFIG_START_FLUSH_INV_SHADER_OTHER |
+		       JS_CONFIG_END_FLUSH_NO_ACTION));
+	assert(atomic64_read(&pfdev.l2_start_no_inv_count) == 1);
+	assert(atomic64_read(&pfdev.l2_end_no_flush_count) == 1);
+	pfdev.l2_retention = false;
+	cfg = panfrost_job_select_flush_cfg(&pfdev, &j2);
+	assert(cfg == (JS_CONFIG_START_FLUSH_CLEAN_INVALIDATE |
+		       JS_CONFIG_END_FLUSH_CLEAN));
+	assert(atomic64_read(&pfdev.l2_start_no_inv_count) == 1);
+	assert(atomic64_read(&pfdev.l2_end_no_flush_count) == 1);
 
 	return 0;
 }

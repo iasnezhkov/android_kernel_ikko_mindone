@@ -21,6 +21,14 @@ typedef int clockid_t;
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
 #define min_t(type, a, b) ((type)(a) < (type)(b) ? (type)(a) : (type)(b))
+#define clamp_t(type, val, lo, hi) \
+	((type)(val) < (type)(lo) ? (type)(lo) : \
+	 ((type)(val) > (type)(hi) ? (type)(hi) : (type)(val)))
+static unsigned int devfreq_boost_hold_ms = 50U;
+static unsigned int compute_boost_hold_ms = 250U;
+static unsigned int devfreq_boost_khz = 790000U;
+static unsigned int compute_boost_khz = 1003000U;
+static unsigned int gov_upthreshold = 30U;
 #define container_of(ptr, type, member) \
 	((type *)((char *)(ptr) - offsetof(type, member)))
 #define WARN_ON(cond) ({ bool __c = !!(cond); assert(!__c); __c; })

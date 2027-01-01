@@ -425,6 +425,8 @@ int panfrost_mmu_map(struct panfrost_gem_mapping *mapping)
 
 	if (!bo->gpu_uncached)
 		prot |= IOMMU_CACHE;
+	else if (!pfdev->coherent)
+		prot |= IOMMU_CACHE | IOMMU_MMIO;
 
 	if (bo->noexec)
 		prot |= IOMMU_NOEXEC;

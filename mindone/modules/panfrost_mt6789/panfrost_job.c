@@ -11,6 +11,7 @@
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
+#include <linux/moduleparam.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/sched/prio.h>
@@ -33,6 +34,12 @@
 
 #define JOB_TIMEOUT_MS 2500
 #define COMPUTE_JOB_TIMEOUT_MS 10000
+
+static unsigned int job_timeout_ms = JOB_TIMEOUT_MS;
+module_param(job_timeout_ms, uint, 0444);
+
+static unsigned int compute_job_timeout_ms = COMPUTE_JOB_TIMEOUT_MS;
+module_param(compute_job_timeout_ms, uint, 0444);
 
 #define job_write(dev, reg, data) writel(data, dev->iomem + (reg))
 #define job_read(dev, reg) readl(dev->iomem + (reg))
@@ -272,10 +279,11 @@ static u32 panfrost_job_select_flush_cfg(struct panfrost_device *pfdev,
 	u32 flush_cfg;
 
 	if (panfrost_has_hw_feature(pfdev, HW_FEATURE_CLEAN_ONLY_SAFE)) {
+		bool l2_ret = READ_ONCE(pfdev->l2_retention);
 		bool want_start_no_inv =
-			!!(job->requirements & PANFROST_JD_REQ_START_NO_INV);
+			l2_ret && !!(job->requirements & PANFROST_JD_REQ_START_NO_INV);
 		bool want_end_no_flush =
-			!!(job->requirements & PANFROST_JD_REQ_END_NO_FLUSH);
+			l2_ret && !!(job->requirements & PANFROST_JD_REQ_END_NO_FLUSH);
 		bool allow_end_no_flush = want_end_no_flush &&
 					  inv_shader_other &&
 					  !(job->requirements & PANFROST_JD_REQ_FS) &&
@@ -305,6 +313,8 @@ static u32 panfrost_job_select_flush_cfg(struct panfrost_device *pfdev,
 			job->inv_capture_seq = 0;
 			job->inv_epoch_capture = 0;
 			job->did_clean_inv = false;
+			if (start_no_inv_ok)
+				atomic64_inc(&pfdev->l2_start_no_inv_count);
 			start_cfg = inv_shader_other ?
 				    JS_CONFIG_START_FLUSH_INV_SHADER_OTHER :
 				    JS_CONFIG_START_FLUSH_CLEAN_INVALIDATE;
@@ -313,6 +323,7 @@ static u32 panfrost_job_select_flush_cfg(struct panfrost_device *pfdev,
 		if (allow_end_no_flush) {
 			job->did_end_clean = false;
 			job->l2_clean_capture_seq = 0;
+			atomic64_inc(&pfdev->l2_end_no_flush_count);
 			end_cfg = JS_CONFIG_END_FLUSH_NO_ACTION;
 		} else {
 			job->did_end_clean = true;
@@ -1298,9 +1309,12 @@ int panfrost_job_init(struct panfrost_device *pfdev)
 	args.submit_wq = js->submit_wq;
 
 	for (j = 0; j < NUM_JOB_SLOTS; j++) {
+		unsigned int timeout_ms = j == 0 ?
+			clamp_t(unsigned int, job_timeout_ms, 500U, 60000U) :
+			clamp_t(unsigned int, compute_job_timeout_ms, 500U, 60000U);
+
 		js->queue[j].fence_context = dma_fence_context_alloc(1);
-		args.timeout = msecs_to_jiffies(j == 0 ? JOB_TIMEOUT_MS :
-							 COMPUTE_JOB_TIMEOUT_MS);
+		args.timeout = msecs_to_jiffies(timeout_ms);
 
 		ret = drm_sched_init(&js->queue[j].sched, &args);
 		if (ret) {

@@ -149,7 +149,8 @@ static int panfrost_ioctl_get_param(struct drm_device *ddev, void *data, struct 
 			param->value |= PANFROST_SUBMIT_CAP_GPU_UNCACHED;
 		if (panfrost_has_hw_feature(pfdev, HW_FEATURE_CLEAN_ONLY_SAFE) &&
 		    panfrost_has_hw_feature(pfdev, HW_FEATURE_FLUSH_INV_SHADER_OTHER))
-			param->value |= PANFROST_SUBMIT_CAP_L2_HINT;
+			param->value |= PANFROST_SUBMIT_CAP_L2_HINT |
+					PANFROST_SUBMIT_CAP_L2_CLEAN_OP;
 		break;
 
 	default:
@@ -1204,14 +1205,81 @@ static ssize_t gpu_utilization_show(struct device *dev,
 	return sysfs_emit(buf, "%u\n", READ_ONCE(pfdev->pfdevfreq.last_util));
 }
 
+static ssize_t l2_retention_show(struct device *dev,
+				 struct device_attribute *attr, char *buf)
+{
+	struct panfrost_device *pfdev = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%d\n", READ_ONCE(pfdev->l2_retention));
+}
+
+static ssize_t l2_retention_store(struct device *dev,
+				  struct device_attribute *attr,
+				  const char *buf, size_t len)
+{
+	struct panfrost_device *pfdev = dev_get_drvdata(dev);
+	bool value;
+	int err;
+
+	err = kstrtobool(buf, &value);
+	if (err)
+		return err;
+
+	WRITE_ONCE(pfdev->l2_retention, value);
+	if (!value && !pfdev->coherent) {
+		panfrost_job_bump_cpu_write_epoch(pfdev);
+		err = panfrost_gpu_clean_l2(pfdev, false);
+		if (err)
+			return err;
+	}
+
+	return len;
+}
+
+static ssize_t l2_clean_count_show(struct device *dev,
+				   struct device_attribute *attr, char *buf)
+{
+	struct panfrost_device *pfdev = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%lld\n", atomic64_read(&pfdev->l2_clean_count));
+}
+
+static ssize_t l2_start_no_inv_count_show(struct device *dev,
+					  struct device_attribute *attr,
+					  char *buf)
+{
+	struct panfrost_device *pfdev = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%lld\n",
+			  atomic64_read(&pfdev->l2_start_no_inv_count));
+}
+
+static ssize_t l2_end_no_flush_count_show(struct device *dev,
+					  struct device_attribute *attr,
+					  char *buf)
+{
+	struct panfrost_device *pfdev = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%lld\n",
+			  atomic64_read(&pfdev->l2_end_no_flush_count));
+}
+
 static DEVICE_ATTR_RW(profiling);
 static DEVICE_ATTR_RO(busy_time_ns);
 static DEVICE_ATTR_RO(gpu_utilization);
+static DEVICE_ATTR_RW(l2_retention);
+static DEVICE_ATTR_RO(l2_clean_count);
+static DEVICE_ATTR_RO(l2_start_no_inv_count);
+static DEVICE_ATTR_RO(l2_end_no_flush_count);
 
 static struct attribute *panfrost_attrs[] = {
 	&dev_attr_profiling.attr,
 	&dev_attr_busy_time_ns.attr,
 	&dev_attr_gpu_utilization.attr,
+	&dev_attr_l2_retention.attr,
+	&dev_attr_l2_clean_count.attr,
+	&dev_attr_l2_start_no_inv_count.attr,
+	&dev_attr_l2_end_no_flush_count.attr,
 	NULL,
 };
 

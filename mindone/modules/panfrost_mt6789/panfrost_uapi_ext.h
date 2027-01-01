@@ -59,6 +59,7 @@ enum drm_panfrost_gpu_coherency {
 #define PANFROST_SUBMIT_CAP_RW_SPLIT		(1ULL << 0)
 #define PANFROST_SUBMIT_CAP_L2_HINT		(1ULL << 1)
 #define PANFROST_SUBMIT_CAP_GPU_UNCACHED	(1ULL << 2)
+#define PANFROST_SUBMIT_CAP_L2_CLEAN_OP		(1ULL << 3)
 
 #ifndef PANFROST_JD_REQ_RW_SPLIT
 #define PANFROST_JD_REQ_RW_SPLIT		(1 << 2)
@@ -78,6 +79,7 @@ static_assert(PANFROST_JD_REQ_START_NO_INV == (1 << 4));
 static_assert(PANFROST_SUBMIT_CAP_RW_SPLIT == (1ULL << 0));
 static_assert(PANFROST_SUBMIT_CAP_L2_HINT == (1ULL << 1));
 static_assert(PANFROST_SUBMIT_CAP_GPU_UNCACHED == (1ULL << 2));
+static_assert(PANFROST_SUBMIT_CAP_L2_CLEAN_OP == (1ULL << 3));
 static_assert(PANFROST_BO_GPU_UNCACHED == (1 << 3));
 
 #ifndef PANFROST_BO_SYNC_CPU_CACHE_FLUSH
@@ -101,6 +103,7 @@ struct drm_panfrost_sync_bo {
 #ifndef PANFROST_BO_SYNC_GPU_L2_CLEAN
 #define PANFROST_BO_SYNC_GPU_L2_CLEAN				2
 #endif
+static_assert(PANFROST_BO_SYNC_GPU_L2_CLEAN == 2);
 
 #ifndef DRM_PANFROST_BO_IS_IMPORTED
 #define DRM_PANFROST_BO_IS_IMPORTED		(1 << 0)

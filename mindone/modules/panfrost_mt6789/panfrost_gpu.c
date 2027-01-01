@@ -143,6 +143,7 @@ int panfrost_gpu_clean_l2(struct panfrost_device *pfdev, bool runtime_suspend)
 		gpu_write(pfdev, GPU_INT_CLEAR, GPU_IRQ_CLEAN_CACHES_COMPLETED);
 	}
 
+	atomic64_inc(&pfdev->l2_clean_count);
 	panfrost_job_mark_l2_clean(pfdev, target);
 
 out_unlock:

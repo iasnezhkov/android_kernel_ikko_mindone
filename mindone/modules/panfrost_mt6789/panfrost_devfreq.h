@@ -60,8 +60,6 @@ struct panfrost_devfreq {
 	spinlock_t lock;
 };
 
-#define PANFROST_BOOST_FREQ_HZ		790000000UL
-
 int panfrost_devfreq_init(struct panfrost_device *pfdev);
 void panfrost_devfreq_fini(struct panfrost_device *pfdev);
 

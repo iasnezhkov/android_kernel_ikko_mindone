@@ -8,6 +8,7 @@
 #include <linux/devfreq_cooling.h>
 #include <linux/interconnect.h>
 #include <linux/math64.h>
+#include <linux/moduleparam.h>
 #include <linux/nvmem-consumer.h>
 #include <linux/platform_device.h>
 #include <linux/pm_opp.h>
@@ -33,6 +34,27 @@
 #define PANFROST_GPU_PERF_BW_KBPS	10200000U
 #define PANFROST_GOV_UPTHRESHOLD	30U
 #define PANFROST_GOV_DOWNDIFFERENTIAL	8U
+
+static unsigned int devfreq_boost_hold_ms = PANFROST_BOOST_HOLD_MS;
+module_param(devfreq_boost_hold_ms, uint, 0644);
+
+static unsigned int compute_boost_hold_ms = PANFROST_COMPUTE_BOOST_HOLD_MS;
+module_param(compute_boost_hold_ms, uint, 0644);
+
+static unsigned int devfreq_boost_khz = PANFROST_BOOST_FREQ_KHZ;
+module_param(devfreq_boost_khz, uint, 0644);
+
+static unsigned int compute_boost_khz = PANFROST_COMPUTE_BOOST_KHZ;
+module_param(compute_boost_khz, uint, 0644);
+
+static unsigned int gov_upthreshold = PANFROST_GOV_UPTHRESHOLD;
+module_param(gov_upthreshold, uint, 0644);
+
+static unsigned int panfrost_devfreq_gov_upthreshold(void)
+{
+	return clamp_t(unsigned int, READ_ONCE(gov_upthreshold),
+		       PANFROST_GOV_DOWNDIFFERENTIAL + 1U, 95U);
+}
 
 void panfrost_devfreq_update_bw_locked(struct panfrost_devfreq *pfdevfreq,
 				       unsigned long freq, u32 util)
@@ -87,8 +109,9 @@ static void panfrost_devfreq_boost_work(struct work_struct *work)
 	spin_unlock_irqrestore(&pfdevfreq->lock, irqflags);
 
 	if (target_khz) {
-		unsigned int hold_ms = compute ? PANFROST_COMPUTE_BOOST_HOLD_MS :
-						 PANFROST_BOOST_HOLD_MS;
+		unsigned int hold_ms = compute ?
+			clamp_t(unsigned int, READ_ONCE(compute_boost_hold_ms), 10U, 5000U) :
+			clamp_t(unsigned int, READ_ONCE(devfreq_boost_hold_ms), 10U, 5000U);
 
 		WRITE_ONCE(pfdevfreq->compute_boost, compute);
 		WRITE_ONCE(pfdevfreq->boost_active, true);
@@ -138,8 +161,8 @@ static void panfrost_devfreq_boost_release_work(struct work_struct *work)
 
 		if (busy || (pending && active)) {
 			unsigned int hold_ms = READ_ONCE(pfdevfreq->compute_boost) ?
-					       PANFROST_COMPUTE_BOOST_HOLD_MS :
-					       PANFROST_BOOST_HOLD_MS;
+				clamp_t(unsigned int, READ_ONCE(compute_boost_hold_ms), 10U, 5000U) :
+				clamp_t(unsigned int, READ_ONCE(devfreq_boost_hold_ms), 10U, 5000U);
 
 			mod_delayed_work(system_highpri_wq,
 					 &pfdevfreq->boost_release_work,
@@ -277,6 +300,7 @@ static int panfrost_devfreq_get_dev_status(struct device *dev,
 		status->total_time = PANFROST_MIN_SAMPLE_NS;
 		status->busy_time = div64_u64(PANFROST_MIN_SAMPLE_NS * (u64)smoothed, 100ULL);
 	}
+	pfdevfreq->gov_data.upthreshold = panfrost_devfreq_gov_upthreshold();
 
 	spin_unlock_irqrestore(&pfdevfreq->lock, irqflags);
 
@@ -392,7 +416,7 @@ int panfrost_devfreq_init(struct panfrost_device *pfdev)
 
 	dev_pm_opp_put(opp);
 
-	pfdevfreq->gov_data.upthreshold = PANFROST_GOV_UPTHRESHOLD;
+	pfdevfreq->gov_data.upthreshold = panfrost_devfreq_gov_upthreshold();
 	pfdevfreq->gov_data.downdifferential = PANFROST_GOV_DOWNDIFFERENTIAL;
 
 	devfreq = devm_devfreq_add_device(dev, &panfrost_devfreq_profile,
@@ -587,6 +611,12 @@ void panfrost_devfreq_record_busy(struct panfrost_devfreq *pfdevfreq, bool compu
 	if (pfdevfreq->boost_req_added) {
 		u64 busy_ns = ktime_to_ns(pfdevfreq->busy_time);
 		unsigned long fast_hz = pfdevfreq->fast_rate;
+		unsigned int upthr = panfrost_devfreq_gov_upthreshold();
+		u32 comp_khz = clamp_t(u32, READ_ONCE(compute_boost_khz), 390000U, 1100000U);
+		u32 ui_khz = clamp_t(u32, READ_ONCE(devfreq_boost_khz), 390000U, 1100000U);
+		u32 max_khz = fast_hz ? (u32)(fast_hz / 1000UL) : PANFROST_COMPUTE_BOOST_KHZ;
+		u32 comp_target_khz = min_t(u32, comp_khz, max_khz);
+		u32 ui_target_khz = min_t(u32, ui_khz, max_khz);
 		bool sustained;
 
 		if (pure_compute)
@@ -595,23 +625,21 @@ void panfrost_devfreq_record_busy(struct panfrost_devfreq *pfdevfreq, bool compu
 		else
 			sustained = busy_ns >= PANFROST_COMPUTE_BUSY_NS ||
 				    (pfdevfreq->busy_count > 0 &&
-				     pfdevfreq->ewma_util >=
-				     pfdevfreq->gov_data.upthreshold);
+				     pfdevfreq->ewma_util >= upthr);
 
 		cur_freq = READ_ONCE(pfdevfreq->current_frequency);
 		if (fast_hz && sustained &&
-		    (cur_freq < fast_hz ||
+		    (cur_freq < (unsigned long)comp_target_khz * 1000UL ||
 		     (pure_compute && !READ_ONCE(pfdevfreq->compute_boost)))) {
-			want_khz = min_t(u32, PANFROST_COMPUTE_BOOST_KHZ,
-					 (u32)(fast_hz / 1000UL));
+			want_khz = comp_target_khz;
 			compute_arm = pure_compute;
 		} else if (pfdevfreq->busy_count == 0) {
 			u64 idle_ns = ktime_to_ns(ktime_sub(pfdevfreq->time_last_update,
 							    pfdevfreq->last_idle_time));
 
 			if (idle_ns > PANFROST_BOOST_IDLE_GAP_NS &&
-			    cur_freq < PANFROST_BOOST_FREQ_HZ)
-				want_khz = PANFROST_BOOST_FREQ_KHZ;
+			    cur_freq < (unsigned long)ui_target_khz * 1000UL)
+				want_khz = ui_target_khz;
 		}
 
 		if (want_khz > pfdevfreq->boost_target_khz ||

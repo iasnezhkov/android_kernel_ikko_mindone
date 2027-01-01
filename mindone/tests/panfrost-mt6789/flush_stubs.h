@@ -20,6 +20,7 @@ typedef int64_t s64;
 #define MAX_DEPS 8
 
 typedef struct { s64 v; } atomic64_t;
+static inline void atomic64_inc(atomic64_t *a) { ++a->v; }
 static inline s64 atomic64_inc_return(atomic64_t *a) { return ++a->v; }
 static inline s64 atomic64_read(const atomic64_t *a) { return a->v; }
 static inline s64 atomic64_read_acquire(const atomic64_t *a) { return a->v; }
@@ -104,6 +105,10 @@ struct panfrost_device {
 	struct drm_device *ddev;
 	struct panfrost_features features;
 	struct panfrost_job_slot *js;
+	bool l2_retention;
+	atomic64_t l2_clean_count;
+	atomic64_t l2_start_no_inv_count;
+	atomic64_t l2_end_no_flush_count;
 };
 
 struct panfrost_job {

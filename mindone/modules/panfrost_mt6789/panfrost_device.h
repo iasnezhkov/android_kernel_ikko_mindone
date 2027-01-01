@@ -157,6 +157,10 @@ struct panfrost_device {
 	struct mutex l2_flush_lock;
 	struct completion l2_clean_comp;
 	atomic_t l2_clean_waiting;
+	bool l2_retention;
+	atomic64_t l2_clean_count;
+	atomic64_t l2_start_no_inv_count;
+	atomic64_t l2_end_no_flush_count;
 
 	struct {
 		struct workqueue_struct *wq;

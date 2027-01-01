@@ -339,6 +339,10 @@ int panfrost_device_init(struct panfrost_device *pfdev)
 	mutex_init(&pfdev->l2_flush_lock);
 	init_completion(&pfdev->l2_clean_comp);
 	atomic_set(&pfdev->l2_clean_waiting, 0);
+	pfdev->l2_retention = true;
+	atomic64_set(&pfdev->l2_clean_count, 0);
+	atomic64_set(&pfdev->l2_start_no_inv_count, 0);
+	atomic64_set(&pfdev->l2_end_no_flush_count, 0);
 	mutex_init(&pfdev->pfdevfreq.opp_lock);
 	INIT_LIST_HEAD(&pfdev->scheduled_jobs);
 	INIT_LIST_HEAD(&pfdev->as_lru_list);
