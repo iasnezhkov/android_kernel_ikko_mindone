@@ -77,7 +77,7 @@ static void panfrost_core_dump_header(struct panfrost_dump_iterator *iter,
 static void
 panfrost_core_dump_registers(struct panfrost_dump_iterator *iter,
 			     struct panfrost_device *pfdev,
-			     u32 as_nr, int slot)
+			     int as_nr, int slot)
 {
 	struct panfrost_dump_registers *dumpreg = iter->data;
 	unsigned int i;
@@ -90,8 +90,14 @@ panfrost_core_dump_registers(struct panfrost_dump_iterator *iter,
 		    panfrost_dump_registers[i] <= JS_BASE + JS_SLOT_STRIDE)
 			js_as_offset = slot * JS_SLOT_STRIDE;
 		else if (panfrost_dump_registers[i] >= MMU_BASE &&
-			 panfrost_dump_registers[i] <= MMU_BASE + MMU_AS_STRIDE)
-			js_as_offset = (as_nr << MMU_AS_SHIFT);
+			 panfrost_dump_registers[i] <= MMU_BASE + MMU_AS_STRIDE) {
+			if (as_nr < 0) {
+				dumpreg->reg = panfrost_dump_registers[i];
+				dumpreg->value = 0;
+				continue;
+			}
+			js_as_offset = ((u32)as_nr << MMU_AS_SHIFT);
+		}
 
 		reg = panfrost_dump_registers[i] + js_as_offset;
 
@@ -107,14 +113,14 @@ void panfrost_core_dump(struct panfrost_job *job)
 	struct panfrost_device *pfdev = job->pfdev;
 	struct panfrost_dump_iterator iter;
 	struct drm_gem_object *dbo;
-	unsigned int n_obj, n_bomap_pages;
+	unsigned int n_obj, n_bomap_pages, dump_bo_count;
 	u64 *bomap, *bomap_start;
 	size_t file_size;
-	u32 as_nr;
+	int as_nr;
 	int slot;
 	int ret, i;
 
-	as_nr = job->mmu->as;
+	as_nr = READ_ONCE(job->mmu->as);
 	slot = panfrost_job_get_slot(job);
 
 	if (!panfrost_dump_core)
@@ -123,17 +129,21 @@ void panfrost_core_dump(struct panfrost_job *job)
 
 	n_obj = 2;
 	n_bomap_pages = 0;
+	dump_bo_count = 0;
 	file_size = ARRAY_SIZE(panfrost_dump_registers) *
 			sizeof(struct panfrost_dump_registers);
 
 	for (i = 0; i < job->bo_count; i++) {
 
 		dbo = job->bos[i];
+		if (to_panfrost_bo(dbo)->is_heap)
+			continue;
 		WARN_ON(!IS_ALIGNED(dbo->size, PAGE_SIZE));
 
 		file_size += dbo->size;
 		n_bomap_pages += dbo->size >> PAGE_SHIFT;
 		n_obj++;
+		dump_bo_count++;
 	}
 
 	if (n_bomap_pages) {
@@ -159,11 +169,11 @@ void panfrost_core_dump(struct panfrost_job *job)
 	iter.hdr->reghdr.major = PANFROSTDUMP_MAJOR;
 	iter.hdr->reghdr.minor = PANFROSTDUMP_MINOR;
 	iter.hdr->reghdr.gpu_id = pfdev->features.id;
-	iter.hdr->reghdr.nbos = job->bo_count;
+	iter.hdr->reghdr.nbos = dump_bo_count;
 
 	panfrost_core_dump_registers(&iter, pfdev, as_nr, slot);
 
-	if (job->bo_count) {
+	if (n_bomap_pages) {
 		bomap_start = bomap = iter.data;
 		memset(bomap, 0, sizeof(*bomap) * n_bomap_pages);
 		panfrost_core_dump_header(&iter, PANFROSTDUMP_BUF_BOMAP,
@@ -178,6 +188,8 @@ void panfrost_core_dump(struct panfrost_job *job)
 		void *vaddr;
 
 		bo = to_panfrost_bo(job->bos[i]);
+		if (bo->is_heap)
+			continue;
 		mapping = job->mappings[i];
 
 		if (!bo->base.sgt) {

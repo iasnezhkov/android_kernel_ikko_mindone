@@ -248,10 +248,9 @@ int panfrost_mmu_as_get(struct panfrost_device *pfdev, struct panfrost_mmu *mmu)
 		list_move(&mmu->list, &pfdev->as_lru_list);
 
 		if (pfdev->as_faulty_mask & mask) {
-
+			pfdev->as_faulty_mask &= ~mask;
 			mmu_write(pfdev, MMU_INT_CLEAR, mask);
 			mmu_write(pfdev, MMU_INT_MASK, ~pfdev->as_faulty_mask);
-			pfdev->as_faulty_mask &= ~mask;
 			panfrost_mmu_enable(pfdev, mmu);
 		}
 
@@ -275,10 +274,10 @@ int panfrost_mmu_as_get(struct panfrost_device *pfdev, struct panfrost_mmu *mmu)
 		as = lru_mmu->as;
 
 		WARN_ON(as < 0);
-		lru_mmu->as = -1;
+		WRITE_ONCE(lru_mmu->as, -1);
 	}
 
-	mmu->as = as;
+	WRITE_ONCE(mmu->as, as);
 	set_bit(as, &pfdev->as_alloc_mask);
 	atomic_set(&mmu->as_count, 1);
 	list_add(&mmu->list, &pfdev->as_lru_list);
@@ -310,7 +309,7 @@ void panfrost_mmu_reset(struct panfrost_device *pfdev)
 	pfdev->as_faulty_mask = 0;
 
 	list_for_each_entry_safe(mmu, mmu_tmp, &pfdev->as_lru_list, list) {
-		mmu->as = -1;
+		WRITE_ONCE(mmu->as, -1);
 		atomic_set(&mmu->as_count, 0);
 		list_del_init(&mmu->list);
 	}
@@ -339,7 +338,8 @@ static void panfrost_mmu_flush_range(struct panfrost_device *pfdev,
 				     struct panfrost_mmu *mmu,
 				     u64 iova, u64 size)
 {
-	if (mmu->as < 0)
+	smp_mb();
+	if (READ_ONCE(mmu->as) < 0)
 		return;
 
 	pm_runtime_get_noresume(pfdev->dev);
@@ -514,9 +514,11 @@ found_mmu:
 	drm_mm_for_each_node(node, &mmu->mm) {
 		if (offset >= node->start &&
 		    offset < (node->start + node->size)) {
-			mapping = drm_mm_node_to_panfrost_mapping(node);
+			struct panfrost_gem_mapping *cand =
+				drm_mm_node_to_panfrost_mapping(node);
 
-			kref_get(&mapping->refcount);
+			if (kref_get_unless_zero(&cand->refcount))
+				mapping = cand;
 			break;
 		}
 	}

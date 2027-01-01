@@ -539,7 +539,7 @@ void nic_rxd_v1_check_wakeup_reason(
 			struct WLAN_MAC_HEADER *prWlanMacHeader =
 				(struct WLAN_MAC_HEADER *)pvHeader;
 
-			if (u2PktLen >= sizeof(struct WLAN_MAC_HEADER) &&
+			if (u2PktLen >= 16 &&
 			    (prWlanMacHeader->u2FrameCtrl & MASK_FRAME_TYPE) ==
 				MAC_FRAME_BLOCK_ACK_REQ) {
 				DBGLOG(RX, STATE,
@@ -549,7 +549,7 @@ void nic_rxd_v1_check_wakeup_reason(
 			}
 		}
 		if (!HAL_RX_STATUS_IS_HEADER_TRAN(prRxStatus)) {
-			if (u2PktLen >= sizeof(struct WLAN_MAC_HEADER)) {
+			if (u2PktLen >= 16) {
 				struct WLAN_MAC_HEADER *prWlanMacHeader =
 					(struct WLAN_MAC_HEADER *)pvHeader;
 

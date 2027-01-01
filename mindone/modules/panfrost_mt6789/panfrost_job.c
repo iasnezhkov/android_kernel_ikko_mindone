@@ -422,11 +422,13 @@ static int panfrost_job_hw_submit(struct panfrost_job *job, int js)
 				job->start_cycles = panfrost_cycle_counter_read(pfdev);
 			}
 
+			job->hw_submitted = true;
 			job_write(pfdev, JS_COMMAND_NEXT(js), JS_COMMAND_START);
 			dev_dbg(pfdev->dev,
 				"JS: Submitting atom %p to js[%d][%d] with head=0x%llx AS %d",
 				job, js, subslot, jc_head, cfg & 0xf);
 		} else {
+			job->hw_submitted = false;
 			job->inv_capture_seq = 0;
 		}
 		spin_unlock_irqrestore(&pfdev->js->job_lock, flags);
@@ -700,10 +702,8 @@ static bool panfrost_job_handle_err(struct panfrost_device *pfdev,
 	panfrost_devfreq_record_idle(&pfdev->pfdevfreq,
 				     !(job->requirements & PANFROST_JD_REQ_FS));
 
-	if (panfrost_exception_needs_reset(pfdev, js_status)) {
-		atomic_set(&pfdev->reset.pending, 1);
-		drm_sched_fault(&pfdev->js->queue[js].sched);
-	}
+	if (panfrost_exception_needs_reset(pfdev, js_status))
+		panfrost_device_schedule_reset(pfdev);
 
 	return signal_fence;
 }
@@ -741,7 +741,8 @@ static u32 panfrost_job_handle_done_irq(struct panfrost_device *pfdev,
 		if (!(status & MK_JS_MASK(j)))
 			continue;
 
-		if (pfdev->jobs[j][0] && !(js_state & MK_JS_MASK(j)) &&
+		if (pfdev->jobs[j][0] && pfdev->jobs[j][0]->hw_submitted &&
+		    !(js_state & MK_JS_MASK(j)) &&
 		    !(next_status & MK_JS_MASK(j))) {
 			if (WARN_ON(!done[j][0]))
 				done[j][0] = panfrost_dequeue_job(pfdev, j);
@@ -801,7 +802,8 @@ static void panfrost_job_handle_irq(struct panfrost_device *pfdev, u32 status)
 
 		if (failed[j]) {
 			failed_signal[j] = panfrost_job_handle_err(pfdev, failed[j], j);
-		} else if (pfdev->jobs[j][0] && !(js_state & MK_JS_MASK(j))) {
+		} else if (pfdev->jobs[j][0] && pfdev->jobs[j][0]->hw_submitted &&
+			   !(js_state & MK_JS_MASK(j))) {
 			if (WARN_ON(!done[j][0]))
 				done[j][0] = panfrost_dequeue_job(pfdev, j);
 			else
@@ -818,8 +820,10 @@ static void panfrost_job_handle_irq(struct panfrost_device *pfdev, u32 status)
 
 		if (pfdev->jobs[j][0]->jc == 0)
 			canceled[j] = panfrost_dequeue_job(pfdev, j);
-		else if (!atomic_read(&pfdev->reset.pending))
+		else if (!atomic_read(&pfdev->reset.pending)) {
+			pfdev->jobs[j][0]->hw_submitted = true;
 			job_write(pfdev, JS_COMMAND_NEXT(j), JS_COMMAND_START);
+		}
 	}
 
 	for (j = 0; j < NUM_JOB_SLOTS; j++) {
