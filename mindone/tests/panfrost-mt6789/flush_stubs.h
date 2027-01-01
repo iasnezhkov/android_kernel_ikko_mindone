@@ -86,6 +86,7 @@ struct panfrost_job_slot {
 	spinlock_t job_lock;
 	atomic64_t submit_seq;
 	u64 clean_inv_done_upto;
+	u64 need_l2_inv_gen;
 	bool need_l2_inv;
 };
 
@@ -107,7 +108,9 @@ struct panfrost_job {
 	u64 jc;
 	u64 submit_seq;
 	u64 inv_capture_seq;
+	u64 inv_gen;
 	bool has_ext_dep;
+	bool did_clean_inv;
 };
 
 enum panfrost_hw_feature {

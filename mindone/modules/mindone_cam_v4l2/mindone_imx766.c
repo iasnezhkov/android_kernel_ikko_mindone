@@ -209,6 +209,24 @@ static const struct imx766_mode imx766_modes[] = {
 		.regs = mindone_imx766_mode_50mp_regs,
 		.num_regs = ARRAY_SIZE(mindone_imx766_mode_50mp_regs),
 	},
+	{
+		.width = 2048,
+		.height = 1536,
+		.crop_top = 0,
+		.crop_height = 6144,
+		.line_length = 14336,
+		.frame_length = 2400,
+		.interval_num = 1,
+		.interval_den = 60,
+		.pixel_rate = IMX766_PCLK_BINNED_HZ,
+		.link_freq_idx = 0,
+		.is_quad_bayer = false,
+		.has_pdaf = true,
+		.pdaf_width_bytes = 1280,
+		.pdaf_height_lines = 384,
+		.regs = mindone_imx766_mode_4_3_binned_regs,
+		.num_regs = ARRAY_SIZE(mindone_imx766_mode_4_3_binned_regs),
+	},
 };
 
 struct mindone_imx766 {

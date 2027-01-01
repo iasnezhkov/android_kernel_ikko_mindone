@@ -1,8 +1,10 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /* SPDX-FileCopyrightText: 2026 The LineageOS Project */
 
-_Static_assert(PANFROST_BOOST_HOLD_MS == 32U,
-	       "PANFROST_BOOST_HOLD_MS must stay at 32 ms: 3 frames at 96 Hz");
+_Static_assert(PANFROST_BOOST_HOLD_MS == 50U,
+	       "PANFROST_BOOST_HOLD_MS must stay at 50 ms: ~5 frames at 96 Hz");
+_Static_assert(PANFROST_COMPUTE_BOOST_HOLD_MS == 128U,
+	       "PANFROST_COMPUTE_BOOST_HOLD_MS must hold pure compute bursts across short pass gaps");
 _Static_assert(PANFROST_PURE_COMPUTE_BUSY_NS == 1500ULL * NSEC_PER_USEC,
 	       "pure-compute boost must arm after 1.5 ms of busy time");
 _Static_assert(PANFROST_COMPUTE_BUSY_NS == 9ULL * NSEC_PER_MSEC,
@@ -173,10 +175,54 @@ int main(void)
 	assert(pf->boost_active);
 	assert(pf->compute_boost);
 	assert(pf->boost_release_work.pending);
-	assert(pf->boost_release_work.delay == PANFROST_BOOST_HOLD_MS);
+	assert(pf->boost_release_work.delay == PANFROST_COMPUTE_BOOST_HOLD_MS);
+	run_release_work(pf);
+	assert(pf->boost_req.val == 1003000);
+	assert(pf->boost_active);
+	assert(pf->compute_boost);
+	assert(pf->boost_release_work.pending);
+	assert(pf->boost_release_work.delay == PANFROST_COMPUTE_BOOST_HOLD_MS);
 	panfrost_devfreq_record_idle(pf, true);
 	assert(pf->busy_count == 0);
 	assert(pf->compute_count == 0);
+	pf->ewma_util = 80;
+	pf->busy_time = 0;
+	pf->idle_time = 0;
+	pf->time_last_update = fake_now_ns;
+	for (int w = 0; w < 4; w++) {
+		fake_now_ns += 16ULL * NSEC_PER_MSEC;
+		panfrost_devfreq_get_dev_status(&dev, &st);
+		assert(pf->boost_release_work.pending);
+		assert(pf->boost_release_work.delay == PANFROST_COMPUTE_BOOST_HOLD_MS);
+	}
+	assert(pf->ewma_util == 0U);
+	assert(pf->boost_active);
+	assert(pf->compute_boost);
+	assert(pf->boost_req.val == 1003000);
+	run_release_work(pf);
+	assert(pf->boost_req.val == 0);
+	assert(!pf->boost_active);
+	assert(!pf->compute_boost);
+	assert(!pf->boost_compute);
+	assert(pf->boost_target_khz == 0U);
+	assert(pf->boost_active_khz == 0U);
+
+	init_fixture(&pfdev, &dev, &df, &clk, &icc);
+	pf->current_frequency = 1003000000UL;
+	pf->boost_active = true;
+	pf->boost_active_khz = 1003000U;
+	pf->boost_target_khz = 1003000U;
+	pf->boost_req.val = 1003000;
+	pf->busy_time = (ktime_t)PANFROST_PURE_COMPUTE_BUSY_NS;
+	panfrost_devfreq_record_busy(pf, true);
+	assert(pf->boost_target_khz == 1003000U);
+	assert(pf->boost_compute);
+	assert(pf->boost_pending);
+	fire_boost_timer(pf);
+	run_boost_work(pf);
+	assert(pf->compute_boost);
+	assert(pf->boost_release_work.delay == PANFROST_COMPUTE_BOOST_HOLD_MS);
+	panfrost_devfreq_record_idle(pf, true);
 
 	init_fixture(&pfdev, &dev, &df, &clk, &icc);
 	pf->busy_time = (ktime_t)PANFROST_PURE_COMPUTE_BUSY_NS;

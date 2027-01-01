@@ -48,6 +48,7 @@ struct panfrost_job_slot {
 	spinlock_t job_lock;
 	atomic64_t submit_seq;
 	u64 clean_inv_done_upto;
+	u64 need_l2_inv_gen;
 	bool need_l2_inv;
 	int irq;
 };
@@ -227,8 +228,7 @@ static bool panfrost_job_has_ext_dep(struct panfrost_device *pfdev,
 	unsigned long index;
 
 	xa_for_each(&job->base.dependencies, index, fence) {
-		if (!dma_fence_is_signaled(fence) &&
-		    !panfrost_fence_is_local(pfdev, fence))
+		if (!panfrost_fence_is_local(pfdev, fence))
 			return true;
 	}
 
@@ -267,34 +267,31 @@ static u32 panfrost_job_select_flush_cfg(struct panfrost_device *pfdev,
 	if (panfrost_has_hw_feature(pfdev, HW_FEATURE_CLEAN_ONLY_SAFE)) {
 		bool need_inv = force_inv ||
 				job->submit_seq > pfdev->js->clean_inv_done_upto;
-		u32 end_cfg = JS_CONFIG_END_FLUSH_CLEAN;
-
-		if (!job->has_ext_dep && inv_shader_other &&
-		    (job->requirements & PANFROST_JD_REQ_END_NO_FLUSH))
-			end_cfg = JS_CONFIG_END_FLUSH_NO_ACTION;
-
-		if (!force_inv && inv_shader_other &&
-		    (job->requirements & PANFROST_JD_REQ_START_NO_INV))
-			need_inv = false;
 
 		if (need_inv) {
 			job->inv_capture_seq =
 				(u64)atomic64_read_acquire(&pfdev->js->submit_seq);
-			pfdev->js->need_l2_inv = false;
-			return JS_CONFIG_START_FLUSH_CLEAN_INVALIDATE | end_cfg;
+			job->inv_gen = pfdev->js->need_l2_inv_gen;
+			job->did_clean_inv = true;
+			return JS_CONFIG_START_FLUSH_CLEAN_INVALIDATE |
+			       JS_CONFIG_END_FLUSH_CLEAN;
 		}
 
 		job->inv_capture_seq = 0;
+		job->did_clean_inv = false;
 		return (inv_shader_other ?
 			JS_CONFIG_START_FLUSH_INV_SHADER_OTHER :
-			JS_CONFIG_START_FLUSH_CLEAN_INVALIDATE) | end_cfg;
+			JS_CONFIG_START_FLUSH_CLEAN_INVALIDATE) |
+		       JS_CONFIG_END_FLUSH_CLEAN;
 	}
 
 	job->inv_capture_seq = 0;
-	pfdev->js->need_l2_inv = false;
+	job->inv_gen = pfdev->js->need_l2_inv_gen;
+	job->did_clean_inv = true;
 	flush_cfg = JS_CONFIG_START_FLUSH_CLEAN_INVALIDATE |
 		    JS_CONFIG_END_FLUSH_CLEAN_INVALIDATE;
-	if (panfrost_has_hw_feature(pfdev, HW_FEATURE_FLUSH_REDUCTION))
+	if (!force_inv &&
+	    panfrost_has_hw_feature(pfdev, HW_FEATURE_FLUSH_REDUCTION))
 		flush_cfg |= JS_CONFIG_ENABLE_FLUSH_REDUCTION;
 	return flush_cfg;
 }
@@ -307,6 +304,7 @@ void panfrost_job_force_l2_inv(struct panfrost_device *pfdev)
 		return;
 
 	spin_lock_irqsave(&pfdev->js->job_lock, flags);
+	pfdev->js->need_l2_inv_gen++;
 	pfdev->js->need_l2_inv = true;
 	pfdev->js->clean_inv_done_upto = 0;
 	spin_unlock_irqrestore(&pfdev->js->job_lock, flags);
@@ -316,13 +314,18 @@ static void panfrost_job_complete_flush(struct panfrost_device *pfdev,
 					struct panfrost_job *job)
 {
 	if (job->done_fence->error) {
+		pfdev->js->need_l2_inv_gen++;
 		pfdev->js->need_l2_inv = true;
+		pfdev->js->clean_inv_done_upto = 0;
 		return;
 	}
 
-	if (job->jc &&
-	    job->inv_capture_seq > pfdev->js->clean_inv_done_upto)
-		pfdev->js->clean_inv_done_upto = job->inv_capture_seq;
+	if (job->jc && job->did_clean_inv &&
+	    job->inv_gen == pfdev->js->need_l2_inv_gen) {
+		pfdev->js->need_l2_inv = false;
+		if (job->inv_capture_seq > pfdev->js->clean_inv_done_upto)
+			pfdev->js->clean_inv_done_upto = job->inv_capture_seq;
+	}
 }
 
 static int panfrost_job_hw_submit(struct panfrost_job *job, int js)
@@ -680,12 +683,17 @@ static bool panfrost_job_handle_err(struct panfrost_device *pfdev,
 		job->jc = job_read(pfdev, JS_TAIL_LO(js)) |
 			  ((u64)job_read(pfdev, JS_TAIL_HI(js)) << 32);
 		signal_fence = false;
-	} else if (js_status == DRM_PANFROST_EXCEPTION_TERMINATED) {
-		dma_fence_set_error(job->done_fence, -ECANCELED);
-		job->jc = 0;
-	} else if (panfrost_exception_is_fault(js_status)) {
-		dma_fence_set_error(job->done_fence, -EINVAL);
-		job->jc = 0;
+	} else {
+		if (js_status == DRM_PANFROST_EXCEPTION_TERMINATED) {
+			dma_fence_set_error(job->done_fence, -ECANCELED);
+			job->jc = 0;
+		} else if (panfrost_exception_is_fault(js_status)) {
+			dma_fence_set_error(job->done_fence, -EINVAL);
+			job->jc = 0;
+		}
+		pfdev->js->need_l2_inv_gen++;
+		pfdev->js->need_l2_inv = true;
+		pfdev->js->clean_inv_done_upto = 0;
 	}
 
 	panfrost_mmu_as_put(pfdev, job->mmu);

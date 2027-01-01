@@ -219,6 +219,8 @@ ORDERED_BODIES = (
       '(pfdevfreq->boost_target_khz ||',
       'pfdevfreq->boost_active_khz) &&',
       '!pfdevfreq->boost_pending &&',
+      '!pfdevfreq->boost_compute &&',
+      '!READ_ONCE(pfdevfreq->compute_boost) &&',
       'pfdevfreq->busy_count == 0)',
       'mod_delayed_work(system_highpri_wq,',
       '&pfdevfreq->boost_release_work,',
@@ -316,14 +318,18 @@ ORDERED_BODIES = (
       'pfdevfreq->ewma_util >=',
       'pfdevfreq->gov_data.upthreshold);',
       'cur_freq = READ_ONCE(pfdevfreq->current_frequency);',
-      'if (fast_hz && cur_freq < fast_hz && sustained) {',
+      'if (fast_hz && sustained &&',
+      '(cur_freq < fast_hz ||',
+      '(pure_compute && !READ_ONCE(pfdevfreq->compute_boost)))) {',
       'want_khz = min_t(u32, PANFROST_COMPUTE_BOOST_KHZ,',
       '(u32)(fast_hz / 1000UL));',
       'compute_arm = pure_compute;',
       'if (idle_ns > PANFROST_BOOST_IDLE_GAP_NS &&',
       'cur_freq < PANFROST_BOOST_FREQ_HZ)',
       'want_khz = PANFROST_BOOST_FREQ_KHZ;',
-      'if (want_khz > pfdevfreq->boost_target_khz) {',
+      'if (want_khz > pfdevfreq->boost_target_khz ||',
+      '(compute_arm && !pfdevfreq->boost_compute &&',
+      'want_khz >= pfdevfreq->boost_target_khz)) {',
       'pfdevfreq->boost_target_khz = want_khz;',
       'pfdevfreq->boost_pending = true;',
       'pfdevfreq->boost_compute = compute_arm;',
@@ -365,35 +371,42 @@ ORDERED_BODIES = (
       'if (panfrost_has_hw_feature(pfdev, HW_FEATURE_CLEAN_ONLY_SAFE)) {',
       'bool need_inv = force_inv ||',
       'job->submit_seq > pfdev->js->clean_inv_done_upto;',
-      'u32 end_cfg = JS_CONFIG_END_FLUSH_CLEAN;',
-      'if (!job->has_ext_dep && inv_shader_other &&',
-      '(job->requirements & PANFROST_JD_REQ_END_NO_FLUSH))',
-      'end_cfg = JS_CONFIG_END_FLUSH_NO_ACTION;',
-      'if (!force_inv && inv_shader_other &&',
-      '(job->requirements & PANFROST_JD_REQ_START_NO_INV))',
-      'need_inv = false;',
       'if (need_inv) {',
       'atomic64_read_acquire(&pfdev->js->submit_seq);',
-      'pfdev->js->need_l2_inv = false;',
-      'return JS_CONFIG_START_FLUSH_CLEAN_INVALIDATE | end_cfg;',
+      'job->inv_gen = pfdev->js->need_l2_inv_gen;',
+      'job->did_clean_inv = true;',
+      'return JS_CONFIG_START_FLUSH_CLEAN_INVALIDATE |',
+      'JS_CONFIG_END_FLUSH_CLEAN;',
       'return (inv_shader_other ?',
       'JS_CONFIG_START_FLUSH_INV_SHADER_OTHER :',
-      'JS_CONFIG_START_FLUSH_CLEAN_INVALIDATE) | end_cfg;',
-      'pfdev->js->need_l2_inv = false;',
+      'JS_CONFIG_START_FLUSH_CLEAN_INVALIDATE) |',
+      'JS_CONFIG_END_FLUSH_CLEAN;',
+      'job->did_clean_inv = true;',
       'JS_CONFIG_END_FLUSH_CLEAN_INVALIDATE;',
       'JS_CONFIG_ENABLE_FLUSH_REDUCTION;')),
+    ('panfrost_job.c', 'panfrost_job_handle_err',
+     ('if (js_status == DRM_PANFROST_EXCEPTION_STOPPED) {',
+      'signal_fence = false;',
+      'pfdev->js->need_l2_inv_gen++;',
+      'pfdev->js->need_l2_inv = true;',
+      'pfdev->js->clean_inv_done_upto = 0;')),
     ('panfrost_job.c', 'panfrost_job_force_l2_inv',
      ('if (!pfdev->js)',
       'spin_lock_irqsave(&pfdev->js->job_lock, flags);',
+      'pfdev->js->need_l2_inv_gen++;',
       'pfdev->js->need_l2_inv = true;',
       'pfdev->js->clean_inv_done_upto = 0;',
       'spin_unlock_irqrestore(&pfdev->js->job_lock, flags);')),
     ('panfrost_job.c', 'panfrost_job_complete_flush',
      ('if (job->done_fence->error) {',
+      'pfdev->js->need_l2_inv_gen++;',
       'pfdev->js->need_l2_inv = true;',
+      'pfdev->js->clean_inv_done_upto = 0;',
       'return;',
-      'if (job->jc &&',
-      'job->inv_capture_seq > pfdev->js->clean_inv_done_upto)',
+      'if (job->jc && job->did_clean_inv &&',
+      'job->inv_gen == pfdev->js->need_l2_inv_gen) {',
+      'pfdev->js->need_l2_inv = false;',
+      'if (job->inv_capture_seq > pfdev->js->clean_inv_done_upto)',
       'pfdev->js->clean_inv_done_upto = job->inv_capture_seq;')),
     ('panfrost_job.c', 'panfrost_job_init',
      ('js->need_l2_inv = true;',
@@ -613,7 +626,6 @@ SOURCE_INVARIANTS = (
         'DRM_PANFROST_PARAM_SELECTED_COHERENCY_EXT',
         'DRM_PANFROST_PARAM_SUBMIT_CAPS_EXT',
         'PANFROST_SUBMIT_CAP_RW_SPLIT',
-        'PANFROST_SUBMIT_CAP_L2_HINT',
         'PANFROST_JD_REQ_RW_SPLIT',
         'PANFROST_JD_REQ_END_NO_FLUSH',
         'PANFROST_JD_REQ_START_NO_INV',
@@ -675,6 +687,7 @@ SOURCE_INVARIANTS = (
         'int panfrost_mmu_as_get(',
         'as = -EBUSY;',
         'static void mmu_unmap_range(',
+        'AS_MEMATTR_AARCH64_INNER_ALLOC_IMPL;',
         'goto err_unmap_pages;',
         'if (sgt->sgl)',
         'shmem_read_folio(mapping, pg)',
@@ -760,10 +773,11 @@ SOURCE_INVARIANTS = (
         '#define PANFROST_MID_BW_FREQ_HZ\t\t545000000UL',
         '#define PANFROST_BOOST_IDLE_GAP_NS\t(40ULL * NSEC_PER_MSEC)',
         '#define PANFROST_BOOST_DELAY_NS\t\t(1500ULL * NSEC_PER_USEC)',
-        '#define PANFROST_BOOST_HOLD_MS\t\t32U',
+        '#define PANFROST_BOOST_HOLD_MS\t\t50U',
+        '#define PANFROST_COMPUTE_BOOST_HOLD_MS\t128U',
         '#define PANFROST_GPU_PERF_BW_UTIL\t45U',
-        '#define PANFROST_GOV_UPTHRESHOLD\t45U',
-        '#define PANFROST_GOV_DOWNDIFFERENTIAL\t10U',
+        '#define PANFROST_GOV_UPTHRESHOLD\t30U',
+        '#define PANFROST_GOV_DOWNDIFFERENTIAL\t8U',
         '.polling_ms = 16,',
         'pfdevfreq->min_freq = min_freq;',
         'status->total_time >= 100 ? status->busy_time / (status->total_time / 100) : 0,',
@@ -1516,8 +1530,8 @@ def run_devfreq_unit_test(tree, work, compiler):
                        check=True, timeout=60)
         subprocess.run([str(out)], check=True, timeout=60)
     print('PASS devfreq_boost: 1.5 ms hrtimer arm, pure-compute 1003 MHz + compute_boost, UI fragment drops the '
-          'speculative compute boost until 9 ms sustained, 32 ms hold, two-tier 0->790k->1003k, fast_rate clamp, '
-          'suspend/resume/fini timer+work cancel-order')
+          'speculative compute boost until 9 ms sustained, 50 ms UI / 128 ms compute hold (compute exempt from '
+          '4-window early release), two-tier 0->790k->1003k, fast_rate clamp, suspend/resume/fini timer+work cancel-order')
 
 
 def run_flush_unit_test(tree, work, compiler):
@@ -1554,10 +1568,10 @@ def run_flush_unit_test(tree, work, compiler):
                     '-fsanitize=address,undefined', str(src), '-o', str(out)],
                    check=True, timeout=60)
     subprocess.run([str(out)], check=True, timeout=60)
-    print('PASS flush_coherency: G57 CLEAN_ONLY_SAFE end-clean + submit_seq/clean_inv_done_upto + INV_SHADER_OTHER + '
-          'END_NO_FLUSH/START_NO_INV requirements gated on the L2_HINT feature pair + '
-          'END_NO_FLUSH falls back to end-clean without FLUSH_INV_SHADER_OTHER + ext_dep force-inv + '
-          'panfrost_job_force_l2_inv + faulted-job need_l2_inv recovery overriding START_NO_INV + legacy fallback')
+    print('PASS flush_coherency: G57 CLEAN_ONLY_SAFE always end-clean + submit_seq/clean_inv_done_upto + '
+          'INV_SHADER_OTHER + END_NO_FLUSH/START_NO_INV ignored + completion-time need_l2_inv_gen clearing + '
+          'ext_dep (incl signaled) force-inv + panfrost_job_force_l2_inv + fault recovery + '
+          'FLUSH_REDUCTION restricted to legacy non-CLEAN_ONLY_SAFE')
 
 
 def main():

@@ -980,6 +980,9 @@ static void isp6s_calc_meta_fmt(u32 req_sz, u32 *bpl, u32 *height, u32 *sizeimag
 	if (sz == 1280U * 288U) {
 		*bpl = 1280U;
 		*height = 288U;
+	} else if (sz == 1280U * 384U) {
+		*bpl = 1280U;
+		*height = 384U;
 	} else if (sz == 2560U * 576U) {
 		*bpl = 2560U;
 		*height = 576U;

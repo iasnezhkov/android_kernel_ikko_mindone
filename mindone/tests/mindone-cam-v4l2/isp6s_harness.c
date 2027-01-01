@@ -868,6 +868,8 @@ static void case_mutual_exclusion_and_pm(void)
 	assert(bpl == 2560U && h == 768U && sz == 2560U * 768U);
 	isp6s_calc_meta_fmt(1280U * 288U, &bpl, &h, &sz);
 	assert(bpl == 1280U && h == 288U && sz == 1280U * 288U);
+	isp6s_calc_meta_fmt(1280U * 384U, &bpl, &h, &sz);
+	assert(bpl == 1280U && h == 384U && sz == 1280U * 384U);
 
 	isp->larb13_dev = NULL;
 	isp->larb16_dev = NULL;

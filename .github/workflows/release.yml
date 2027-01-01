@@ -37,6 +37,11 @@ on:
         required: false
         type: boolean
         default: false
+      optin_modules:
+        description: Optional space-separated opt-in module groups to build and bundle (mindone_cam_v4l2 panfrost_mt6789)
+        required: false
+        type: string
+        default: ''
 
 permissions:
   contents: write
@@ -59,6 +64,7 @@ jobs:
           RELEASE_TAG: ${{ github.event.release.tag_name }}
           IN_TAG: ${{ inputs.tag }}
           IN_REF: ${{ inputs.ref }}
+          IN_OPTIN: ${{ inputs.optin_modules }}
         run: |
           set -euo pipefail
           if [ "$EVENT_NAME" = "release" ]; then
@@ -76,8 +82,27 @@ jobs:
             echo "FATAL: invalid ref '$REF'" >&2
             exit 1
           fi
+          OPTIN_NORM=""
+          OPTIN_SEEN=" "
+          if [ "$EVENT_NAME" != "release" ] && [ -n "${IN_OPTIN:-}" ]; then
+            if [[ "$IN_OPTIN" == *$'\n'* || "$IN_OPTIN" == *$'\r'* ]]; then
+              echo "FATAL: optin_modules must not contain newlines" >&2
+              exit 1
+            fi
+            for tok in $IN_OPTIN; do
+              case "$tok" in
+                mindone_cam_v4l2|panfrost_mt6789) ;;
+                *) echo "FATAL: disallowed optin_modules token: $tok" >&2; exit 1 ;;
+              esac
+              if [[ "$OPTIN_SEEN" != *" $tok "* ]]; then
+                OPTIN_SEEN="${OPTIN_SEEN}${tok} "
+                OPTIN_NORM="${OPTIN_NORM:+${OPTIN_NORM} }${tok}"
+              fi
+            done
+          fi
           printf 'tag=%s\n' "$TAG" >> "$GITHUB_OUTPUT"
           printf 'ref=%s\n' "$REF" >> "$GITHUB_OUTPUT"
+          printf 'optin_modules=%s\n' "$OPTIN_NORM" >> "$GITHUB_OUTPUT"
 
       - name: Checkout kernel source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -323,15 +348,24 @@ jobs:
           PY
 
       - name: Build device DTB, DTBO, and vendor modules
+        env:
+          OPTIN_MODULES: ${{ steps.meta.outputs.optin_modules }}
         run: |
           set -euo pipefail
           cd ws
-          tools/bazel build \
-            --config=stamp \
-            //common:gki_aarch64_protected_module_names \
-            //common/mindone:mindone \
-            //common/mindone:mindone_modules_install \
+          TARGETS=(
+            //common:gki_aarch64_protected_module_names
+            //common/mindone:mindone
+            //common/mindone:mindone_modules_install
             //common/mindone:mindone_dtbo
+          )
+          for grp in $OPTIN_MODULES; do
+            case "$grp" in
+              mindone_cam_v4l2) TARGETS+=(//common/mindone/modules:mindone_open_camera_modules) ;;
+              panfrost_mt6789) TARGETS+=(//common/mindone/modules:mindone_open_gpu_modules) ;;
+            esac
+          done
+          tools/bazel build --config=stamp "${TARGETS[@]}"
 
       - name: Assemble and verify release bundle
         id: bundle
@@ -340,6 +374,7 @@ jobs:
           ACK_TAG: ${{ steps.gki.outputs.ack_tag }}
           ACK_COMMIT: ${{ steps.gki.outputs.ack_commit }}
           GKI_BUILD_ID: ${{ steps.gki.outputs.build_id }}
+          OPTIN_MODULES: ${{ steps.meta.outputs.optin_modules }}
         run: |
           set -euo pipefail
           cd ws
@@ -417,6 +452,71 @@ jobs:
             bazel-bin/common/mindone/mindone/mindone.dtb \
             bazel-bin/common/mindone/mindone/mindone-overlay.dtbo
 
+          if [ -n "${OPTIN_MODULES:-}" ]; then
+            OPTIN_WORK="$RUNNER_TEMP/optin-work"
+            rm -rf "$OPTIN_WORK"
+            mkdir -p "$OPTIN_WORK" "$KIT/optin"
+            DT_CC=""
+            for dt_cand in \
+              prebuilts/clang/host/linux-x86/clang-*/bin/clang.real \
+              prebuilts/clang/host/linux-x86/clang-*/bin/clang-[0-9]* \
+              "$(command -v cpp 2>/dev/null || true)" \
+              "$(command -v gcc 2>/dev/null || true)" \
+              "$(command -v clang 2>/dev/null || true)" \
+              prebuilts/clang/host/linux-x86/clang-*/bin/clang; do
+              [ -n "$dt_cand" ] && [ -x "$dt_cand" ] || continue
+              if "$dt_cand" -E -nostdinc -undef -D__DTS__ -x assembler-with-cpp - </dev/null >/dev/null 2>&1; then
+                DT_CC="$dt_cand"
+                break
+              fi
+            done
+            [ -n "$DT_CC" ] || { echo "FATAL: no C preprocessor for opt-in DTBO" >&2; exit 1; }
+            for grp in $OPTIN_MODULES; do
+              expected_kos=()
+              case "$grp" in
+                mindone_cam_v4l2)
+                  grp_target="//common/mindone/modules:mindone_open_camera_modules"
+                  expected_kos=(mindone_imx766.ko dw9800w_vcm.ko mtk_seninf_isp6s.ko mtk_isp6s_v4l2.ko mindone_flash_gpio.ko)
+                  dtso_src="common/mindone/dts/mindone-camera-open.dtso"
+                  dtbo_name="mindone-camera-open.dtbo"
+                  ;;
+                panfrost_mt6789)
+                  grp_target="//common/mindone/modules:mindone_open_gpu_modules"
+                  expected_kos=(gpu-sched.ko panfrost_mt6789.ko mtk_regulator_coupler_mt6789.ko)
+                  dtso_src="common/mindone/dts/mindone-panfrost.dtso"
+                  dtbo_name="mindone-panfrost.dtbo"
+                  ;;
+              esac
+              grp_dir="$KIT/optin/$grp"
+              mkdir -p "$grp_dir"
+              while IFS= read -r ko_path; do
+                [ -n "$ko_path" ] || continue
+                case "$ko_path" in
+                  *.ko)
+                    case "$ko_path" in */unstripped/*) continue ;; esac
+                    [ -f "$ko_path" ] && cp -Lf "$ko_path" "$grp_dir/"
+                    ;;
+                esac
+              done < <(tools/bazel cquery --config=stamp --output=files "$grp_target")
+              for ko_name in "${expected_kos[@]}"; do
+                if [ ! -f "$grp_dir/$ko_name" ]; then
+                  found_ko="$(find -L bazel-bin/common/mindone/modules -name "$ko_name" -type f -not -path '*/unstripped/*' | head -n 1 || true)"
+                  [ -n "$found_ko" ] || { echo "FATAL: missing opt-in module $ko_name for $grp" >&2; exit 1; }
+                  cp -Lf "$found_ko" "$grp_dir/$ko_name"
+                fi
+              done
+              "$DT_CC" -E -nostdinc -undef -D__DTS__ -x assembler-with-cpp \
+                -I common/mindone/dts -I common/mindone/dts/include -I common/include \
+                "$dtso_src" -o "$OPTIN_WORK/${grp}.pp"
+              dtc -@ -I dts -O dtb -o "$grp_dir/$dtbo_name" "$OPTIN_WORK/${grp}.pp"
+              if command -v fdtoverlay >/dev/null 2>&1; then
+                fdtoverlay -i "$KIT/dtb/mindone.dtb" -o "$OPTIN_WORK/merged-${grp}.dtb" \
+                  bazel-bin/common/mindone/mindone/mindone-overlay.dtbo "$grp_dir/$dtbo_name"
+              fi
+            done
+            rm -rf "$OPTIN_WORK"
+          fi
+
           SRC_COMMIT=$(git -C common rev-parse HEAD)
           KERNEL_RELEASE=$(sed -n 's/^kernel_release=//p' "$KIT/gki-info.txt")
           grep -aFq "Linux version $KERNEL_RELEASE" "$KIT/Image"
@@ -443,7 +543,28 @@ jobs:
           fi
           rm -rf "$DEPMOD_STAGE"
 
-          python3 -B - "$KIT" "$KERNEL_RELEASE" "$TAG" "$SRC_COMMIT" "$ACK_TAG" "$ACK_COMMIT" "$GKI_BUILD_ID" <<'PY'
+          if [ -n "${OPTIN_MODULES:-}" ]; then
+            OPTIN_DEPMOD="$RUNNER_TEMP/depmod-optin-stage"
+            OPTIN_DEPMOD_LOG="$RUNNER_TEMP/depmod-optin.log"
+            rm -rf "$OPTIN_DEPMOD"
+            mkdir -p "$OPTIN_DEPMOD/lib/modules/$KERNEL_RELEASE"
+            cp -f "$KIT/modules"/*.ko "$OPTIN_DEPMOD/lib/modules/$KERNEL_RELEASE/"
+            find "$KIT/optin" -name '*.ko' -type f -exec cp -f {} "$OPTIN_DEPMOD/lib/modules/$KERNEL_RELEASE/" \;
+            cp -f "$KIT/modules.builtin" "$KIT/modules.builtin.modinfo" "$OPTIN_DEPMOD/lib/modules/$KERNEL_RELEASE/"
+            : > "$OPTIN_DEPMOD/lib/modules/$KERNEL_RELEASE/modules.order"
+            if ! "$DEPMOD_BIN" -b "$OPTIN_DEPMOD" -e -E "$KIT/vmlinux.symvers" -F "$KIT/System.map" "$KERNEL_RELEASE" >"$OPTIN_DEPMOD_LOG" 2>&1; then
+              cat "$OPTIN_DEPMOD_LOG" >&2
+              exit 1
+            fi
+            if grep -vE 'rust_binder\.ko disagrees about version of symbol _R[A-Za-z0-9_]+' "$OPTIN_DEPMOD_LOG" \
+              | grep -iE 'unknown[[:space:]]+symbol|unresolved[[:space:]]+symbol|needs[[:space:]]+unknown|disagrees|disagreement|version[[:space:]]+(mismatch|conflict)'; then
+              cat "$OPTIN_DEPMOD_LOG" >&2
+              exit 1
+            fi
+            rm -rf "$OPTIN_DEPMOD"
+          fi
+
+          python3 -B - "$KIT" "$KERNEL_RELEASE" "$TAG" "$SRC_COMMIT" "$ACK_TAG" "$ACK_COMMIT" "$GKI_BUILD_ID" "${OPTIN_MODULES:-}" <<'PY'
           import hashlib
           import json
           import re
@@ -454,6 +575,7 @@ jobs:
           kit = Path(sys.argv[1])
           krel = sys.argv[2]
           tag, src_commit, ack_tag, ack_commit, gki_build_id = sys.argv[3:8]
+          optin_groups = sys.argv[8].split() if len(sys.argv) > 8 and sys.argv[8].strip() else []
 
           m_kmi = re.match(r"^(\d+\.\d+\.\d+-android\d+-\d+)-.*(-4k)$", krel)
           if not m_kmi:
@@ -526,9 +648,59 @@ jobs:
                   "dtbo.img": sha256_of(kit / "dtbo.img"),
               },
           }
+          if optin_groups:
+              optin_targets = {
+                  "mindone_cam_v4l2": "//common/mindone/modules:mindone_open_camera_modules",
+                  "panfrost_mt6789": "//common/mindone/modules:mindone_open_gpu_modules",
+              }
+              optin_summary = {}
+              for grp in optin_groups:
+                  gdir = kit / "optin" / grp
+                  assert gdir.is_dir(), f"missing optin dir for {grp}"
+                  g_kos = sorted(gdir.glob("*.ko"))
+                  g_dtbos = sorted(gdir.glob("*.dtbo"))
+                  assert g_kos and g_dtbos, f"missing optin artifacts for {grp}"
+                  mod_entries, dtbo_entries, sum_lines = [], [], []
+                  for ko in g_kos:
+                      vm = subprocess.check_output(["modinfo", "-F", "vermagic", str(ko)], text=True).strip()
+                      if not vendor_vm_re.match(vm):
+                          raise SystemExit(f"opt-in vermagic mismatch in {grp}/{ko.name}: {vm!r}")
+                      digest = sha256_of(ko)
+                      mod_entries.append({"file": ko.name, "vermagic": vm, "sha256": digest})
+                      sum_lines.append(f"{digest}  {ko.name}")
+                  for dtbo in g_dtbos:
+                      digest = sha256_of(dtbo)
+                      dtbo_entries.append({"file": dtbo.name, "sha256": digest})
+                      sum_lines.append(f"{digest}  {dtbo.name}")
+                  g_manifest = {
+                      "schema": "mindone-kernel-optin-v1",
+                      "group": grp,
+                      "bazel_target": optin_targets[grp],
+                      "tag": tag,
+                      "kernel_release": krel,
+                      "modules": mod_entries,
+                      "dtbos": dtbo_entries,
+                  }
+                  (gdir / "manifest.json").write_text(json.dumps(g_manifest, indent=2) + "\n", encoding="utf-8")
+                  sum_lines.append(f"{sha256_of(gdir / 'manifest.json')}  manifest.json")
+                  (gdir / "SHA256SUMS").write_text("\n".join(sorted(sum_lines)) + "\n", encoding="utf-8")
+                  optin_summary[grp] = {
+                      "bazel_target": optin_targets[grp],
+                      "modules": [m["file"] for m in mod_entries],
+                      "dtbos": [d["file"] for d in dtbo_entries],
+                      "manifest_sha256": sha256_of(gdir / "manifest.json"),
+                  }
+              manifest["optin_modules"] = optin_summary
           (kit / "build-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
           print(json.dumps(manifest, indent=2))
           PY
+
+          if [ -d "$KIT/optin" ]; then
+            for grp in $OPTIN_MODULES; do
+              (cd "$KIT/optin/$grp" && sha256sum -c SHA256SUMS)
+            done
+            cp -r "$KIT/optin" "$REL_DIR/optin"
+          fi
 
           tar -C "$RUNNER_TEMP" -czf "$REL_DIR/${KIT_NAME}.tar.gz" "$KIT_NAME"
           command -v zstd >/dev/null 2>&1 || { sudo apt-get update && sudo apt-get install -y --no-install-recommends zstd; }
@@ -681,6 +853,9 @@ jobs:
           gcloud storage cp "${KIT_NAME}.tar.zst" "${DEST}/${KIT_NAME}.tar.zst"
           gcloud storage cp build-manifest.json "${DEST}/build-manifest.json"
           gcloud storage cp SHA256SUMS "${DEST}/SHA256SUMS"
+          if [ -d optin ]; then
+            gcloud storage cp --recursive optin "${DEST}/"
+          fi
           if [ "$PROMOTE_LATEST" = "true" ]; then
             printf '%s  mindone-kernel-6.18.tar.zst\n' "$ZST_SHA" > mindone-kernel-6.18.tar.zst.sha256
             gcloud storage cp "${KIT_NAME}.tar.zst" "gs://${GCP_ASSETS_BUCKET}/kernel/mindone-kernel-6.18.tar.zst"

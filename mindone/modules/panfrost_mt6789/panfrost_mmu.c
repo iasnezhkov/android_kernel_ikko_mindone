@@ -46,7 +46,7 @@ static u64 mair_to_memattr(u64 mair, bool coherent)
 				   AS_MEMATTR_AARCH64_INNER_ALLOC_EXPL(false, false);
 		} else {
 			out_attr = AS_MEMATTR_AARCH64_INNER_OUTER_WB |
-				   AS_MEMATTR_AARCH64_INNER_ALLOC_EXPL(inner & 1, inner & 2);
+				   AS_MEMATTR_AARCH64_INNER_ALLOC_IMPL;
 
 			if (!coherent)
 				out_attr |= AS_MEMATTR_AARCH64_SH_MIDGARD_INNER;

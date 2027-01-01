@@ -459,12 +459,17 @@ static void case_modes_and_regs(void)
 	struct mindone_imx766 *sensor = setup_sensor(&adap, &client);
 	size_t i;
 
-	assert(ARRAY_SIZE(imx766_modes) == 5);
+	assert(ARRAY_SIZE(imx766_modes) == 6);
 	for (i = 0; i < ARRAY_SIZE(imx766_modes); i++) {
 		const struct imx766_mode *m = &imx766_modes[i];
 		u16 fll = find_reg16(m->regs, m->num_regs, 0x0340);
+		u16 y_sta = find_reg16(m->regs, m->num_regs, 0x0346);
+		u16 y_end = find_reg16(m->regs, m->num_regs, 0x034a);
 		u16 x_out = find_reg16(m->regs, m->num_regs, 0x034c);
 		u16 y_out = find_reg16(m->regs, m->num_regs, 0x034e);
+		u16 dig_w = find_reg16(m->regs, m->num_regs, 0x040c);
+		u16 dig_h = find_reg16(m->regs, m->num_regs, 0x040e);
+		u8 pdaf_en = find_reg8(m->regs, m->num_regs, 0x30b4);
 		u16 cit = find_reg16(m->regs, m->num_regs, 0x0202);
 		u64 denom = (u64)m->line_length * (u64)m->frame_length;
 		u64 actual_fps_x100 = (m->pixel_rate * 100ULL) / denom;
@@ -472,8 +477,13 @@ static void case_modes_and_regs(void)
 		s64 diff = (s64)actual_fps_x100 - (s64)expected_fps_x100;
 
 		assert(fll == m->frame_length);
+		assert(y_sta == m->crop_top);
+		assert(y_end == m->crop_top + m->crop_height - 1U);
 		assert(x_out == m->width);
 		assert(y_out == m->height);
+		assert(dig_w == m->width);
+		assert(dig_h == m->height);
+		assert(pdaf_en == (m->has_pdaf ? 1U : 0U));
 		assert(cit <= m->frame_length - IMX766_SHUTTER_MARGIN);
 		assert(find_reg8(m->regs, m->num_regs, 0x0112) == 0x0a);
 		assert(find_reg8(m->regs, m->num_regs, 0x0113) == 0x0a);
@@ -519,6 +529,35 @@ static void case_modes_and_regs(void)
 	assert(fd.num_entries == 2);
 	assert(fd.entry[0].bus.csi2.dt == MINDONE_CSI2_DT_RAW10);
 	assert(fd.entry[1].bus.csi2.dt == MINDONE_CSI2_DT_PDAF);
+
+	fmt.format.width = 2048;
+	fmt.format.height = 1536;
+	assert(imx766_set_pad_format(&sensor->sd, sensor->sd.active_state, &fmt) == 0);
+	assert(sensor->cur_mode == &imx766_modes[5]);
+	assert(sensor->cur_mode->crop_top == 0 && sensor->cur_mode->crop_height == 6144);
+	assert(sensor->cur_mode->pdaf_width_bytes == 1280 &&
+	       sensor->cur_mode->pdaf_height_lines == 384);
+
+	memset(&fi, 0, sizeof(fi));
+	fi.which = V4L2_SUBDEV_FORMAT_ACTIVE;
+	fi.interval.numerator = 1;
+	fi.interval.denominator = 120;
+	assert(imx766_set_frame_interval(&sensor->sd, sensor->sd.active_state, &fi) == 0);
+	assert(sensor->cur_mode == &imx766_modes[5]);
+	assert(fi.interval.denominator == 60);
+
+	struct v4l2_subdev_selection sel;
+	memset(&sel, 0, sizeof(sel));
+	sel.which = V4L2_SUBDEV_FORMAT_ACTIVE;
+	sel.target = V4L2_SEL_TGT_CROP;
+	assert(imx766_get_selection(&sensor->sd, sensor->sd.active_state, &sel) == 0);
+	assert(sel.r.top == 0 && sel.r.height == 6144 && sel.r.width == 8192);
+
+	memset(&fd, 0, sizeof(fd));
+	assert(imx766_get_frame_desc(&sensor->sd, 0, &fd) == 0);
+	assert(fd.num_entries == 2);
+	assert(fd.entry[1].bus.csi2.dt == MINDONE_CSI2_DT_PDAF);
+	assert(fd.entry[1].length == 1280U * 384U);
 
 	fmt.format.width = 8192;
 	fmt.format.height = 6144;

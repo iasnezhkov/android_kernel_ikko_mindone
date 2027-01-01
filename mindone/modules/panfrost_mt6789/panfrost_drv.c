@@ -140,9 +140,6 @@ static int panfrost_ioctl_get_param(struct drm_device *ddev, void *data, struct 
 
 	case DRM_PANFROST_PARAM_SUBMIT_CAPS_EXT:
 		param->value = PANFROST_SUBMIT_CAP_RW_SPLIT;
-		if (panfrost_has_hw_feature(pfdev, HW_FEATURE_CLEAN_ONLY_SAFE) &&
-		    panfrost_has_hw_feature(pfdev, HW_FEATURE_FLUSH_INV_SHADER_OTHER))
-			param->value |= PANFROST_SUBMIT_CAP_L2_HINT;
 		break;
 
 	default:
