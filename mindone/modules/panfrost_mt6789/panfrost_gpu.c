@@ -22,6 +22,7 @@
 #include "panfrost_features.h"
 #include "panfrost_issues.h"
 #include "panfrost_gpu.h"
+#include "panfrost_job.h"
 #include "panfrost_perfcnt.h"
 #include "panfrost_regs.h"
 #include "panfrost_uapi_ext.h"
@@ -53,15 +54,104 @@ static irqreturn_t panfrost_gpu_irq_handler(int irq, void *data)
 		gpu_write(pfdev, GPU_INT_MASK, 0);
 	}
 
+	gpu_write(pfdev, GPU_INT_CLEAR, state);
+
 	if (state & GPU_IRQ_PERFCNT_SAMPLE_COMPLETED)
 		panfrost_perfcnt_sample_done(pfdev);
 
-	if (state & GPU_IRQ_CLEAN_CACHES_COMPLETED)
-		panfrost_perfcnt_clean_cache_done(pfdev);
-
-	gpu_write(pfdev, GPU_INT_CLEAR, state);
+	if (state & GPU_IRQ_CLEAN_CACHES_COMPLETED) {
+		if (atomic_xchg(&pfdev->l2_clean_waiting, 0))
+			complete(&pfdev->l2_clean_comp);
+		else
+			panfrost_perfcnt_clean_cache_done(pfdev);
+	}
 
 	return IRQ_HANDLED;
+}
+
+int panfrost_gpu_clean_l2(struct panfrost_device *pfdev, bool runtime_suspend)
+{
+	u64 target = 0;
+	unsigned long timeout;
+	int ret = 0;
+	bool pm_held = false;
+
+	if (pfdev->coherent || !panfrost_job_l2_needs_clean(pfdev, &target))
+		return 0;
+
+	if (!runtime_suspend) {
+		if (pm_runtime_get_if_in_use(pfdev->dev) > 0) {
+			pm_held = true;
+		} else {
+			pm_runtime_barrier(pfdev->dev);
+			if (!panfrost_job_l2_needs_clean(pfdev, &target))
+				return 0;
+			ret = pm_runtime_resume_and_get(pfdev->dev);
+			if (ret < 0)
+				return ret;
+			pm_held = true;
+		}
+	}
+
+	mutex_lock(&pfdev->l2_flush_lock);
+	if (!panfrost_job_l2_needs_clean(pfdev, &target) ||
+	    test_bit(PANFROST_COMP_BIT_GPU, pfdev->is_suspended))
+		goto out_unlock;
+
+	if (gpu_read(pfdev, GPU_INT_MASK) & GPU_IRQ_CLEAN_CACHES_COMPLETED) {
+		reinit_completion(&pfdev->l2_clean_comp);
+		gpu_write(pfdev, GPU_INT_CLEAR, GPU_IRQ_CLEAN_CACHES_COMPLETED);
+		atomic_set(&pfdev->l2_clean_waiting, 1);
+		smp_mb();
+		gpu_write(pfdev, GPU_CMD, GPU_CMD_CLEAN_CACHES);
+
+		timeout = wait_for_completion_timeout(&pfdev->l2_clean_comp,
+						      msecs_to_jiffies(100));
+		if (!timeout) {
+			if (atomic_xchg(&pfdev->l2_clean_waiting, 0)) {
+				u32 val = 0;
+
+				ret = readl_relaxed_poll_timeout(
+					pfdev->iomem + GPU_INT_RAWSTAT, val,
+					val & GPU_IRQ_CLEAN_CACHES_COMPLETED,
+					10, 10000);
+				if (ret) {
+					synchronize_irq(pfdev->gpu_irq);
+					dev_warn_ratelimited(pfdev->dev,
+							     "L2 cache clean timed out\n");
+					goto out_unlock;
+				}
+				gpu_write(pfdev, GPU_INT_CLEAR,
+					  GPU_IRQ_CLEAN_CACHES_COMPLETED);
+			} else {
+				wait_for_completion(&pfdev->l2_clean_comp);
+			}
+		}
+	} else {
+		u32 val = 0;
+
+		gpu_write(pfdev, GPU_INT_CLEAR, GPU_IRQ_CLEAN_CACHES_COMPLETED);
+		gpu_write(pfdev, GPU_CMD, GPU_CMD_CLEAN_CACHES);
+		ret = readl_relaxed_poll_timeout(
+			pfdev->iomem + GPU_INT_RAWSTAT, val,
+			val & GPU_IRQ_CLEAN_CACHES_COMPLETED, 10, 10000);
+		if (ret) {
+			dev_warn_ratelimited(pfdev->dev,
+					     "L2 cache clean timed out\n");
+			goto out_unlock;
+		}
+		gpu_write(pfdev, GPU_INT_CLEAR, GPU_IRQ_CLEAN_CACHES_COMPLETED);
+	}
+
+	panfrost_job_mark_l2_clean(pfdev, target);
+
+out_unlock:
+	mutex_unlock(&pfdev->l2_flush_lock);
+	if (pm_held) {
+		pm_runtime_mark_last_busy(pfdev->dev);
+		pm_runtime_put_autosuspend(pfdev->dev);
+	}
+	return ret;
 }
 
 int panfrost_gpu_soft_reset(struct panfrost_device *pfdev)

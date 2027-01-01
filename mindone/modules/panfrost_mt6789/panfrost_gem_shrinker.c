@@ -13,6 +13,7 @@
 #include "panfrost_device.h"
 #include "panfrost_gem.h"
 #include "panfrost_gki_compat.h"
+#include "panfrost_job.h"
 #include "panfrost_mmu.h"
 
 static unsigned long
@@ -39,6 +40,7 @@ static bool panfrost_gem_purge(struct drm_gem_object *obj)
 {
 	struct drm_gem_shmem_object *shmem = to_drm_gem_shmem_obj(obj);
 	struct panfrost_gem_object *bo = to_panfrost_bo(obj);
+	struct panfrost_device *pfdev = obj->dev->dev_private;
 	bool ret = false;
 
 	if (atomic_read(&bo->gpu_usecount))
@@ -52,6 +54,10 @@ static bool panfrost_gem_purge(struct drm_gem_object *obj)
 
 	if (atomic_read(&bo->gpu_usecount) ||
 	    !dma_resv_test_signaled(shmem->base.resv, DMA_RESV_USAGE_READ))
+		goto unlock_resv;
+
+	if (!bo->gpu_uncached && !pfdev->coherent &&
+	    panfrost_job_l2_needs_clean(pfdev, NULL))
 		goto unlock_resv;
 
 	panfrost_gem_teardown_mappings_locked(bo);

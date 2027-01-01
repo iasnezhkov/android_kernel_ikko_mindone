@@ -66,6 +66,11 @@ static int panfrost_ioctl_query_timestamp(struct panfrost_device *pfdev,
 	return 0;
 }
 
+static bool panfrost_supports_gpu_uncached(struct panfrost_device *pfdev)
+{
+	return !!(pfdev->comp->gpu_quirks & BIT(GPU_QUIRK_FORCE_AARCH64_PGTABLE));
+}
+
 static int panfrost_ioctl_get_param(struct drm_device *ddev, void *data, struct drm_file *file)
 {
 	struct drm_panfrost_get_param *param = data;
@@ -140,6 +145,11 @@ static int panfrost_ioctl_get_param(struct drm_device *ddev, void *data, struct 
 
 	case DRM_PANFROST_PARAM_SUBMIT_CAPS_EXT:
 		param->value = PANFROST_SUBMIT_CAP_RW_SPLIT;
+		if (panfrost_supports_gpu_uncached(pfdev))
+			param->value |= PANFROST_SUBMIT_CAP_GPU_UNCACHED;
+		if (panfrost_has_hw_feature(pfdev, HW_FEATURE_CLEAN_ONLY_SAFE) &&
+		    panfrost_has_hw_feature(pfdev, HW_FEATURE_FLUSH_INV_SHADER_OTHER))
+			param->value |= PANFROST_SUBMIT_CAP_L2_HINT;
 		break;
 
 	default:
@@ -152,20 +162,24 @@ static int panfrost_ioctl_get_param(struct drm_device *ddev, void *data, struct 
 static int panfrost_ioctl_create_bo(struct drm_device *dev, void *data,
 		struct drm_file *file)
 {
+	struct panfrost_device *pfdev = dev->dev_private;
 	struct panfrost_file_priv *priv = file->driver_priv;
 	struct panfrost_gem_object *bo;
 	struct drm_panfrost_create_bo *args = data;
 	struct panfrost_gem_mapping *mapping;
+	u32 valid_flags = PANFROST_BO_NOEXEC | PANFROST_BO_HEAP |
+			  PANFROST_BO_WB_MMAP;
 	int ret;
 
-	if (!args->size || args->pad ||
-	    (args->flags & ~(PANFROST_BO_NOEXEC | PANFROST_BO_HEAP |
-			     PANFROST_BO_WB_MMAP)))
+	if (panfrost_supports_gpu_uncached(pfdev))
+		valid_flags |= PANFROST_BO_GPU_UNCACHED;
+
+	if (!args->size || args->pad || (args->flags & ~valid_flags))
 		return -EINVAL;
 
 	if ((args->flags & PANFROST_BO_HEAP) &&
 	    (!(args->flags & PANFROST_BO_NOEXEC) ||
-	     (args->flags & PANFROST_BO_WB_MMAP)))
+	     (args->flags & (PANFROST_BO_WB_MMAP | PANFROST_BO_GPU_UNCACHED))))
 		return -EINVAL;
 
 	bo = panfrost_gem_create(dev, args->size, args->flags);
@@ -414,8 +428,14 @@ panfrost_ioctl_wait_bo(struct drm_device *dev, void *data,
 
 	ret = dma_resv_wait_timeout(gem_obj->resv, DMA_RESV_USAGE_READ,
 				    true, timeout);
-	if (!ret)
+	if (!ret) {
 		ret = timeout ? -ETIMEDOUT : -EBUSY;
+	} else if (ret > 0 && !to_panfrost_bo(gem_obj)->gpu_uncached) {
+		int clean_ret = panfrost_gpu_clean_l2(dev->dev_private, false);
+
+		if (clean_ret < 0)
+			ret = clean_ret;
+	}
 
 	drm_gem_object_put(gem_obj);
 
@@ -607,6 +627,12 @@ static int panfrost_sync_bo_op(struct panfrost_device *pfdev,
 	size_t start, end, pos = 0;
 	int ret = 0;
 
+	if (op->type == PANFROST_BO_SYNC_GPU_L2_CLEAN) {
+		if (op->handle || op->offset || op->size)
+			return -EINVAL;
+		return panfrost_gpu_clean_l2(pfdev, false);
+	}
+
 	if (op->type != PANFROST_BO_SYNC_CPU_CACHE_FLUSH &&
 	    op->type != PANFROST_BO_SYNC_CPU_CACHE_FLUSH_AND_INVALIDATE)
 		return -EINVAL;
@@ -627,8 +653,21 @@ static int panfrost_sync_bo_op(struct panfrost_device *pfdev,
 		goto out_put;
 	}
 
-	if (!op->size || pfdev->coherent || bo->base.map_wc)
+	if (!op->size || pfdev->coherent)
 		goto out_put;
+
+	if (op->type == PANFROST_BO_SYNC_CPU_CACHE_FLUSH_AND_INVALIDATE &&
+	    !bo->gpu_uncached) {
+		ret = panfrost_gpu_clean_l2(pfdev, false);
+		if (ret)
+			goto out_put;
+	}
+
+	if (bo->base.map_wc) {
+		if (!bo->gpu_uncached)
+			panfrost_job_bump_cpu_write_epoch(pfdev);
+		goto out_put;
+	}
 
 	start = round_down((size_t)op->offset, cache_line_size());
 	end = min(obj->size, round_up(end, cache_line_size()));
@@ -667,6 +706,8 @@ static int panfrost_sync_bo_op(struct panfrost_device *pfdev,
 		if (op->type == PANFROST_BO_SYNC_CPU_CACHE_FLUSH_AND_INVALIDATE)
 			dma_sync_sgtable_for_cpu(pfdev->dev, sgt,
 						 DMA_FROM_DEVICE);
+		if (!bo->gpu_uncached)
+			panfrost_job_bump_cpu_write_epoch(pfdev);
 		goto out_unlock;
 	}
 
@@ -697,6 +738,9 @@ static int panfrost_sync_bo_op(struct panfrost_device *pfdev,
 		if (pos >= end)
 			break;
 	}
+
+	if (!bo->gpu_uncached)
+		panfrost_job_bump_cpu_write_epoch(pfdev);
 
 out_unlock:
 	dma_resv_unlock(obj->resv);

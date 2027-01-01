@@ -25,6 +25,7 @@
 #include "panfrost_device.h"
 #include "panfrost_mmu.h"
 #include "panfrost_gem.h"
+#include "panfrost_job.h"
 #include "panfrost_features.h"
 #include "panfrost_regs.h"
 
@@ -416,11 +417,14 @@ int panfrost_mmu_map(struct panfrost_gem_mapping *mapping)
 	struct drm_gem_object *obj = &shmem->base;
 	struct panfrost_device *pfdev = to_panfrost_device(obj->dev);
 	struct sg_table *sgt;
-	int prot = IOMMU_READ | IOMMU_WRITE | IOMMU_CACHE;
+	int prot = IOMMU_READ | IOMMU_WRITE;
 	int ret;
 
 	if (WARN_ON(mapping->active))
 		return 0;
+
+	if (!bo->gpu_uncached)
+		prot |= IOMMU_CACHE;
 
 	if (bo->noexec)
 		prot |= IOMMU_NOEXEC;
@@ -434,6 +438,9 @@ int panfrost_mmu_map(struct panfrost_gem_mapping *mapping)
 	if (ret)
 		return ret;
 	mapping->active = true;
+
+	if (!bo->gpu_uncached && !pfdev->coherent)
+		panfrost_job_bump_cpu_write_epoch(pfdev);
 
 	return 0;
 }
@@ -632,6 +639,9 @@ static int panfrost_mmu_map_fault_addr(struct panfrost_device *pfdev, int as,
 
 	bomapping->active = true;
 	bo->heap_rss_size += SZ_2M;
+
+	if (!pfdev->coherent)
+		panfrost_job_bump_cpu_write_epoch(pfdev);
 
 	dev_dbg(pfdev->dev, "mapped page fault @ AS%d %llx", as, addr);
 

@@ -336,6 +336,9 @@ int panfrost_device_init(struct panfrost_device *pfdev)
 	int err;
 
 	mutex_init(&pfdev->sched_lock);
+	mutex_init(&pfdev->l2_flush_lock);
+	init_completion(&pfdev->l2_clean_comp);
+	atomic_set(&pfdev->l2_clean_waiting, 0);
 	mutex_init(&pfdev->pfdevfreq.opp_lock);
 	INIT_LIST_HEAD(&pfdev->scheduled_jobs);
 	INIT_LIST_HEAD(&pfdev->as_lru_list);
@@ -558,9 +561,11 @@ void panfrost_device_reset(struct panfrost_device *pfdev)
 
 	panfrost_job_force_l2_inv(pfdev);
 
+	mutex_lock(&pfdev->l2_flush_lock);
 	panfrost_gpu_soft_reset(pfdev);
 
 	panfrost_gpu_power_on(pfdev);
+	mutex_unlock(&pfdev->l2_flush_lock);
 	panfrost_mmu_reset(pfdev);
 	panfrost_job_enable_interrupts(pfdev);
 }
@@ -638,6 +643,7 @@ static int panfrost_device_runtime_suspend(struct device *dev)
 	panfrost_devfreq_suspend(pfdev);
 	panfrost_job_suspend_irq(pfdev);
 	panfrost_mmu_suspend_irq(pfdev);
+	panfrost_gpu_clean_l2(pfdev, true);
 	panfrost_gpu_suspend_irq(pfdev);
 	panfrost_job_force_l2_inv(pfdev);
 	panfrost_gpu_power_off(pfdev);

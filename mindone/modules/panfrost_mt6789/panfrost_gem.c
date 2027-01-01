@@ -15,6 +15,8 @@
 #include <drm/panfrost_drm.h>
 #include "panfrost_device.h"
 #include "panfrost_gem.h"
+#include "panfrost_gpu.h"
+#include "panfrost_job.h"
 #include "panfrost_mmu.h"
 #include "panfrost_uapi_ext.h"
 
@@ -64,6 +66,9 @@ static void panfrost_gem_free_object(struct drm_gem_object *obj)
 	kfree_const(bo->label.str);
 	panfrost_gem_debugfs_bo_rm(bo);
 	mutex_destroy(&bo->label.lock);
+
+	if (!bo->gpu_uncached && !pfdev->coherent)
+		panfrost_gpu_clean_l2(pfdev, false);
 
 	if (bo->sgts) {
 		int i;
@@ -287,7 +292,7 @@ panfrost_gem_prime_sync_cpu_access(struct dma_buf *dmabuf,
 	struct sg_table *sgt;
 	int ret;
 
-	if (bo->base.map_wc || pfdev->coherent)
+	if (pfdev->coherent)
 		return 0;
 
 	if (bo->is_heap)
@@ -297,10 +302,24 @@ panfrost_gem_prime_sync_cpu_access(struct dma_buf *dmabuf,
 		bool write = (dir == DMA_BIDIRECTIONAL || dir == DMA_TO_DEVICE);
 		long wret;
 
-		wret = dma_resv_wait_timeout(obj->resv, dma_resv_usage_rw(write),
-					     true, MAX_SCHEDULE_TIMEOUT);
-		if (wret < 0)
-			return wret;
+		if (!bo->base.map_wc || !bo->gpu_uncached) {
+			wret = dma_resv_wait_timeout(obj->resv,
+						     dma_resv_usage_rw(write),
+						     true, MAX_SCHEDULE_TIMEOUT);
+			if (wret < 0)
+				return wret;
+		}
+		if (!bo->gpu_uncached) {
+			ret = panfrost_gpu_clean_l2(pfdev, false);
+			if (ret)
+				return ret;
+		}
+	}
+
+	if (bo->base.map_wc) {
+		if (!begin && !bo->gpu_uncached)
+			panfrost_job_bump_cpu_write_epoch(pfdev);
+		return 0;
 	}
 
 	ret = dma_resv_lock_interruptible(obj->resv, NULL);
@@ -330,10 +349,13 @@ panfrost_gem_prime_sync_cpu_access(struct dma_buf *dmabuf,
 		sgt = bo->base.sgt;
 	}
 
-	if (begin)
+	if (begin) {
 		dma_sync_sgtable_for_cpu(pfdev->dev, sgt, dir);
-	else
+	} else {
 		dma_sync_sgtable_for_device(pfdev->dev, sgt, dir);
+		if (!bo->gpu_uncached)
+			panfrost_job_bump_cpu_write_epoch(pfdev);
+	}
 
 	dma_resv_unlock(obj->resv);
 	return 0;
@@ -383,6 +405,32 @@ panfrost_gem_prime_export(struct drm_gem_object *obj, int flags)
 
 	if (bo->is_heap)
 		return ERR_PTR(-EINVAL);
+
+	if (!bo->gpu_uncached) {
+		struct panfrost_device *pfdev = dev->dev_private;
+
+		if (!pfdev->coherent) {
+			long wret;
+			int ret;
+
+			ret = dma_resv_lock_interruptible(obj->resv, NULL);
+			if (ret)
+				return ERR_PTR(ret);
+			WRITE_ONCE(bo->is_exported, true);
+			dma_resv_unlock(obj->resv);
+
+			wret = dma_resv_wait_timeout(obj->resv,
+						     DMA_RESV_USAGE_WRITE,
+						     true,
+						     MAX_SCHEDULE_TIMEOUT);
+			if (wret < 0)
+				return ERR_PTR(wret);
+
+			ret = panfrost_gpu_clean_l2(pfdev, false);
+			if (ret)
+				return ERR_PTR(ret);
+		}
+	}
 
 	return drm_gem_dmabuf_export(dev, &exp_info);
 }
@@ -456,6 +504,7 @@ panfrost_gem_create(struct drm_device *dev, size_t size, u32 flags)
 	bo->create_flags = flags;
 	bo->noexec = !!(flags & PANFROST_BO_NOEXEC);
 	bo->is_heap = !!(flags & PANFROST_BO_HEAP);
+	bo->gpu_uncached = !!(flags & PANFROST_BO_GPU_UNCACHED);
 	if (flags & PANFROST_BO_WB_MMAP)
 		bo->base.map_wc = false;
 
@@ -469,6 +518,7 @@ panfrost_gem_prime_import_sg_table(struct drm_device *dev,
 {
 	struct drm_gem_object *obj;
 	struct panfrost_gem_object *bo;
+	struct panfrost_device *pfdev = dev->dev_private;
 
 	obj = drm_gem_shmem_prime_import_sg_table(dev, attach, sgt);
 	if (IS_ERR(obj))
@@ -476,6 +526,9 @@ panfrost_gem_prime_import_sg_table(struct drm_device *dev,
 
 	bo = to_panfrost_bo(obj);
 	bo->noexec = true;
+
+	if (!pfdev->coherent)
+		panfrost_job_bump_cpu_write_epoch(pfdev);
 
 	panfrost_gem_internal_set_label(obj, "GEM PRIME buffer");
 

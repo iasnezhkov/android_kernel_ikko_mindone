@@ -21,7 +21,9 @@ typedef int64_t s64;
 
 typedef struct { s64 v; } atomic64_t;
 static inline s64 atomic64_inc_return(atomic64_t *a) { return ++a->v; }
+static inline s64 atomic64_read(const atomic64_t *a) { return a->v; }
 static inline s64 atomic64_read_acquire(const atomic64_t *a) { return a->v; }
+static inline void atomic64_set_release(atomic64_t *a, s64 v) { a->v = v; }
 
 typedef struct { int locked; } spinlock_t;
 #define spin_lock_irqsave(l, f) do { (void)(f); assert(!(l)->locked); (l)->locked = 1; } while (0)
@@ -85,7 +87,11 @@ struct panfrost_job_slot {
 	struct panfrost_queue_state queue[NUM_JOB_SLOTS];
 	spinlock_t job_lock;
 	atomic64_t submit_seq;
+	atomic64_t cpu_write_epoch;
+	atomic64_t l2_dirty_seq;
+	atomic64_t l2_clean_seq;
 	u64 clean_inv_done_upto;
+	u64 l2_inv_done_epoch;
 	u64 need_l2_inv_gen;
 	bool need_l2_inv;
 };
@@ -107,10 +113,15 @@ struct panfrost_job {
 	u32 requirements;
 	u64 jc;
 	u64 submit_seq;
+	u64 cpu_write_epoch;
 	u64 inv_capture_seq;
+	u64 inv_epoch_capture;
 	u64 inv_gen;
+	u64 l2_clean_capture_seq;
 	bool has_ext_dep;
+	bool has_dmabuf_bo;
 	bool did_clean_inv;
+	bool did_end_clean;
 };
 
 enum panfrost_hw_feature {

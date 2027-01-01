@@ -32,11 +32,17 @@ struct panfrost_job {
 	__u64 jc;
 	__u32 requirements;
 	__u32 flush_id;
+	u32 js_cfg_base;
 	u64 submit_seq;
+	u64 cpu_write_epoch;
 	u64 inv_capture_seq;
+	u64 inv_epoch_capture;
 	u64 inv_gen;
+	u64 l2_clean_capture_seq;
 	bool has_ext_dep;
+	bool has_dmabuf_bo;
 	bool did_clean_inv;
+	bool did_end_clean;
 	bool hw_submitted;
 
 	struct panfrost_gem_mapping **mappings;
@@ -71,6 +77,9 @@ void panfrost_job_put(struct panfrost_job *job);
 void panfrost_job_enable_interrupts(struct panfrost_device *pfdev);
 void panfrost_job_set_irq_affinity(struct panfrost_device *pfdev);
 void panfrost_job_force_l2_inv(struct panfrost_device *pfdev);
+void panfrost_job_bump_cpu_write_epoch(struct panfrost_device *pfdev);
+bool panfrost_job_l2_needs_clean(struct panfrost_device *pfdev, u64 *target_seq);
+void panfrost_job_mark_l2_clean(struct panfrost_device *pfdev, u64 clean_seq);
 void panfrost_job_suspend_irq(struct panfrost_device *pfdev);
 int panfrost_job_is_idle(struct panfrost_device *pfdev);
 

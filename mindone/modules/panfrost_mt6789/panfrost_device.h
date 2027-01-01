@@ -9,7 +9,9 @@
 
 #include <linux/atomic.h>
 #include <linux/capability.h>
+#include <linux/completion.h>
 #include <linux/io-pgtable.h>
+#include <linux/mutex.h>
 #include <linux/pm.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
@@ -151,6 +153,10 @@ struct panfrost_device {
 	bool profile_mode;
 
 	struct mutex sched_lock;
+
+	struct mutex l2_flush_lock;
+	struct completion l2_clean_comp;
+	atomic_t l2_clean_waiting;
 
 	struct {
 		struct workqueue_struct *wq;

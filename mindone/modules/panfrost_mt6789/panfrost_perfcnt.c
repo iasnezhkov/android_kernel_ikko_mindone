@@ -4,6 +4,7 @@
  */
 
 #include <linux/completion.h>
+#include <linux/interrupt.h>
 #include <linux/iopoll.h>
 #include <linux/iosys-map.h>
 #include <linux/pm_runtime.h>
@@ -52,6 +53,7 @@ static int panfrost_perfcnt_dump_locked(struct panfrost_device *pfdev)
 	u64 gpuva;
 	int ret;
 
+	mutex_lock(&pfdev->l2_flush_lock);
 	reinit_completion(&pfdev->perfcnt->dump_comp);
 	gpuva = pfdev->perfcnt->mapping->mmnode.start << PAGE_SHIFT;
 	gpu_write(pfdev, GPU_PERFCNT_BASE_LO, lower_32_bits(gpuva));
@@ -60,11 +62,14 @@ static int panfrost_perfcnt_dump_locked(struct panfrost_device *pfdev)
 		  GPU_IRQ_CLEAN_CACHES_COMPLETED |
 		  GPU_IRQ_PERFCNT_SAMPLE_COMPLETED);
 	gpu_write(pfdev, GPU_CMD, GPU_CMD_PERFCNT_SAMPLE);
-	ret = wait_for_completion_interruptible_timeout(&pfdev->perfcnt->dump_comp,
-							msecs_to_jiffies(1000));
+	ret = wait_for_completion_timeout(&pfdev->perfcnt->dump_comp,
+					  msecs_to_jiffies(1000));
+	if (!ret)
+		synchronize_irq(pfdev->gpu_irq);
+	mutex_unlock(&pfdev->l2_flush_lock);
 	if (!ret)
 		ret = -ETIMEDOUT;
-	else if (ret > 0)
+	else
 		ret = 0;
 
 	return ret;
@@ -114,6 +119,7 @@ static int panfrost_perfcnt_enable_locked(struct panfrost_device *pfdev,
 
 	panfrost_gem_internal_set_label(&bo->base, "Perfcnt sample buffer");
 
+	mutex_lock(&pfdev->l2_flush_lock);
 	reinit_completion(&pfdev->perfcnt->dump_comp);
 	gpu_write(pfdev, GPU_INT_CLEAR,
 		  GPU_IRQ_CLEAN_CACHES_COMPLETED |
@@ -123,6 +129,9 @@ static int panfrost_perfcnt_enable_locked(struct panfrost_device *pfdev,
 	panfrost_job_force_l2_inv(pfdev);
 	ret = wait_for_completion_timeout(&pfdev->perfcnt->dump_comp,
 					  msecs_to_jiffies(1000));
+	if (!ret)
+		synchronize_irq(pfdev->gpu_irq);
+	mutex_unlock(&pfdev->l2_flush_lock);
 	if (!ret) {
 		ret = -ETIMEDOUT;
 		goto err_vunmap;

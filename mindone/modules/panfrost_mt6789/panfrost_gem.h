@@ -62,6 +62,8 @@ struct panfrost_gem_object {
 
 	bool noexec		:1;
 	bool is_heap		:1;
+	bool gpu_uncached	:1;
+	bool is_exported;
 
 #ifdef CONFIG_DEBUG_FS
 	struct panfrost_gem_debugfs debugfs;
