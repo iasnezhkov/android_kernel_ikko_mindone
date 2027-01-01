@@ -30,6 +30,7 @@
 #include <drm/drm_utils.h>
 
 #include "panfrost_device.h"
+#include "panfrost_features.h"
 #include "panfrost_gem.h"
 #include "panfrost_gki_compat.h"
 #include "panfrost_mmu.h"
