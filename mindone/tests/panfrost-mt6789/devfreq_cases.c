@@ -3,7 +3,7 @@
 
 _Static_assert(PANFROST_BOOST_HOLD_MS == 50U,
 	       "PANFROST_BOOST_HOLD_MS must stay at 50 ms: ~5 frames at 96 Hz");
-_Static_assert(PANFROST_COMPUTE_BOOST_HOLD_MS == 128U,
+_Static_assert(PANFROST_COMPUTE_BOOST_HOLD_MS == 250U,
 	       "PANFROST_COMPUTE_BOOST_HOLD_MS must hold pure compute bursts across short pass gaps");
 _Static_assert(PANFROST_PURE_COMPUTE_BUSY_NS == 1500ULL * NSEC_PER_USEC,
 	       "pure-compute boost must arm after 1.5 ms of busy time");

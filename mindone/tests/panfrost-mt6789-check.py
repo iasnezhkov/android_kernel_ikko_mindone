@@ -424,6 +424,8 @@ ORDERED_BODIES = (
       '"failed to apply panfrost-submit wq attrs: %d\\n",',
       'free_workqueue_attrs(attrs);',
       'args.submit_wq = js->submit_wq;',
+      'args.timeout = msecs_to_jiffies(j == 0 ? JOB_TIMEOUT_MS :',
+      'COMPUTE_JOB_TIMEOUT_MS);',
       'ret = drm_sched_init(&js->queue[j].sched, &args);',
       'panfrost_job_enable_interrupts(pfdev);')),
     ('panfrost_perfcnt.c', 'panfrost_perfcnt_enable_locked',
@@ -658,6 +660,7 @@ SOURCE_INVARIANTS = (
         'static DEVICE_ATTR_RO(gpu_utilization);')),
     ('panfrost_job.c', (
         '#define JOB_TIMEOUT_MS 2500',
+        '#define COMPUTE_JOB_TIMEOUT_MS 10000',
         '#define MAX_JM_CTX_PER_FILE 64',
         'ret = panfrost_mmu_as_get(pfdev, job->mmu);',
         'if (READ_ONCE(job->jm_ctx->killed))',
@@ -774,7 +777,7 @@ SOURCE_INVARIANTS = (
         '#define PANFROST_BOOST_IDLE_GAP_NS\t(40ULL * NSEC_PER_MSEC)',
         '#define PANFROST_BOOST_DELAY_NS\t\t(1500ULL * NSEC_PER_USEC)',
         '#define PANFROST_BOOST_HOLD_MS\t\t50U',
-        '#define PANFROST_COMPUTE_BOOST_HOLD_MS\t128U',
+        '#define PANFROST_COMPUTE_BOOST_HOLD_MS\t250U',
         '#define PANFROST_GPU_PERF_BW_UTIL\t45U',
         '#define PANFROST_GOV_UPTHRESHOLD\t30U',
         '#define PANFROST_GOV_DOWNDIFFERENTIAL\t8U',
@@ -1530,7 +1533,7 @@ def run_devfreq_unit_test(tree, work, compiler):
                        check=True, timeout=60)
         subprocess.run([str(out)], check=True, timeout=60)
     print('PASS devfreq_boost: 1.5 ms hrtimer arm, pure-compute 1003 MHz + compute_boost, UI fragment drops the '
-          'speculative compute boost until 9 ms sustained, 50 ms UI / 128 ms compute hold (compute exempt from '
+          'speculative compute boost until 9 ms sustained, 50 ms UI / 250 ms compute hold (compute exempt from '
           '4-window early release), two-tier 0->790k->1003k, fast_rate clamp, suspend/resume/fini timer+work cancel-order')
 
 

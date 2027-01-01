@@ -32,6 +32,7 @@
 #include "panfrost_dump.h"
 
 #define JOB_TIMEOUT_MS 2500
+#define COMPUTE_JOB_TIMEOUT_MS 10000
 
 #define job_write(dev, reg, data) writel(data, dev->iomem + (reg))
 #define job_read(dev, reg) readl(dev->iomem + (reg))
@@ -1173,6 +1174,8 @@ int panfrost_job_init(struct panfrost_device *pfdev)
 
 	for (j = 0; j < NUM_JOB_SLOTS; j++) {
 		js->queue[j].fence_context = dma_fence_context_alloc(1);
+		args.timeout = msecs_to_jiffies(j == 0 ? JOB_TIMEOUT_MS :
+							 COMPUTE_JOB_TIMEOUT_MS);
 
 		ret = drm_sched_init(&js->queue[j].sched, &args);
 		if (ret) {
