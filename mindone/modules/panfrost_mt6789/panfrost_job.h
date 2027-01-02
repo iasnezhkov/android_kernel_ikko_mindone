@@ -44,6 +44,7 @@ struct panfrost_job {
 	bool did_clean_inv;
 	bool did_end_clean;
 	bool hw_submitted;
+	bool pm_batched;
 
 	struct panfrost_gem_mapping **mappings;
 	struct drm_gem_object **bos;

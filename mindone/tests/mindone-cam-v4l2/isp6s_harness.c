@@ -638,10 +638,28 @@ static void case_irq_and_fbc_lifecycle(void)
 	assert(isp->cama_node.hw_active && isp->cama_node.irq_enabled);
 	assert(psim.irqs[2].enabled == 1);
 	assert(readl(psim.cama_mem + CAMA_REG_FBC_IMGO_CTL1) == 0);
+	assert(readl(psim.cama_mem + CAMA_REG_CTL_SEL) == CAMA_CTL_SEL_IMG_TG);
 	assert((readl(psim.cama_mem + CAMA_REG_CTL_FMT_SEL) & CAMA_CTL_FMT_PIX_BUS_2PXL) ==
 	       CAMA_CTL_FMT_PIX_BUS_2PXL);
+	assert(readl(psim.cama_mem + CAMA_REG_CTL_FMT2_SEL) == CAMA_CTL_FMT2_PIX_BUS_2PXL);
+	assert(readl(psim.cama_mem + CAMA_REG_CTL_EN3) == CAMA_CTL_EN3_MRG_R3);
+	assert(readl(psim.cama_mem + CAMA_REG_SEP_R1_CTL) == CAMA_SEP_R1_SRAM_DEF);
+	assert(readl(psim.cama_mem + CAMA_REG_MRG_R3_CTL) == CAMA_MRG_R3_CTL_DEF);
+	assert(readl(psim.cama_mem + CAMA_REG_MRG_R3_CROP) == ((isp->cama_node.width - 1U) << 16));
+	assert(readl(psim.cama_mem + CAMA_REG_MRG_R3_VSIZE) == isp->cama_node.height);
+	assert(readl(psim.cama_mem + CAMA_REG_CRP_R3_X_POS) ==
+	       (((isp->cama_node.width >> 1) - 1U) << 16));
+	assert(readl(psim.cama_mem + CAMA_REG_CRP_R3_Y_POS) ==
+	       ((isp->cama_node.height - 1U) << 16));
+	assert((readl(psim.cama_mem + CAMA_REG_PAK_R1_CONT) & (0x1fU << 16)) ==
+	       CAMA_PAK_R1_IN_BIT_14);
+	assert((readl(psim.cama_mem + CAMA_REG_TG_PATH_CFG) & (0x3U << 20)) ==
+	       CAMA_TG_PATH_CFG_2PXL);
+	assert((readl(psim.cama_mem + CAMA_REG_CTL_MISC) & (0xffU << 16)) ==
+	       CAMA_CTL_MISC_CAMA_SEL);
 	assert((readl(psim.cama_mem + CAMA_REG_TG_SEN_MODE) & ISP6S_TG_SEN_MODE_DBL_DATA_BUS) != 0);
 	isp6s_stop_streaming(&isp->cama_node.queue);
+	assert(readl(psim.cama_mem + CAMA_REG_CTL_EN3) == 0);
 	assert(!isp->cama_node.hw_active && !isp->cama_node.irq_enabled && psim.irqs[2].enabled == 0);
 
 	isp->larb13_dev = NULL;
@@ -881,6 +899,49 @@ static void case_mutual_exclusion_and_pm(void)
 	f.fmt.pix.height = 3072;
 	assert(isp6s_try_fmt_vid(NULL, NULL, &f) == 0);
 	assert(f.fmt.pix.bytesperline == 5120 && f.fmt.pix.sizeimage == 5120U * 3072U);
+	{
+		struct file f_raw = { .drvdata = &isp->raw_node };
+		struct file f_cama = { .drvdata = &isp->cama_node };
+
+		memset(&f, 0, sizeof(f));
+		f.fmt.pix.width = 8192;
+		f.fmt.pix.height = 6144;
+		assert(isp6s_try_fmt_vid(&f_raw, NULL, &f) == 0);
+		assert(f.fmt.pix.width == 8192 && f.fmt.pix.bytesperline == 10240);
+		assert(isp6s_s_fmt_vid(&f_raw, NULL, &f) == 0);
+		memset(stub_icc_paths, 0, sizeof(stub_icc_paths));
+		init_buf(&br, &isp->raw_node, 0x230000000ULL);
+		assert(isp6s_start_streaming(&isp->raw_node.queue, 1) == 0);
+		assert(isp->camsv_bw && isp->camsv_bw->peak >= 1200000U);
+		isp6s_stop_streaming(&isp->raw_node.queue);
+		assert(isp->camsv_bw->peak == 0U);
+
+		memset(&f, 0, sizeof(f));
+		f.fmt.pix.width = 8192;
+		f.fmt.pix.height = 6144;
+		assert(isp6s_try_fmt_vid(&f_cama, NULL, &f) == 0);
+		assert(f.fmt.pix.width == ISP6S_CAMA_MAX_WIDTH);
+	}
+	{
+		struct isp6s_buffer bc0, bc1;
+
+		init_buf(&bc0, &isp->cama_node, 0x240000000ULL);
+		init_buf(&bc1, &isp->cama_node, 0x241000000ULL);
+		assert(isp6s_start_streaming(&isp->cama_node.queue, 2) == 0);
+		writel(CAMA_INT_SOF, psim.cama_mem + CAMA_REG_CTL_RAW_INT_STATUS);
+		assert(cama_irq_handler(352, &isp->cama_node) == IRQ_HANDLED);
+		assert(isp->cama_node.active && isp->cama_node.active->latched && isp->cama_node.next);
+		writel(CAMA_INT_SOF, psim.cama_mem + CAMA_REG_CTL_RAW_INT_STATUS);
+		assert(cama_irq_handler(352, &isp->cama_node) == IRQ_HANDLED);
+		assert(bc0.vb.vb2_buf.done_count == 1 &&
+		       bc0.vb.vb2_buf.last_state == VB2_BUF_STATE_ERROR);
+		u32 err_before = isp->cama_node.error_count;
+		writel(CAMA_INT_TG_ERR, psim.cama_mem + CAMA_REG_CTL_RAW_INT_STATUS);
+		writel(CAMA_INT5_IMGO_ERR, psim.cama_mem + CAMA_REG_CTL_RAW_INT5_STATUS);
+		assert(cama_irq_handler(352, &isp->cama_node) == IRQ_HANDLED);
+		assert(isp->cama_node.error_count == err_before + 1U);
+		isp6s_stop_streaming(&isp->cama_node.queue);
+	}
 
 	u32 bpl = 0, h = 0, sz = 0;
 	isp6s_calc_meta_fmt(0, &bpl, &h, &sz);

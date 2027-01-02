@@ -12,6 +12,9 @@ struct panfrost_mmu;
 
 int panfrost_mmu_map(struct panfrost_gem_mapping *mapping);
 void panfrost_mmu_unmap(struct panfrost_gem_mapping *mapping);
+bool panfrost_mmu_flush_mem_range_active(struct panfrost_device *pfdev,
+					 struct panfrost_mmu *mmu,
+					 u64 iova, u64 size);
 bool panfrost_mmu_flush_mem_range(struct panfrost_device *pfdev,
 				  struct panfrost_mmu *mmu,
 				  u64 iova, u64 size);

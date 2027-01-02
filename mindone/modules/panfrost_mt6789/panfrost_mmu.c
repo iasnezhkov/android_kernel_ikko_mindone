@@ -351,6 +351,29 @@ static void panfrost_mmu_flush_range(struct panfrost_device *pfdev,
 	pm_runtime_put_autosuspend(pfdev->dev);
 }
 
+bool panfrost_mmu_flush_mem_range_active(struct panfrost_device *pfdev,
+					 struct panfrost_mmu *mmu,
+					 u64 iova, u64 size)
+{
+	bool flushed = false;
+
+	if (!size)
+		return true;
+
+	smp_mb();
+	if (READ_ONCE(mmu->as) < 0)
+		return false;
+
+	spin_lock(&pfdev->as_lock);
+	if (mmu->as >= 0 && !atomic_read(&pfdev->reset.pending))
+		flushed = mmu_hw_do_operation_locked(
+				pfdev, mmu->as, iova, size,
+				AS_COMMAND_FLUSH_MEM) == 0;
+	spin_unlock(&pfdev->as_lock);
+
+	return flushed;
+}
+
 bool panfrost_mmu_flush_mem_range(struct panfrost_device *pfdev,
 				  struct panfrost_mmu *mmu,
 				  u64 iova, u64 size)
@@ -365,12 +388,8 @@ bool panfrost_mmu_flush_mem_range(struct panfrost_device *pfdev,
 		return false;
 
 	if (pm_runtime_get_if_active(pfdev->dev) > 0) {
-		spin_lock(&pfdev->as_lock);
-		if (mmu->as >= 0 && !atomic_read(&pfdev->reset.pending))
-			flushed = mmu_hw_do_operation_locked(
-					pfdev, mmu->as, iova, size,
-					AS_COMMAND_FLUSH_MEM) == 0;
-		spin_unlock(&pfdev->as_lock);
+		flushed = panfrost_mmu_flush_mem_range_active(pfdev, mmu,
+							      iova, size);
 		pm_runtime_mark_last_busy(pfdev->dev);
 		pm_runtime_put_autosuspend(pfdev->dev);
 	}

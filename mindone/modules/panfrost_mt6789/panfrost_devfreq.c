@@ -603,6 +603,19 @@ void panfrost_devfreq_record_busy(struct panfrost_devfreq *pfdevfreq, bool compu
 
 	spin_lock_irqsave(&pfdevfreq->lock, irqflags);
 
+	if (pfdevfreq->busy_count > 0 &&
+	    (!pfdevfreq->boost_req_added ||
+	     (!pfdevfreq->boost_pending &&
+	      READ_ONCE(pfdevfreq->compute_boost) &&
+	      pfdevfreq->fast_rate &&
+	      READ_ONCE(pfdevfreq->current_frequency) >= pfdevfreq->fast_rate))) {
+		if (compute)
+			pfdevfreq->compute_count++;
+		pfdevfreq->busy_count++;
+		spin_unlock_irqrestore(&pfdevfreq->lock, irqflags);
+		return;
+	}
+
 	panfrost_devfreq_update_utilization(pfdevfreq);
 
 	pure_compute = compute &&
@@ -675,6 +688,14 @@ void panfrost_devfreq_record_idle(struct panfrost_devfreq *pfdevfreq, bool compu
 		return;
 
 	spin_lock_irqsave(&pfdevfreq->lock, irqflags);
+
+	if (pfdevfreq->busy_count > 1) {
+		if (compute)
+			WARN_ON(--pfdevfreq->compute_count < 0);
+		pfdevfreq->busy_count--;
+		spin_unlock_irqrestore(&pfdevfreq->lock, irqflags);
+		return;
+	}
 
 	panfrost_devfreq_update_utilization(pfdevfreq);
 

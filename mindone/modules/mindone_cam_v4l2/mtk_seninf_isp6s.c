@@ -400,7 +400,8 @@ static void seninf_apply_routes_locked(struct mtk_seninf_isp6s *seninf)
 	bool has_pdaf;
 	u32 val;
 
-	opp_rate = seninf->route_cama ? SENINF_OPP_RATE_CAMA_HZ : SENINF_OPP_RATE_CAMSV_HZ;
+	opp_rate = (seninf->route_cama || (seninf->route_raw && seninf->raw_w > 4096U))
+		   ? SENINF_OPP_RATE_CAMA_HZ : SENINF_OPP_RATE_CAMSV_HZ;
 	seninf_update_opp_voltage_locked(seninf, opp_rate);
 
 	val = readl(seninf->base + SENINF_TOP_PHY_CTL_CSI0 + seninf->csi_port * 4U);
@@ -509,9 +510,18 @@ static long seninf_command(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 		seninf->raw_w = route->width;
 		seninf->raw_h = route->height;
 		if (seninf->stream_count > 0 && !seninf->route_cama) {
+			unsigned long opp_rate =
+				(seninf->route_raw && seninf->raw_w > 4096U)
+				? SENINF_OPP_RATE_CAMA_HZ : SENINF_OPP_RATE_CAMSV_HZ;
+
+			if (opp_rate == SENINF_OPP_RATE_CAMA_HZ)
+				seninf_update_opp_voltage_locked(seninf, opp_rate);
 			seninf_query_sensor_vc_dt(seninf, &raw_vc, &raw_dt,
 						  &pdaf_vc, &pdaf_dt, &has_pdaf);
 			seninf_apply_raw_mux_locked(seninf, raw_vc, raw_dt);
+			if (opp_rate != SENINF_OPP_RATE_CAMA_HZ &&
+			    (seninf->route_raw || seninf->route_pdaf))
+				seninf_update_opp_voltage_locked(seninf, opp_rate);
 		}
 		break;
 	case MINDONE_SENINF_TARGET_CAMSV_PDAF:
@@ -606,8 +616,8 @@ static int seninf_init_state(struct v4l2_subdev *sd, struct v4l2_subdev_state *s
 
 	for (i = 0; i < SENINF_PAD_MAX; i++) {
 		fmt = v4l2_subdev_state_get_format(sd_state, i);
-		fmt->width = (i == SENINF_PAD_SRC_CAM_A) ? 8192 : 4096;
-		fmt->height = (i == SENINF_PAD_SRC_CAM_A) ? 6144 : 3072;
+		fmt->width = 4096;
+		fmt->height = 3072;
 		fmt->code = (i == SENINF_PAD_SRC_PDAF) ? MEDIA_BUS_FMT_FIXED
 						       : MEDIA_BUS_FMT_SRGGB10_1X10;
 		fmt->field = V4L2_FIELD_NONE;

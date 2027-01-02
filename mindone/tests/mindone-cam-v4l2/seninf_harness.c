@@ -318,6 +318,31 @@ static void case_mux_routing(void)
 	assert(seninf_s_stream(&seninf->sd, 0) == 0);
 	assert(seninf->stream_count == 0 && ssim.clk_enabled == 0);
 
+	{
+		struct mindone_seninf_route r_raw50 = { MINDONE_SENINF_TARGET_CAMSV_RAW, 8192, 6144, true };
+		struct v4l2_subdev_state sd_st;
+
+		struct v4l2_mbus_framefmt *cama_fmt;
+
+		memset(&sd_st, 0, sizeof(sd_st));
+		assert(seninf_init_state(&seninf->sd, &sd_st) == 0);
+		cama_fmt = v4l2_subdev_state_get_format(&sd_st, SENINF_PAD_SRC_CAM_A);
+		assert(cama_fmt->width == 4096 && cama_fmt->height == 3072);
+
+		assert(seninf_command(&seninf->sd, MINDONE_V4L2_CMD_SENINF_ROUTE, &r_raw50) == 0);
+		assert(seninf_s_stream(&seninf->sd, 1) == 0);
+		assert(ssim.last_opp_freq == SENINF_OPP_RATE_CAMA_HZ && ssim.vcore.uv == 725000);
+		assert(seninf_command(&seninf->sd, MINDONE_V4L2_CMD_SENINF_ROUTE, &r_raw) == 0);
+		assert(ssim.last_opp_freq == SENINF_OPP_RATE_CAMSV_HZ && ssim.vcore.uv == 650000);
+		assert(seninf_command(&seninf->sd, MINDONE_V4L2_CMD_SENINF_ROUTE, &r_raw50) == 0);
+		assert(ssim.last_opp_freq == SENINF_OPP_RATE_CAMA_HZ && ssim.vcore.uv == 725000);
+		assert(seninf_command(&seninf->sd, MINDONE_V4L2_CMD_SENINF_ROUTE, &r_raw_off) == 0);
+		assert((readl(seninf->base + SENINF_CAM_MUX_EN) & BIT(5)) == 0);
+		assert(ssim.vcore.uv == 725000);
+		assert(seninf_s_stream(&seninf->sd, 0) == 0);
+		assert(ssim.vcore.uv == 0);
+	}
+
 	ssim.sensor_stream_fail_rc = -EIO;
 	assert(seninf_s_stream(&seninf->sd, 1) == -EIO);
 	assert(seninf->stream_count == 0 && ssim.clk_enabled == 0 && !seninf->phy_powered && ssim.vcore.uv == 0);

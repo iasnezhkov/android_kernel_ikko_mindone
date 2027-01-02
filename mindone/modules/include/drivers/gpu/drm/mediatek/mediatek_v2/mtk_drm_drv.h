@@ -194,6 +194,7 @@ struct mtk_drm_private {
 	struct kthread_worker *nonblock_worker;
 	atomic_t nonblock_inflight;
 	struct drm_file *mtk_hwc_file;
+	struct workqueue_struct *nonblock_cleanup_wq;
 };
 
 struct mtk_drm_property {

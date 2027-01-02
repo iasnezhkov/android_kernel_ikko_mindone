@@ -121,6 +121,10 @@ struct lcm_fps_ctx_t lcm_fps_ctx[MAX_CRTC];
 
 static int manual_shift;
 static bool no_shift;
+static bool std_kms_async_cleanup = true;
+module_param(std_kms_async_cleanup, bool, 0644);
+MODULE_PARM_DESC(std_kms_async_cleanup,
+		 "Defer standard-KMS nonblock vblank wait and plane cleanup off commit locks");
 
 #ifdef DRM_OVL_SELF_PATTERN
 struct drm_crtc *test_crtc;
@@ -307,8 +311,12 @@ static void __attribute__((unused)) mtk_atomic_schedule(struct mtk_drm_private *
 
 struct mtk_atomic_nonblock {
 	struct kthread_work work;
+	struct work_struct cleanup_work;
 	struct mtk_drm_private *private;
 	struct drm_atomic_state *state;
+	struct drm_crtc *vblank_crtc[MAX_CRTC];
+	u64 vblank_count[MAX_CRTC];
+	u32 vblank_mask;
 	bool wake_only;
 };
 
@@ -1531,16 +1539,21 @@ static void mtk_set_first_config(struct drm_device *dev,
 	}
 }
 
-static void mtk_atomic_complete_locked(struct mtk_drm_private *private,
-				       struct drm_atomic_state *state,
-				       bool wait_fences)
+static bool mtk_atomic_commit_hw_locked(struct mtk_drm_private *private,
+					struct drm_atomic_state *state,
+					bool wait_fences,
+					bool *skip_cleanup)
 {
 	struct drm_device *drm = private->drm;
+	bool need_vblank_wait = false;
+
+	*skip_cleanup = false;
 
 	if (mtk_atomic_skip_config(state)) {
 		drm_atomic_helper_commit_planes(drm, state,
 			DRM_PLANE_COMMIT_ACTIVE_ONLY);
-		return;
+		*skip_cleanup = true;
+		return false;
 	}
 	if (wait_fences)
 		mtk_atomic_wait_for_fences(drm, state, false);
@@ -1629,10 +1642,28 @@ static void mtk_atomic_complete_locked(struct mtk_drm_private *private,
 		if (!std_kms_wake_only &&
 		    !mtk_drm_helper_get_opt(private->helper_opt,
 					    MTK_DRM_OPT_COMMIT_NO_WAIT_VBLANK)) {
-			drm_atomic_helper_wait_for_vblanks(drm, state);
+			need_vblank_wait = true;
 		}
 	}
 
+	return need_vblank_wait;
+}
+
+static void mtk_atomic_complete_locked(struct mtk_drm_private *private,
+				       struct drm_atomic_state *state,
+				       bool wait_fences)
+{
+	struct drm_device *drm = private->drm;
+	bool skip_cleanup = false;
+	bool need_vblank_wait;
+
+	need_vblank_wait = mtk_atomic_commit_hw_locked(private, state,
+						       wait_fences,
+						       &skip_cleanup);
+	if (skip_cleanup)
+		return;
+	if (need_vblank_wait)
+		drm_atomic_helper_wait_for_vblanks(drm, state);
 	drm_atomic_helper_cleanup_planes(drm, state);
 	drm_atomic_state_put(state);
 }
@@ -1775,6 +1806,34 @@ static bool mtk_atomic_event_pending(struct drm_atomic_state *state)
 	return false;
 }
 
+static void mtk_atomic_nonblock_cleanup_work(struct work_struct *work)
+{
+	struct mtk_atomic_nonblock *job =
+		container_of(work, struct mtk_atomic_nonblock, cleanup_work);
+	struct drm_atomic_state *state = job->state;
+	struct drm_device *drm = state->dev;
+	int i;
+
+	for (i = 0; i < MAX_CRTC; i++) {
+		struct drm_crtc *crtc;
+		long ret;
+
+		if (!(job->vblank_mask & BIT(i)))
+			continue;
+		crtc = job->vblank_crtc[i];
+		ret = wait_event_timeout(drm->vblank[i].queue,
+					 job->vblank_count[i] !=
+						drm_crtc_vblank_count(crtc),
+					 msecs_to_jiffies(100));
+		WARN(!ret, "[CRTC:%d:%s] vblank wait timed out\n",
+		     crtc->base.id, crtc->name);
+		drm_crtc_vblank_put(crtc);
+	}
+	drm_atomic_helper_cleanup_planes(drm, state);
+	drm_atomic_state_put(state);
+	kfree(job);
+}
+
 static void mtk_atomic_nonblock_work(struct kthread_work *work)
 {
 	struct mtk_atomic_nonblock *job =
@@ -1786,6 +1845,9 @@ static void mtk_atomic_nonblock_work(struct kthread_work *work)
 	struct drm_crtc *wake_crtc = NULL;
 	struct mtk_drm_crtc *mtk_crtc;
 	uint32_t crtc_mask;
+	bool skip_cleanup = false;
+	bool need_vblank_wait;
+	bool defer_cleanup = false;
 	int i, ret;
 
 	ret = drm_atomic_helper_wait_for_fences(drm, state, false);
@@ -1818,8 +1880,31 @@ static void mtk_atomic_nonblock_work(struct kthread_work *work)
 		}
 	}
 
-	drm_atomic_state_get(state);
-	mtk_atomic_complete_locked(private, state, false);
+	need_vblank_wait = mtk_atomic_commit_hw_locked(private, state, false,
+						       &skip_cleanup);
+
+	defer_cleanup = !skip_cleanup && need_vblank_wait &&
+			!state->legacy_cursor_update &&
+			private->nonblock_cleanup_wq &&
+			READ_ONCE(std_kms_async_cleanup);
+	if (defer_cleanup) {
+		struct drm_crtc *crtc;
+		struct drm_crtc_state *new_cs;
+
+		for_each_new_crtc_in_state(state, crtc, new_cs, i) {
+			if (!new_cs->active || i >= MAX_CRTC)
+				continue;
+			if (drm_crtc_vblank_get(crtc) != 0)
+				continue;
+			job->vblank_mask |= BIT(i);
+			job->vblank_crtc[i] = crtc;
+			job->vblank_count[i] = drm_crtc_vblank_count(crtc);
+		}
+	} else if (!skip_cleanup) {
+		if (need_vblank_wait)
+			drm_atomic_helper_wait_for_vblanks(drm, state);
+		drm_atomic_helper_cleanup_planes(drm, state);
+	}
 
 	if (job->wake_only && private->crtc[0] && (crtc_mask & 0x1)) {
 		atomic_set_release(&private->nonblock_inflight, 3);
@@ -1843,6 +1928,12 @@ static void mtk_atomic_nonblock_work(struct kthread_work *work)
 		drm_crtc_send_vblank_event(wake_crtc, wake_event);
 		spin_unlock_irqrestore(&drm->event_lock, ev_flags);
 		wake_up_all(&to_mtk_crtc(wake_crtc)->event_wq);
+	}
+
+	if (defer_cleanup) {
+		INIT_WORK(&job->cleanup_work, mtk_atomic_nonblock_cleanup_work);
+		queue_work(private->nonblock_cleanup_wq, &job->cleanup_work);
+		return;
 	}
 
 	drm_atomic_state_put(state);
@@ -1937,6 +2028,21 @@ static int mtk_atomic_commit(struct drm_device *drm,
 
 	if (private->nonblock_worker)
 		kthread_flush_worker(private->nonblock_worker);
+
+	if (private->nonblock_cleanup_wq) {
+		struct drm_crtc_state *new_cs;
+		bool flush_cleanup = false;
+
+		for_each_new_crtc_in_state(state, crtc, new_cs, i) {
+			if (drm_atomic_crtc_needs_modeset(new_cs) ||
+			    to_mtk_crtc_state(new_cs)->doze_changed) {
+				flush_cleanup = true;
+				break;
+			}
+		}
+		if (flush_cleanup)
+			flush_workqueue(private->nonblock_cleanup_wq);
+	}
 
 	if (standard_kms)
 		mtk_atomic_wait_for_events(state);
@@ -6603,6 +6709,10 @@ static void mtk_drm_unbind(struct device *dev)
 	struct mtk_drm_private *private = dev_get_drvdata(dev);
 
 	drm_dev_unregister(private->drm);
+	if (private->nonblock_worker)
+		kthread_flush_worker(private->nonblock_worker);
+	if (private->nonblock_cleanup_wq)
+		flush_workqueue(private->nonblock_cleanup_wq);
 	drm_dev_put(private->drm);
 	private->drm = NULL;
 }
@@ -7296,6 +7406,11 @@ static int mtk_drm_probe(struct platform_device *pdev)
 		}
 	}
 	atomic_set(&private->nonblock_inflight, 0);
+	private->nonblock_cleanup_wq =
+		alloc_workqueue("mtk_drm_cleanup", WQ_UNBOUND, 1);
+	if (!private->nonblock_cleanup_wq)
+		DDPPR_ERR("%s: no nonblock cleanup wq, cleanup stays inline\n",
+			__func__);
 
 	mtk_drm_helper_init(dev, &private->helper_opt);
 
@@ -7566,6 +7681,10 @@ err_wq:
 		kthread_destroy_worker(private->nonblock_worker);
 		private->nonblock_worker = NULL;
 	}
+	if (private->nonblock_cleanup_wq) {
+		destroy_workqueue(private->nonblock_cleanup_wq);
+		private->nonblock_cleanup_wq = NULL;
+	}
 	return ret;
 }
 
@@ -7578,6 +7697,10 @@ static void mtk_drm_shutdown(struct platform_device *pdev)
 		DDPMSG("%s\n", __func__);
 		drm_atomic_helper_shutdown(drm);
 	}
+	if (private->nonblock_worker)
+		kthread_flush_worker(private->nonblock_worker);
+	if (private->nonblock_cleanup_wq)
+		flush_workqueue(private->nonblock_cleanup_wq);
 }
 
 static void mtk_drm_remove(struct platform_device *pdev)
@@ -7591,6 +7714,10 @@ static void mtk_drm_remove(struct platform_device *pdev)
 	if (private->nonblock_worker) {
 		kthread_destroy_worker(private->nonblock_worker);
 		private->nonblock_worker = NULL;
+	}
+	if (private->nonblock_cleanup_wq) {
+		destroy_workqueue(private->nonblock_cleanup_wq);
+		private->nonblock_cleanup_wq = NULL;
 	}
 
 	mtk_drm_kms_deinit(drm);
@@ -7621,6 +7748,8 @@ static int mtk_drm_sys_suspend(struct device *dev)
 
 	if (private->nonblock_worker)
 		kthread_flush_worker(private->nonblock_worker);
+	if (private->nonblock_cleanup_wq)
+		flush_workqueue(private->nonblock_cleanup_wq);
 
 	/* check each CRTC suspend already */
 	for (i = 0; i < 3; i++) {

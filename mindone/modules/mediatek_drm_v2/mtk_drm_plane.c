@@ -135,19 +135,6 @@ static unsigned int mtk_plane_std_dataspace(enum drm_color_encoding encoding,
 	return ds;
 }
 
-static bool mtk_plane_format_padded_alpha(uint32_t format)
-{
-	switch (format) {
-	case DRM_FORMAT_XRGB8888:
-	case DRM_FORMAT_XBGR8888:
-	case DRM_FORMAT_RGBX8888:
-	case DRM_FORMAT_BGRX8888:
-		return true;
-	default:
-		return false;
-	}
-}
-
 static const u32 formats[] = {
 	DRM_FORMAT_C8,       DRM_FORMAT_XRGB8888, DRM_FORMAT_XBGR8888,
 	DRM_FORMAT_ARGB8888, DRM_FORMAT_ABGR8888, DRM_FORMAT_BGRX8888,
@@ -496,26 +483,6 @@ static int mtk_plane_atomic_check(struct drm_plane *plane,
 			return -EINVAL;
 		}
 
-		if (new_state->pixel_blend_mode == DRM_MODE_BLEND_PIXEL_NONE &&
-		    fb->format->has_alpha &&
-		    (new_state->alpha != DRM_BLEND_ALPHA_OPAQUE ||
-		     (fb->format->format != DRM_FORMAT_ABGR2101010 &&
-		      mtk_plane_opaque_format(fb->format->format) ==
-		      fb->format->format))) {
-			DDPDBG("plane %u: pixel blend none unsupported for %p4cc alpha 0x%x\n",
-			       plane->base.id, &fb->format->format,
-			       new_state->alpha);
-			return -EINVAL;
-		}
-
-		if (new_state->alpha != DRM_BLEND_ALPHA_OPAQUE &&
-		    mtk_plane_format_padded_alpha(fb->format->format)) {
-			DDPDBG("plane %u: plane alpha 0x%x needs a real alpha channel, not %p4cc\n",
-			       plane->base.id, new_state->alpha,
-			       &fb->format->format);
-			return -EINVAL;
-		}
-
 		if (fb->modifier == MTK_AFBC_32X8_MOD) {
 			unsigned int bpp = mtk_drm_format_plane_cpp(fb->format->format, 0);
 			u64 afbc_size = 0;
@@ -686,7 +653,8 @@ static void mtk_plane_apply_standard_blending(struct drm_plane_state *base,
 	state->pending.prop_val[PLANE_PROP_PLANE_ALPHA] = base->alpha >> 8;
 	state->pending.prop_val[PLANE_PROP_ALPHA_CON] = 0x1;
 
-	if (base->pixel_blend_mode == DRM_MODE_BLEND_PREMULTI)
+	if (base->pixel_blend_mode == DRM_MODE_BLEND_PREMULTI &&
+	    (!base->fb || !base->fb->format || base->fb->format->has_alpha))
 		state->pending.modifier |= (uint64_t)MTK_FMT_PREMULTIPLIED;
 	else
 		state->pending.modifier &= ~(uint64_t)MTK_FMT_PREMULTIPLIED;

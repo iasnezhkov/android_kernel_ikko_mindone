@@ -185,6 +185,56 @@ int main(void)
 	assert(panfrost_ioctl_sync_bo(&ddev, &args, &file) == 0);
 	assert(args.pad == 0 && g_mmu_op_calls == 1 && g_l2_clean_calls == 1 && g_epoch_bumps == 1);
 
+	reset_counters();
+	dev.rpm_mark_busy_calls = 0;
+	struct drm_panfrost_bo_sync_op batch4[4] = {
+		{ .handle = 1, .type = PANFROST_BO_SYNC_GPU_L2_RANGE_INV, .offset = 0, .size = 64 },
+		{ .handle = 1, .type = PANFROST_BO_SYNC_GPU_L2_RANGE_INV, .offset = 128, .size = 64 },
+		{ .handle = 1, .type = PANFROST_BO_SYNC_GPU_L2_RANGE_INV, .offset = 256, .size = 64 },
+		{ .handle = 1, .type = PANFROST_BO_SYNC_GPU_L2_RANGE_INV, .offset = 384, .size = 64 },
+	};
+	args.ops = (uintptr_t)batch4;
+	args.op_count = 4;
+	args.pad = 0;
+	assert(panfrost_ioctl_sync_bo(&ddev, &args, &file) == 0);
+	assert(args.pad == PANFROST_SYNC_BO_OUT_GPU_RANGE_FLUSHED && g_mmu_op_calls == 4 &&
+	       dev.rpm_mark_busy_calls == 1 && dev.rpm_usage == 0 && g_epoch_bumps == 0);
+
+	reset_counters();
+	dev.rpm_mark_busy_calls = 0;
+	mmu.as = -1;
+	args.ops = (uintptr_t)batch4;
+	args.op_count = 2;
+	args.pad = 0;
+	assert(panfrost_ioctl_sync_bo(&ddev, &args, &file) == 0);
+	assert(args.pad == 0 && g_mmu_op_calls == 0 && dev.rpm_mark_busy_calls == 0 &&
+	       dev.rpm_usage == 0 && g_epoch_bumps == 2);
+	mmu.as = 2;
+
+	reset_counters();
+	dev.rpm_mark_busy_calls = 0;
+	struct drm_panfrost_bo_sync_op err_handle[2] = {
+		{ .handle = 1, .type = PANFROST_BO_SYNC_GPU_L2_RANGE_INV, .offset = 0, .size = 64 },
+		{ .handle = 7, .type = PANFROST_BO_SYNC_GPU_L2_RANGE_INV, .offset = 0, .size = 64 },
+	};
+	args.ops = (uintptr_t)err_handle;
+	args.op_count = 2;
+	args.pad = 0;
+	assert(panfrost_ioctl_sync_bo(&ddev, &args, &file) == -ENOENT);
+	assert(g_mmu_op_calls == 1 && dev.rpm_mark_busy_calls == 1 && dev.rpm_usage == 0);
+
+	reset_counters();
+	dev.rpm_mark_busy_calls = 0;
+	struct drm_panfrost_bo_sync_op err_bounds[2] = {
+		{ .handle = 1, .type = PANFROST_BO_SYNC_GPU_L2_RANGE_INV, .offset = 0, .size = 64 },
+		{ .handle = 1, .type = PANFROST_BO_SYNC_GPU_L2_RANGE_INV, .offset = 131000, .size = 1000 },
+	};
+	args.ops = (uintptr_t)err_bounds;
+	args.op_count = 2;
+	args.pad = 0;
+	assert(panfrost_ioctl_sync_bo(&ddev, &args, &file) == -EINVAL);
+	assert(g_mmu_op_calls == 1 && dev.rpm_mark_busy_calls == 1 && dev.rpm_usage == 0);
+
 	op_range.offset = 131000;
 	op_range.size = 1000;
 	args.ops = (uintptr_t)&op_range;

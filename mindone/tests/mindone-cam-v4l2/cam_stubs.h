@@ -299,6 +299,7 @@ static ssize_t sysfs_emit(char *buf, const char *fmt, ...)
 
 #define dev_err(d, fmt, ...) do { (void)(d); } while (0)
 #define dev_warn(d, fmt, ...) do { (void)(d); } while (0)
+#define dev_warn_ratelimited(d, fmt, ...) do { (void)(d); if (0) printf(fmt, ##__VA_ARGS__); } while (0)
 #define dev_info(d, fmt, ...) do { (void)(d); } while (0)
 #define dev_dbg(d, fmt, ...) do { (void)(d); } while (0)
 
@@ -1082,16 +1083,26 @@ static inline void v4l2_async_nf_cleanup(struct v4l2_async_notifier *nf) { nf->c
 static inline int v4l2_async_register_subdev(struct v4l2_subdev *sd) { sd->registered = 1; return 0; }
 static inline void v4l2_async_unregister_subdev(struct v4l2_subdev *sd) { sd->registered = 0; }
 
-struct icc_path { int dummy; };
+struct icc_path { u32 avg; u32 peak; };
 #define kBps_to_icc(x) (x)
+static struct icc_path stub_icc_paths[4];
 static inline struct icc_path *of_mtk_icc_get(struct device *dev, const char *name)
 {
-	(void)dev; (void)name;
-	return NULL;
+	(void)dev;
+	if (name && !strcmp(name, "camsv-imgo-bw"))
+		return &stub_icc_paths[0];
+	if (name && !strcmp(name, "camsv-pdaf-bw"))
+		return &stub_icc_paths[1];
+	if (name && !strcmp(name, "cama-imgo-bw"))
+		return &stub_icc_paths[2];
+	return &stub_icc_paths[3];
 }
 static inline int mtk_icc_set_bw(struct icc_path *path, u32 avg_bw, u32 peak_bw)
 {
-	(void)path; (void)avg_bw; (void)peak_bw;
+	if (path) {
+		path->avg = avg_bw;
+		path->peak = peak_bw;
+	}
 	return 0;
 }
 static inline void mtk_icc_put(struct icc_path *path) { (void)path; }

@@ -31,13 +31,15 @@
 
 #define ISP6S_DEFAULT_WIDTH		4096
 #define ISP6S_DEFAULT_HEIGHT		3072
-#define ISP6S_CAMA_DEFAULT_WIDTH	8192
-#define ISP6S_CAMA_DEFAULT_HEIGHT	6144
+#define ISP6S_CAMA_MAX_WIDTH		5200U
+#define ISP6S_CAMA_DEFAULT_WIDTH	4096
+#define ISP6S_CAMA_DEFAULT_HEIGHT	3072
 #define ISP6S_PDAF_DEFAULT_BPL		2560U
 #define ISP6S_PDAF_DEFAULT_LINES	768U
 #define ISP6S_PDAF_MAX_BYTES		(ISP6S_PDAF_DEFAULT_BPL * ISP6S_PDAF_DEFAULT_LINES)
 #define ISP6S_RECOVERY_ERR_THRESH	4U
 #define ISP6S_CAMSV_BURST_PEAK_KBPS	640000U
+#define ISP6S_CAMSV_50MP_PEAK_KBPS	1200000U
 #define ISP6S_PDAF_BURST_PEAK_KBPS	128000U
 #define ISP6S_CAMA_BURST_PEAK_KBPS	928000U
 
@@ -186,9 +188,12 @@ static void isp6s_update_bw_locked(struct mtk_isp6s_v4l2 *isp)
 	if (isp->active_nodes & (BIT(ISP6S_NODE_CAMSV_RAW) | BIT(ISP6S_NODE_CAMSV_PDAF))) {
 		camsv_fps = isp6s_query_fps_locked(isp, 30U);
 		if (isp->active_nodes & BIT(ISP6S_NODE_CAMSV_RAW)) {
+			u32 raw_floor = (isp->raw_node.width > 4096U)
+					? ISP6S_CAMSV_50MP_PEAK_KBPS
+					: ISP6S_CAMSV_BURST_PEAK_KBPS;
+
 			camsv_avg = (u32)div_u64((u64)isp->raw_node.sizeimage * camsv_fps, 1000ULL);
-			camsv_peak = max_t(u32, camsv_avg + (camsv_avg / 2U),
-					   ISP6S_CAMSV_BURST_PEAK_KBPS);
+			camsv_peak = max_t(u32, camsv_avg + (camsv_avg / 2U), raw_floor);
 		}
 		if (isp->active_nodes & BIT(ISP6S_NODE_CAMSV_PDAF)) {
 			pdaf_avg = (u32)div_u64((u64)isp->pdaf_node.sizeimage * camsv_fps, 1000ULL);
@@ -395,6 +400,10 @@ static void isp6s_handle_irq_events(struct isp6s_video_node *node,
 	u64 now_mono_ns = 0;
 	u64 now_boot_ns = 0;
 	u32 seq_for_sync = 0;
+	u32 stale_seq = 0;
+	u32 err_cnt_snap = 0;
+	u32 drop_cnt_snap = 0;
+	bool stale_evicted = false;
 	bool need_recovery = false;
 	unsigned long flags;
 
@@ -443,8 +452,12 @@ static void isp6s_handle_irq_events(struct isp6s_video_node *node,
 									 : now_mono_ns;
 			stale->vb.sequence = node->sequence++;
 			stale->vb.field = V4L2_FIELD_NONE;
+			stale_seq = stale->vb.sequence;
 			vb2_set_plane_payload(&stale->vb.vb2_buf, 0, node->sizeimage);
 			vb2_buffer_done(&stale->vb.vb2_buf, VB2_BUF_STATE_ERROR);
+			stale_evicted = true;
+			err_cnt_snap = node->error_count;
+			drop_cnt_snap = node->drop_count;
 		}
 		node->last_sof_mono_ns = now_mono_ns;
 		if (node->active) {
@@ -460,6 +473,10 @@ static void isp6s_handle_irq_events(struct isp6s_video_node *node,
 		seq_for_sync = node->sequence;
 	spin_unlock_irqrestore(&node->buf_lock, flags);
 
+	if (stale_evicted && node->isp && node->isp->dev)
+		dev_warn_ratelimited(node->isp->dev,
+				     "%s: stale frame seq=%u evicted on SOF without DONE (err=%u drop=%u)\n",
+				     node->vdev.name, stale_seq, err_cnt_snap, drop_cnt_snap);
 	if (got_sof) {
 		struct v4l2_event ev = {
 			.type = V4L2_EVENT_FRAME_SYNC,
@@ -513,6 +530,16 @@ static irqreturn_t cama_irq_handler(int irq, void *priv)
 	if (!status && !dma_status && !warn_status)
 		return IRQ_NONE;
 
+	if (((status & CAMA_INT_ERR_MASK) || (warn_status & CAMA_INT5_IMGO_ERR)) &&
+	    node->isp && node->isp->dev) {
+		dev_warn_ratelimited(node->isp->dev,
+				     "cam_a err: int=0x%08x int2=0x%08x int5=0x%08x imgo_err=0x%08x tg_st=0x%08x fbc2=0x%08x\n",
+				     status, dma_status, warn_status,
+				     readl(node->regs + CAMA_REG_IMGO_ERR_STAT),
+				     readl(node->regs + CAMA_REG_TG_INTER_ST),
+				     readl(node->regs + CAMA_REG_FBC_IMGO_CTL2));
+	}
+
 	isp6s_handle_irq_events(node,
 				!!(dma_status & CAMA_INT2_IMGO_DONE),
 				!!(status & CAMA_INT_SOF),
@@ -542,24 +569,31 @@ static void isp6s_configure_hw_start(struct isp6s_video_node *node)
 		writel(CAMA_CTL_FMT_IMGO_RAW10P | CAMA_CTL_FMT_PIX_BUS_2PXL |
 		       CAMA_CTL_FMT_TG_RAW10,
 		       node->regs + CAMA_REG_CTL_FMT_SEL);
-		writel(0, node->regs + CAMA_REG_CTL_FMT2_SEL);
+		writel(CAMA_CTL_FMT2_PIX_BUS_2PXL, node->regs + CAMA_REG_CTL_FMT2_SEL);
 		writel(CAMA_CTL_EN_TG_R1 | CAMA_CTL_EN_SEP_R1 |
 		       CAMA_CTL_EN_PAK_R1 | CAMA_CTL_EN_CRP_R3,
 		       node->regs + CAMA_REG_CTL_EN);
 		writel(0, node->regs + CAMA_REG_CTL_EN2);
-		writel(0, node->regs + CAMA_REG_CTL_EN3);
+		writel(CAMA_CTL_EN3_MRG_R3, node->regs + CAMA_REG_CTL_EN3);
 		writel(CAMA_CTL_DMA_IMGO_R1, node->regs + CAMA_REG_CTL_DMA_EN);
 		writel(0, node->regs + CAMA_REG_CTL_DMA2_EN);
 		writel(0, node->regs + CAMA_REG_DMA_FH_EN1);
-		writel((readl(node->regs + CAMA_REG_PAK_R1_CONT) & ~(0x1fU << 16)) | (9U << 16),
+		writel((readl(node->regs + CAMA_REG_PAK_R1_CONT) & ~(0x1fU << 16)) |
+		       CAMA_PAK_R1_IN_BIT_14,
 		       node->regs + CAMA_REG_PAK_R1_CONT);
 		writel(CAMA_SEP_R1_SRAM_DEF, node->regs + CAMA_REG_SEP_R1_CTL);
 		writel((node->width - 1U) << 16, node->regs + CAMA_REG_SEP_R1_CROP);
 		writel(node->height, node->regs + CAMA_REG_SEP_R1_VSIZE);
-		writel((node->width - 1U) << 16, node->regs + CAMA_REG_CRP_R3_X_POS);
+		writel(CAMA_MRG_R3_CTL_DEF, node->regs + CAMA_REG_MRG_R3_CTL);
+		writel((node->width - 1U) << 16, node->regs + CAMA_REG_MRG_R3_CROP);
+		writel(node->height, node->regs + CAMA_REG_MRG_R3_VSIZE);
+		writel(((node->width >> 1) - 1U) << 16, node->regs + CAMA_REG_CRP_R3_X_POS);
 		writel((node->height - 1U) << 16, node->regs + CAMA_REG_CRP_R3_Y_POS);
 		writel(node->width << 16, node->regs + CAMA_REG_TG_SEN_GRAB_PXL);
 		writel(node->height << 16, node->regs + CAMA_REG_TG_SEN_GRAB_LIN);
+		writel((readl(node->regs + CAMA_REG_TG_PATH_CFG) & ~(0x3U << 20)) |
+		       CAMA_TG_PATH_CFG_2PXL,
+		       node->regs + CAMA_REG_TG_PATH_CFG);
 		writel(ISP6S_TG_SEN_MODE_TIME_STP | ISP6S_TG_SEN_MODE_DBL_DATA_BUS,
 		       node->regs + CAMA_REG_TG_SEN_MODE);
 		writel(0, node->regs + CAMA_REG_IMGO_OFST_ADDR);
@@ -578,8 +612,9 @@ static void isp6s_configure_hw_start(struct isp6s_video_node *node)
 		isp6s_arm_initial_locked(node);
 		spin_unlock_irqrestore(&node->buf_lock, flags);
 
-		writel((readl(node->regs + CAMA_REG_CTL_MISC) & ~CAMA_CTL_MISC_DB_HOLD) |
-		       CAMA_CTL_MISC_DB_EN,
+		writel((readl(node->regs + CAMA_REG_CTL_MISC) &
+			~(CAMA_CTL_MISC_DB_HOLD | (0xffU << 16))) |
+		       CAMA_CTL_MISC_DB_EN | CAMA_CTL_MISC_CAMA_SEL,
 		       node->regs + CAMA_REG_CTL_MISC);
 
 		(void)readl(node->regs + CAMA_REG_CTL_RAW_INT_STATUS);
@@ -670,6 +705,7 @@ static void isp6s_configure_hw_stop(struct isp6s_video_node *node)
 		       node->regs + CAMA_REG_TG_SEN_MODE);
 		writel(0, node->regs + CAMA_REG_CTL_DMA_EN);
 		writel(0, node->regs + CAMA_REG_CTL_EN);
+		writel(0, node->regs + CAMA_REG_CTL_EN3);
 		(void)readl(node->regs + CAMA_REG_CTL_RAW_INT_STATUS);
 		(void)readl(node->regs + CAMA_REG_CTL_RAW_INT2_STATUS);
 		(void)readl(node->regs + CAMA_REG_CTL_RAW_INT5_STATUS);
@@ -982,7 +1018,9 @@ static int isp6s_g_fmt_vid(struct file *file, void *priv, struct v4l2_format *f)
 
 static int isp6s_try_fmt_vid(struct file *file, void *priv, struct v4l2_format *f)
 {
-	u32 w = clamp_t(u32, ALIGN(f->fmt.pix.width, 4), 64, 8192);
+	struct isp6s_video_node *node = file ? video_drvdata(file) : NULL;
+	u32 max_w = (node && isp6s_node_is_cama(node)) ? ISP6S_CAMA_MAX_WIDTH : 8192U;
+	u32 w = clamp_t(u32, ALIGN(f->fmt.pix.width, 4), 64, max_w);
 	u32 h = clamp_t(u32, ALIGN(f->fmt.pix.height, 2), 64, 6144);
 	u32 bpl = ALIGN((w / 4U) * 5U, 16);
 

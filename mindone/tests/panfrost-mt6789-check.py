@@ -474,6 +474,25 @@ ORDERED_BODIES = (
       'mutex_lock(&pfdev->sched_lock);',
       'drm_sched_job_arm(&job->base);',
       'panfrost_attach_object_fences(job->bos, job->bo_count,')),
+    ('panfrost_job.c', 'panfrost_job_pm_get',
+     ('if (!READ_ONCE(batch_job_pm_runtime)) {',
+      'job->pm_batched = false;',
+      'ret = pm_runtime_get_sync(pfdev->dev);',
+      'pm_runtime_put_noidle(pfdev->dev);',
+      'job->pm_batched = true;',
+      'if (atomic_inc_not_zero(&pfdev->js->pm_active_jobs))',
+      'ret = pm_runtime_get_sync(pfdev->dev);',
+      'if (atomic_inc_return(&pfdev->js->pm_active_jobs) > 1)',
+      'pm_runtime_put_noidle(pfdev->dev);')),
+    ('panfrost_job.c', 'panfrost_job_pm_put',
+     ('if (!job->pm_batched) {',
+      'pm_runtime_mark_last_busy(pfdev->dev);',
+      'pm_runtime_put_autosuspend(pfdev->dev);',
+      'pm_runtime_put_noidle(pfdev->dev);',
+      'if (atomic_dec_and_test(&pfdev->js->pm_active_jobs)) {',
+      'pm_runtime_mark_last_busy(pfdev->dev);',
+      'pm_runtime_put_autosuspend(pfdev->dev);',
+      'pm_runtime_put_noidle(pfdev->dev);')),
     ('panfrost_job.c', 'panfrost_job_hw_submit',
      ('spin_lock_irqsave(&pfdev->js->job_lock, flags);',
       'cfg |= panfrost_job_select_flush_cfg(pfdev, job);',
@@ -731,6 +750,8 @@ SOURCE_INVARIANTS = (
         'atomic64_inc_return(&pfdev->js->submit_seq)',
         '"panfrost-submit",',
         'job->mappings != job->inline_mappings',
+        'batch_job_pm_runtime',
+        'atomic_t pm_active_jobs;',
         '(write_bo_count != U32_MAX) ?',
         '(to_panfrost_bo(bos[i])->noexec || bos[i]->dma_buf);',
         'DMA_RESV_USAGE_WRITE : DMA_RESV_USAGE_READ;')),
@@ -742,6 +763,7 @@ SOURCE_INVARIANTS = (
         'goto err_unmap_pages;',
         'if (sgt->sgl)',
         'shmem_read_folio(mapping, pg)',
+        'panfrost_mmu_flush_mem_range_active(',
         'goto err_mmu_map_sg;')),
     ('../BUILD.bazel', (
         '"panfrost_mt6789/panfrost_uapi_ext.h",',)),
@@ -1652,6 +1674,7 @@ def run_sync_range_unit_test(tree, work, compiler):
         if not any(required in line for line in defines):
             raise ValueError('panfrost_uapi_ext.h does not define ' + required)
     extracted = '\n'.join([
+        function(mmu_c, 'panfrost_mmu_flush_mem_range_active'),
         function(mmu_c, 'panfrost_mmu_flush_mem_range'),
         function(drv_c, 'panfrost_supports_gpu_uncached'),
         function(drv_c, 'panfrost_try_range_flush_bo'),
@@ -1673,6 +1696,107 @@ def run_sync_range_unit_test(tree, work, compiler):
     print('PASS sync_range_inv: pm_runtime_get_if_active PM-safe AS_COMMAND_FLUSH_MEM + '
           'allow_gpu_uncached=false default + WC wmb() + private/singular/size-cap/reset/AS filters + '
           'OUT_GPU_RANGE_FLUSHED gated on GPU_L2_RANGE_INV preserving legacy pad=0')
+
+
+def run_job_pm_unit_test(tree, work, compiler):
+    job_c = (tree / PANFROST_DIR / 'panfrost_job.c').read_text()
+    extracted = '\n'.join([
+        function(job_c, 'panfrost_job_pm_get'),
+        function(job_c, 'panfrost_job_pm_put'),
+    ])
+    src = work / 'job_pm_check.c'
+    out = work / 'job_pm_check'
+    src.write_text(
+        '#include <assert.h>\n'
+        '#include <errno.h>\n'
+        '#include <stdbool.h>\n'
+        '#include <stddef.h>\n'
+        '#include <stdint.h>\n'
+        '#define READ_ONCE(x) (x)\n'
+        'typedef struct { int v; } atomic_t;\n'
+        'static inline int atomic_read(const atomic_t *a) { return a->v; }\n'
+        'static inline int atomic_inc_return(atomic_t *a) { return ++a->v; }\n'
+        'static inline bool atomic_inc_not_zero(atomic_t *a) {\n'
+        '\tif (a->v == 0) return false;\n'
+        '\t++a->v;\n'
+        '\treturn true;\n'
+        '}\n'
+        'static inline bool atomic_dec_and_test(atomic_t *a) { return --a->v == 0; }\n'
+        'static bool batch_job_pm_runtime = true;\n'
+        'struct device {\n'
+        '\tint rpm_usage;\n'
+        '\tint get_calls;\n'
+        '\tint put_auto_calls;\n'
+        '\tint put_noidle_calls;\n'
+        '\tint mark_busy_calls;\n'
+        '\tint fail_get_rc;\n'
+        '\tatomic_t *race_inc_target;\n'
+        '};\n'
+        'struct panfrost_job_slot { atomic_t pm_active_jobs; };\n'
+        'struct panfrost_device { struct device *dev; struct panfrost_job_slot *js; };\n'
+        'struct panfrost_job { bool pm_batched; };\n'
+        'static int pm_runtime_get_sync(struct device *dev) {\n'
+        '\tdev->get_calls++;\n'
+        '\tdev->rpm_usage++;\n'
+        '\tif (dev->race_inc_target) {\n'
+        '\t\tdev->race_inc_target->v++;\n'
+        '\t\tdev->rpm_usage++;\n'
+        '\t\tdev->race_inc_target = NULL;\n'
+        '\t}\n'
+        '\treturn dev->fail_get_rc;\n'
+        '}\n'
+        'static void pm_runtime_put_noidle(struct device *dev) {\n'
+        '\tdev->put_noidle_calls++;\n'
+        '\tdev->rpm_usage--;\n'
+        '\tassert(dev->rpm_usage >= 0);\n'
+        '}\n'
+        'static void pm_runtime_mark_last_busy(struct device *dev) { dev->mark_busy_calls++; }\n'
+        'static void pm_runtime_put_autosuspend(struct device *dev) {\n'
+        '\tdev->put_auto_calls++;\n'
+        '\tdev->rpm_usage--;\n'
+        '\tassert(dev->rpm_usage >= 0);\n'
+        '}\n'
+        + extracted +
+        '\nint main(void) {\n'
+        '\tstruct device dev = { 0 };\n'
+        '\tstruct panfrost_job_slot js = { 0 };\n'
+        '\tstruct panfrost_device pfdev = { .dev = &dev, .js = &js };\n'
+        '\tstruct panfrost_job j1 = { 0 }, j2 = { 0 }, j3 = { 0 };\n'
+        '\tassert(panfrost_job_pm_get(&pfdev, &j1) == 0);\n'
+        '\tassert(j1.pm_batched && dev.rpm_usage == 1 && dev.get_calls == 1 && js.pm_active_jobs.v == 1);\n'
+        '\tassert(panfrost_job_pm_get(&pfdev, &j2) == 0);\n'
+        '\tassert(j2.pm_batched && dev.rpm_usage == 1 && dev.get_calls == 1 && js.pm_active_jobs.v == 2);\n'
+        '\tbatch_job_pm_runtime = false;\n'
+        '\tassert(panfrost_job_pm_get(&pfdev, &j3) == 0);\n'
+        '\tassert(!j3.pm_batched && dev.rpm_usage == 2 && dev.get_calls == 2 && js.pm_active_jobs.v == 2);\n'
+        '\tpanfrost_job_pm_put(&pfdev, &j1, true);\n'
+        '\tassert(dev.rpm_usage == 2 && dev.put_auto_calls == 0 && js.pm_active_jobs.v == 1);\n'
+        '\tpanfrost_job_pm_put(&pfdev, &j3, false);\n'
+        '\tassert(dev.rpm_usage == 1 && dev.put_noidle_calls == 1 && js.pm_active_jobs.v == 1);\n'
+        '\tpanfrost_job_pm_put(&pfdev, &j2, true);\n'
+        '\tassert(dev.rpm_usage == 0 && dev.put_auto_calls == 1 && dev.mark_busy_calls == 1 && js.pm_active_jobs.v == 0);\n'
+        '\tbatch_job_pm_runtime = true;\n'
+        '\tdev.fail_get_rc = -EIO;\n'
+        '\tassert(panfrost_job_pm_get(&pfdev, &j1) == -EIO);\n'
+        '\tassert(dev.rpm_usage == 0 && js.pm_active_jobs.v == 0);\n'
+        '\tdev.fail_get_rc = 0;\n'
+        '\tdev.race_inc_target = &js.pm_active_jobs;\n'
+        '\tassert(panfrost_job_pm_get(&pfdev, &j1) == 0);\n'
+        '\tassert(js.pm_active_jobs.v == 2 && dev.rpm_usage == 1);\n'
+        '\tpanfrost_job_pm_put(&pfdev, &j1, true);\n'
+        '\tassert(js.pm_active_jobs.v == 1 && dev.rpm_usage == 1);\n'
+        '\tpanfrost_job_pm_put(&pfdev, &j2, false);\n'
+        '\tassert(js.pm_active_jobs.v == 0 && dev.rpm_usage == 0);\n'
+        '\treturn 0;\n'
+        '}\n'
+    )
+    subprocess.run([compiler, '-std=gnu11', '-Wall', '-Wextra', '-Werror',
+                    '-Wno-unused-parameter', '-Wno-unused-function',
+                    '-ftrivial-auto-var-init=pattern',
+                    '-fsanitize=address,undefined', str(src), '-o', str(out)],
+                   check=True, timeout=60)
+    subprocess.run([str(out)], check=True, timeout=60)
+    print('PASS job_pm_batch: 0->1->N->0 single RPM ref, concurrent 0->1 dedup, live toggle mid-flight, error rollback')
 
 
 def main():
@@ -1747,6 +1871,7 @@ def main():
         run_devfreq_unit_test(tree, work, compiler)
         run_flush_unit_test(tree, work, compiler)
         run_sync_range_unit_test(tree, work, compiler)
+        run_job_pm_unit_test(tree, work, compiler)
 
         original = (tree / COUPLER).read_text()
         rejected = 0
