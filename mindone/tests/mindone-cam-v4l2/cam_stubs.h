@@ -598,6 +598,9 @@ struct media_device {
 #define MEDIA_BUS_FMT_FIXED 0x0001
 
 #define V4L2_PIX_FMT_SRGGB10P v4l2_fourcc('p', 'R', 'A', 'A')
+#define V4L2_PIX_FMT_SGRBG10P v4l2_fourcc('p', 'g', 'A', 'A')
+#define V4L2_PIX_FMT_SGBRG10P v4l2_fourcc('p', 'G', 'A', 'A')
+#define V4L2_PIX_FMT_SBGGR10P v4l2_fourcc('p', 'B', 'A', 'A')
 #define V4L2_FIELD_NONE 1
 #define V4L2_COLORSPACE_RAW 10
 #define V4L2_YCBCR_ENC_DEFAULT 0
@@ -625,6 +628,7 @@ struct media_device {
 #define V4L2_CID_VFLIP 2
 #define V4L2_CID_EXPOSURE 3
 #define V4L2_CID_ANALOGUE_GAIN 4
+#define V4L2_CID_DIGITAL_GAIN 20
 #define V4L2_CID_HBLANK 5
 #define V4L2_CID_VBLANK 6
 #define V4L2_CID_PIXEL_RATE 7

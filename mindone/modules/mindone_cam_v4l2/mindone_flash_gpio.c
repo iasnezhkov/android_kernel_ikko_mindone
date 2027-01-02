@@ -652,6 +652,19 @@ static void mindone_flash_gpio_shutdown(struct platform_device *pdev)
 		mindone_flash_force_off(flash);
 }
 
+static int mindone_flash_gpio_suspend(struct device *dev)
+{
+	struct mindone_flash_gpio *flash = dev_get_drvdata(dev);
+
+	if (flash)
+		mindone_flash_force_off(flash);
+	return 0;
+}
+
+static const struct dev_pm_ops mindone_flash_gpio_pm_ops = {
+	SET_SYSTEM_SLEEP_PM_OPS(mindone_flash_gpio_suspend, NULL)
+};
+
 static const struct of_device_id mindone_flash_gpio_of_match[] = {
 	{ .compatible = "ikko,mindone-flash-gpio" },
 	{ }
@@ -662,6 +675,7 @@ static struct platform_driver mindone_flash_gpio_driver = {
 	.driver = {
 		.name = "mindone-flash-gpio",
 		.of_match_table = mindone_flash_gpio_of_match,
+		.pm = &mindone_flash_gpio_pm_ops,
 	},
 	.probe = mindone_flash_gpio_probe,
 	.remove = mindone_flash_gpio_remove,

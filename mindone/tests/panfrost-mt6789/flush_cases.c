@@ -391,8 +391,9 @@ int main(void)
 	j1.requirements = PANFROST_JD_REQ_START_NO_INV | PANFROST_JD_REQ_END_NO_FLUSH;
 	panfrost_job_record_submit(&pfdev, &j1);
 	cfg = panfrost_job_select_flush_cfg(&pfdev, &j1);
-	assert(cfg == (JS_CONFIG_START_FLUSH_INV_SHADER_OTHER |
+	assert(cfg == (JS_CONFIG_START_FLUSH_CLEAN_INVALIDATE |
 		       JS_CONFIG_END_FLUSH_CLEAN));
+	assert(j1.did_clean_inv);
 	assert(j1.did_end_clean);
 	panfrost_job_complete_flush(&pfdev, &j1);
 

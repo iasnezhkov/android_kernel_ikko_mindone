@@ -15,6 +15,9 @@ struct venc_vcu_inst {
 	int failure;
 	int bs_size;
 	int is_key_frm;
+	unsigned long pending_bs_va;
+	unsigned long truncated_bs_vas[4];
+	u8 truncated_bs_cnt;
 	__u64 inst_addr;
 	void *vsi;
 	enum ipi_id id;

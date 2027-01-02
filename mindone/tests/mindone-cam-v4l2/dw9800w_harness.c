@@ -150,6 +150,20 @@ static void case_sac3_init_and_clamp(void)
 	assert(dw9800w_command(&vcm->sd, MINDONE_V4L2_CMD_GET_VCM_POS, &st) == 0);
 	assert(st.settled == 1);
 
+	int writes_before = vsim.write_n;
+	vcm->focus->val = 1023;
+	assert(dw9800w_set_ctrl(vcm->focus) == 0);
+	assert(vsim.write_n == writes_before);
+	assert(dw9800w_command(&vcm->sd, MINDONE_V4L2_CMD_GET_VCM_POS, &st) == 0);
+	assert(st.settled == 1);
+
+	vcm->focus->val = 1000;
+	assert(dw9800w_set_ctrl(vcm->focus) == 0);
+	assert(vsim.write_n == writes_before + 1);
+	stub_boot_ns += 6000000ULL;
+	assert(dw9800w_command(&vcm->sd, MINDONE_V4L2_CMD_GET_VCM_POS, &st) == 0);
+	assert(st.position == 1000 && st.settled == 1);
+
 	dw9800w_remove(&client);
 	stub_free_devm();
 }
@@ -166,7 +180,7 @@ static void case_soft_landing(void)
 	vcm->current_pos = 1023;
 	vsim.write_n = 0;
 	stub_msleep_calls = 0;
-	dw9800w_soft_land(vcm);
+	assert(dw9800w_soft_land(vcm, false));
 
 	assert(!vcm->initialized);
 	assert(vcm->current_pos == 0);
@@ -184,6 +198,52 @@ static void case_soft_landing(void)
 	assert(steps == 8 && prev == 0);
 	assert(stub_msleep_calls == 8 && stub_msleep_last_ms == 5);
 	assert(vsim.writes[8].len == 2 && vsim.writes[8].reg == DW9800W_REG_CONTROL && vsim.writes[8].d0 == 0x01);
+
+	vcm->initialized = true;
+	vcm->power_on = true;
+	vcm->current_pos = 500;
+	vcm->target_pos = 420;
+	vcm->open_count = 1;
+	vsim.vcamio.enabled = 1;
+	vsim.vdd.enabled = 1;
+	vsim.write_n = 0;
+	stub_msleep_calls = 0;
+	assert(dw9800w_runtime_suspend(&client.dev) == -EBUSY);
+	assert(stub_msleep_calls == 0);
+	assert(vcm->initialized && vcm->power_on);
+	assert(vcm->current_pos == 420);
+	assert(vsim.vcamio.enabled == 1 && vsim.vdd.enabled == 1);
+	assert(vsim.write_n == 1 && vsim.writes[0].reg == DW9800W_REG_VCM_MSB);
+
+	client.dev.pm_active = 1;
+	vsim.write_n = 0;
+	stub_msleep_calls = 0;
+	assert(dw9800w_suspend(&client.dev) == 0);
+	assert(!vcm->initialized && !vcm->power_on);
+	assert(vcm->current_pos == 0);
+	assert(stub_msleep_calls == 4);
+	assert(vsim.vcamio.enabled == 0 && vsim.vdd.enabled == 0);
+	assert(vsim.writes[vsim.write_n - 1].reg == DW9800W_REG_CONTROL &&
+	       vsim.writes[vsim.write_n - 1].d0 == 0x01);
+
+	vsim.fail_writes = -ENXIO;
+	assert(dw9800w_resume(&client.dev) == -ENXIO);
+	assert(!vcm->initialized && !vcm->power_on);
+	assert(vsim.vcamio.enabled == 0 && vsim.vdd.enabled == 0);
+	assert(client.dev.pm_active == 0 && client.dev.pm_enabled == 1);
+	vsim.fail_writes = 0;
+	assert(dw9800w_suspend(&client.dev) == 0);
+	assert(vsim.vcamio.enabled == 0 && vsim.vdd.enabled == 0);
+
+	client.dev.pm_active = 1;
+	assert(dw9800w_resume(&client.dev) == 0);
+	assert(vcm->initialized && vcm->power_on);
+	assert(vcm->current_pos == 420);
+	assert(vsim.vcamio.enabled == 1 && vsim.vdd.enabled == 1);
+	vcm->open_count = 0;
+	assert(dw9800w_suspend(&client.dev) == 0);
+	assert(vsim.vcamio.enabled == 0 && vsim.vdd.enabled == 0);
+	client.dev.pm_active = 0;
 
 	dw9800w_remove(&client);
 	stub_free_devm();

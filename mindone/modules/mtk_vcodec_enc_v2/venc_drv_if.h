@@ -33,6 +33,7 @@ struct venc_done_result {
 	unsigned long frm_va;
 	__u32 flags;
 	__u32 is_last_slc;
+	bool bs_truncated;
 };
 
 struct venc_resolution_change {

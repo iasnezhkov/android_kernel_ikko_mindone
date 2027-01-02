@@ -240,8 +240,9 @@
 			power-domain-names = "cam", "cam_rawa";
 			mediatek,larbs = <&smi_larb13>, <&smi_larb16>;
 			interconnects = <&mmqos 0x401a6 &mmqos 0x10000>,
+					<&mmqos 0x401a7 &mmqos 0x10000>,
 					<&mmqos 0x40200 &mmqos 0x10000>;
-			interconnect-names = "camsv-imgo-bw", "cama-imgo-bw";
+			interconnect-names = "camsv-imgo-bw", "camsv-pdaf-bw", "cama-imgo-bw";
 			iommus = <&disp_iommu 0x201a6>,
 				 <&disp_iommu 0x201a7>,
 				 <&disp_iommu 0x20200>;

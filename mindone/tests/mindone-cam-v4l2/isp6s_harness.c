@@ -704,9 +704,11 @@ static void case_vb2_state_machine(void)
 
 	init_buf(&bufs[0], &isp->raw_node, 0x220000000ULL);
 	assert(isp6s_start_streaming(&isp->raw_node.queue, 1) == 0);
+	stub_mono_ns = 6000000000ULL;
 	writel(CAMSV_INT_SOF, psim.camsv2_mem + CAMSV_REG_INT_STATUS);
 	assert(camsv_irq_handler(359, &isp->raw_node) == IRQ_HANDLED);
 	assert(isp->raw_node.active == &bufs[0] && bufs[0].latched && isp->raw_node.next == NULL);
+	assert(bufs[0].sof_mono_ns == 6000000000ULL);
 	u32 drops_before = isp->raw_node.drop_count;
 	writel(CAMSV_INT_HW_PASS1_DONE, psim.camsv2_mem + CAMSV_REG_INT_STATUS);
 	assert(camsv_irq_handler(359, &isp->raw_node) == IRQ_HANDLED);
@@ -716,9 +718,11 @@ static void case_vb2_state_machine(void)
 	init_buf(&bufs[1], &isp->raw_node, 0x221000000ULL);
 	assert(isp->raw_node.active == &bufs[0] && bufs[0].latched && isp->raw_node.next == NULL);
 	assert(readl(psim.camsv2_mem + CAMSV_REG_IMGO_BASE_ADDR) == lower_32_bits(bufs[0].dma_addr));
+	stub_mono_ns = 6035000000ULL;
 	writel(CAMSV_INT_SOF, psim.camsv2_mem + CAMSV_REG_INT_STATUS);
 	assert(camsv_irq_handler(359, &isp->raw_node) == IRQ_HANDLED);
 	assert(bufs[0].vb.vb2_buf.done_count == 0);
+	assert(bufs[0].sof_mono_ns == 6000000000ULL);
 	assert(isp->raw_node.active == &bufs[0] && bufs[0].latched && isp->raw_node.next == &bufs[1]);
 	assert(readl(psim.camsv2_mem + CAMSV_REG_IMGO_BASE_ADDR) == lower_32_bits(bufs[1].dma_addr));
 	writel(CAMSV_INT_HW_PASS1_DONE, psim.camsv2_mem + CAMSV_REG_INT_STATUS);
@@ -759,6 +763,7 @@ static void case_mutual_exclusion_and_pm(void)
 	init_buf(&ba, &isp->cama_node, 0x232000000ULL);
 
 	assert(isp6s_start_streaming(&isp->raw_node.queue, 1) == 0);
+	assert(mtk_isp6s_v4l2_suspend(&pdev.dev) == -EBUSY);
 	assert(psim.pd_cam.pm_usage == 1 && psim.larb13.pm_usage == 1 && psim.camsv_clks_on == 1);
 	assert(psim.pd_cama.pm_usage == 0 && psim.larb16.pm_usage == 0 && psim.cama_clks_on == 0);
 	assert(psim.seninf_stream_on == 1 && psim.seninf_stream_on_calls == 1 &&
@@ -778,6 +783,20 @@ static void case_mutual_exclusion_and_pm(void)
 	assert(psim.seninf_stream_on == 1 && psim.seninf_stream_off_calls == 0);
 	assert(isp->seninf_stream_nodes == BIT(ISP6S_NODE_CAMSV_RAW));
 	isp6s_stop_streaming(&isp->raw_node.queue);
+	assert(mtk_isp6s_v4l2_suspend(&pdev.dev) == 0);
+	{
+		struct file f = { .drvdata = &isp->raw_node };
+		struct v4l2_fmtdesc fd = { .index = 3 };
+		struct v4l2_format fmt = {};
+
+		assert(isp6s_enum_fmt_vid(&f, NULL, &fd) == 0);
+		assert(fd.pixelformat == V4L2_PIX_FMT_SBGGR10P);
+		fmt.fmt.pix.width = 4096;
+		fmt.fmt.pix.height = 3072;
+		fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_SBGGR10P;
+		assert(isp6s_s_fmt_vid(&f, NULL, &fmt) == 0);
+		assert(isp->raw_node.pixelformat == V4L2_PIX_FMT_SBGGR10P);
+	}
 	assert(psim.seninf_stream_on == 0 && psim.seninf_stream_off_calls == 1);
 	assert(isp->seninf_stream_nodes == 0);
 	assert(psim.pd_cam.pm_usage == 0 && psim.larb13.pm_usage == 0 && psim.camsv_clks_on == 0);

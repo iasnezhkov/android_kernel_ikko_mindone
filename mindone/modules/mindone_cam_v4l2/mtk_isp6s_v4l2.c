@@ -37,6 +37,9 @@
 #define ISP6S_PDAF_DEFAULT_LINES	768U
 #define ISP6S_PDAF_MAX_BYTES		(ISP6S_PDAF_DEFAULT_BPL * ISP6S_PDAF_DEFAULT_LINES)
 #define ISP6S_RECOVERY_ERR_THRESH	4U
+#define ISP6S_CAMSV_BURST_PEAK_KBPS	640000U
+#define ISP6S_PDAF_BURST_PEAK_KBPS	128000U
+#define ISP6S_CAMA_BURST_PEAK_KBPS	928000U
 
 enum isp6s_node_kind {
 	ISP6S_NODE_NONE = 0,
@@ -74,6 +77,7 @@ struct isp6s_video_node {
 	bool streaming;
 	u32 width;
 	u32 height;
+	u32 pixelformat;
 	u32 bytesperline;
 	u32 sizeimage;
 	u32 sequence;
@@ -93,6 +97,7 @@ struct mtk_isp6s_v4l2 {
 	struct device *larb13_dev;
 	struct device *larb16_dev;
 	struct icc_path *camsv_bw;
+	struct icc_path *pdaf_bw;
 	struct icc_path *cama_bw;
 	bool multi_pd;
 	struct media_device mdev;
@@ -171,6 +176,8 @@ static void isp6s_update_bw_locked(struct mtk_isp6s_v4l2 *isp)
 {
 	u32 camsv_avg = 0;
 	u32 camsv_peak = 0;
+	u32 pdaf_avg = 0;
+	u32 pdaf_peak = 0;
 	u32 cama_avg = 0;
 	u32 cama_peak = 0;
 	u32 camsv_fps;
@@ -178,23 +185,35 @@ static void isp6s_update_bw_locked(struct mtk_isp6s_v4l2 *isp)
 
 	if (isp->active_nodes & (BIT(ISP6S_NODE_CAMSV_RAW) | BIT(ISP6S_NODE_CAMSV_PDAF))) {
 		camsv_fps = isp6s_query_fps_locked(isp, 30U);
-		if (isp->active_nodes & BIT(ISP6S_NODE_CAMSV_RAW))
-			camsv_avg += (u32)div_u64((u64)isp->raw_node.sizeimage * camsv_fps, 1000ULL);
-		if (isp->active_nodes & BIT(ISP6S_NODE_CAMSV_PDAF))
-			camsv_avg += (u32)div_u64((u64)isp->pdaf_node.sizeimage * camsv_fps, 1000ULL);
-		if (camsv_avg)
-			camsv_peak = camsv_avg + (camsv_avg / 3U);
+		if (isp->active_nodes & BIT(ISP6S_NODE_CAMSV_RAW)) {
+			camsv_avg = (u32)div_u64((u64)isp->raw_node.sizeimage * camsv_fps, 1000ULL);
+			camsv_peak = max_t(u32, camsv_avg + (camsv_avg / 2U),
+					   ISP6S_CAMSV_BURST_PEAK_KBPS);
+		}
+		if (isp->active_nodes & BIT(ISP6S_NODE_CAMSV_PDAF)) {
+			pdaf_avg = (u32)div_u64((u64)isp->pdaf_node.sizeimage * camsv_fps, 1000ULL);
+			pdaf_peak = max_t(u32, pdaf_avg * 2U, ISP6S_PDAF_BURST_PEAK_KBPS);
+			if (!isp->pdaf_bw) {
+				camsv_avg += pdaf_avg;
+				camsv_peak = max_t(u32, camsv_peak + pdaf_peak,
+						   camsv_avg + (camsv_avg / 2U));
+			}
+		}
 	}
 
 	if (isp->active_nodes & BIT(ISP6S_NODE_CAMA_RAW)) {
 		cama_fps = isp6s_query_fps_locked(isp, 15U);
 		cama_avg = (u32)div_u64((u64)isp->cama_node.sizeimage * cama_fps, 1000ULL);
-		cama_peak = cama_avg + (cama_avg / 3U);
+		cama_peak = max_t(u32, cama_avg + (cama_avg / 2U),
+				  ISP6S_CAMA_BURST_PEAK_KBPS);
 	}
 
 	if (isp->camsv_bw)
 		mtk_icc_set_bw(isp->camsv_bw, kBps_to_icc(camsv_avg),
 			       kBps_to_icc(camsv_peak));
+	if (isp->pdaf_bw)
+		mtk_icc_set_bw(isp->pdaf_bw, kBps_to_icc(pdaf_avg),
+			       kBps_to_icc(pdaf_peak));
 	if (isp->cama_bw)
 		mtk_icc_set_bw(isp->cama_bw, kBps_to_icc(cama_avg),
 			       kBps_to_icc(cama_peak));
@@ -303,8 +322,7 @@ static void isp6s_write_dma_addr(struct isp6s_video_node *node, dma_addr_t dma_a
 	} else {
 		writel(lower_32_bits(dma_addr), node->regs + CAMSV_REG_IMGO_BASE_ADDR);
 		writel(0, node->regs + CAMSV_REG_IMGO_OFST_ADDR);
-		writel(readl(node->regs + CAMSV_REG_FBC_RCNT_INC) | BIT(0),
-		       node->regs + CAMSV_REG_FBC_RCNT_INC);
+		writel(BIT(0), node->regs + CAMSV_REG_FBC_RCNT_INC);
 	}
 }
 
@@ -430,8 +448,10 @@ static void isp6s_handle_irq_events(struct isp6s_video_node *node,
 		}
 		node->last_sof_mono_ns = now_mono_ns;
 		if (node->active) {
+			if (!node->active->latched || isp6s_node_is_cama(node) ||
+			    !node->active->sof_mono_ns)
+				node->active->sof_mono_ns = now_mono_ns;
 			node->active->latched = true;
-			node->active->sof_mono_ns = now_mono_ns;
 		}
 		isp6s_arm_next_locked(node);
 	}
@@ -920,11 +940,29 @@ static int isp6s_querycap(struct file *file, void *priv, struct v4l2_capability 
 	return 0;
 }
 
+static const u32 isp6s_raw10_fmts[] = {
+	V4L2_PIX_FMT_SRGGB10P,
+	V4L2_PIX_FMT_SGRBG10P,
+	V4L2_PIX_FMT_SGBRG10P,
+	V4L2_PIX_FMT_SBGGR10P,
+};
+
+static u32 isp6s_sanitize_raw10_fmt(u32 fourcc)
+{
+	size_t i;
+
+	for (i = 0; i < ARRAY_SIZE(isp6s_raw10_fmts); i++) {
+		if (isp6s_raw10_fmts[i] == fourcc)
+			return fourcc;
+	}
+	return V4L2_PIX_FMT_SRGGB10P;
+}
+
 static int isp6s_enum_fmt_vid(struct file *file, void *priv, struct v4l2_fmtdesc *f)
 {
-	if (f->index > 0)
+	if (f->index >= ARRAY_SIZE(isp6s_raw10_fmts))
 		return -EINVAL;
-	f->pixelformat = V4L2_PIX_FMT_SRGGB10P;
+	f->pixelformat = isp6s_raw10_fmts[f->index];
 	return 0;
 }
 
@@ -934,7 +972,7 @@ static int isp6s_g_fmt_vid(struct file *file, void *priv, struct v4l2_format *f)
 
 	f->fmt.pix.width = node->width;
 	f->fmt.pix.height = node->height;
-	f->fmt.pix.pixelformat = V4L2_PIX_FMT_SRGGB10P;
+	f->fmt.pix.pixelformat = node->pixelformat ? node->pixelformat : V4L2_PIX_FMT_SRGGB10P;
 	f->fmt.pix.field = V4L2_FIELD_NONE;
 	f->fmt.pix.bytesperline = node->bytesperline;
 	f->fmt.pix.sizeimage = node->sizeimage;
@@ -950,7 +988,7 @@ static int isp6s_try_fmt_vid(struct file *file, void *priv, struct v4l2_format *
 
 	f->fmt.pix.width = w;
 	f->fmt.pix.height = h;
-	f->fmt.pix.pixelformat = V4L2_PIX_FMT_SRGGB10P;
+	f->fmt.pix.pixelformat = isp6s_sanitize_raw10_fmt(f->fmt.pix.pixelformat);
 	f->fmt.pix.field = V4L2_FIELD_NONE;
 	f->fmt.pix.bytesperline = bpl;
 	f->fmt.pix.sizeimage = bpl * h;
@@ -967,6 +1005,7 @@ static int isp6s_s_fmt_vid(struct file *file, void *priv, struct v4l2_format *f)
 	isp6s_try_fmt_vid(file, priv, f);
 	node->width = f->fmt.pix.width;
 	node->height = f->fmt.pix.height;
+	node->pixelformat = f->fmt.pix.pixelformat;
 	node->bytesperline = f->fmt.pix.bytesperline;
 	node->sizeimage = f->fmt.pix.sizeimage;
 	return 0;
@@ -1121,6 +1160,7 @@ static int isp6s_register_node(struct mtk_isp6s_v4l2 *isp, struct isp6s_video_no
 	} else {
 		node->width = is_cama ? ISP6S_CAMA_DEFAULT_WIDTH : ISP6S_DEFAULT_WIDTH;
 		node->height = is_cama ? ISP6S_CAMA_DEFAULT_HEIGHT : ISP6S_DEFAULT_HEIGHT;
+		node->pixelformat = V4L2_PIX_FMT_SRGGB10P;
 		node->bytesperline = ALIGN((node->width / 4U) * 5U, 16);
 		node->sizeimage = node->bytesperline * node->height;
 	}
@@ -1550,6 +1590,13 @@ static int mtk_isp6s_v4l2_probe(struct platform_device *pdev)
 		if (ret == -EPROBE_DEFER)
 			goto err_larbs;
 	}
+	isp->pdaf_bw = of_mtk_icc_get(&pdev->dev, "camsv-pdaf-bw");
+	if (IS_ERR(isp->pdaf_bw)) {
+		ret = PTR_ERR(isp->pdaf_bw);
+		isp->pdaf_bw = NULL;
+		if (ret == -EPROBE_DEFER)
+			goto err_larbs;
+	}
 	isp->cama_bw = of_mtk_icc_get(&pdev->dev, "cama-imgo-bw");
 	if (IS_ERR(isp->cama_bw)) {
 		ret = PTR_ERR(isp->cama_bw);
@@ -1646,6 +1693,10 @@ err_larbs:
 		mtk_icc_set_bw(isp->cama_bw, 0, 0);
 		mtk_icc_put(isp->cama_bw);
 	}
+	if (isp->pdaf_bw) {
+		mtk_icc_set_bw(isp->pdaf_bw, 0, 0);
+		mtk_icc_put(isp->pdaf_bw);
+	}
 	if (isp->camsv_bw) {
 		mtk_icc_set_bw(isp->camsv_bw, 0, 0);
 		mtk_icc_put(isp->camsv_bw);
@@ -1672,12 +1723,32 @@ static void mtk_isp6s_v4l2_remove(struct platform_device *pdev)
 		mtk_icc_set_bw(isp->cama_bw, 0, 0);
 		mtk_icc_put(isp->cama_bw);
 	}
+	if (isp->pdaf_bw) {
+		mtk_icc_set_bw(isp->pdaf_bw, 0, 0);
+		mtk_icc_put(isp->pdaf_bw);
+	}
 	if (isp->camsv_bw) {
 		mtk_icc_set_bw(isp->camsv_bw, 0, 0);
 		mtk_icc_put(isp->camsv_bw);
 	}
 	isp6s_put_larbs(isp);
 }
+
+static int mtk_isp6s_v4l2_suspend(struct device *dev)
+{
+	struct mtk_isp6s_v4l2 *isp = dev_get_drvdata(dev);
+	int ret = 0;
+
+	mutex_lock(&isp->stream_lock);
+	if (isp->active_nodes)
+		ret = -EBUSY;
+	mutex_unlock(&isp->stream_lock);
+	return ret;
+}
+
+static const struct dev_pm_ops mtk_isp6s_v4l2_pm_ops = {
+	SET_SYSTEM_SLEEP_PM_OPS(mtk_isp6s_v4l2_suspend, NULL)
+};
 
 static const struct of_device_id mtk_isp6s_v4l2_of_match[] = {
 	{ .compatible = "mediatek,mt6789-isp6s-v4l2" },
@@ -1689,6 +1760,7 @@ static struct platform_driver mtk_isp6s_v4l2_driver = {
 	.driver = {
 		.name = "mtk-isp6s-v4l2",
 		.of_match_table = mtk_isp6s_v4l2_of_match,
+		.pm = &mtk_isp6s_v4l2_pm_ops,
 	},
 	.probe = mtk_isp6s_v4l2_probe,
 	.remove = mtk_isp6s_v4l2_remove,

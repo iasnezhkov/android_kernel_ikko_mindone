@@ -368,8 +368,15 @@ void mtk_enc_put_buf(struct mtk_vcodec_ctx *ctx)
 		}
 
 		if (src_vb2_v4l2 != NULL && dst_vb2_v4l2 != NULL) {
-			if (rResult.is_key_frm)
+			enum vb2_buffer_state done_state = VB2_BUF_STATE_DONE;
+
+			if (rResult.bs_truncated) {
+				done_state = VB2_BUF_STATE_ERROR;
+				rResult.bs_size = 0;
+				mtk_v4l2_err("venc bitstream truncated, dropping frame");
+			} else if (rResult.is_key_frm) {
 				dst_vb2_v4l2->flags |= V4L2_BUF_FLAG_KEYFRAME;
+			}
 
 			dst_vb2_v4l2->vb2_buf.timestamp =
 				src_vb2_v4l2->vb2_buf.timestamp;
@@ -377,17 +384,24 @@ void mtk_enc_put_buf(struct mtk_vcodec_ctx *ctx)
 			dst_vb2_v4l2->sequence = src_vb2_v4l2->sequence;
 			dst_buf = &dst_vb2_v4l2->vb2_buf;
 			dst_buf->planes[0].bytesused = rResult.bs_size;
-			if (rResult.is_last_slc)
-				v4l2_m2m_buf_done(src_vb2_v4l2, VB2_BUF_STATE_DONE);
-			v4l2_m2m_buf_done(dst_vb2_v4l2, VB2_BUF_STATE_DONE);
+			if ((rResult.is_last_slc || rResult.bs_truncated) &&
+			    src_vb2_v4l2->vb2_buf.state == VB2_BUF_STATE_ACTIVE)
+				v4l2_m2m_buf_done(src_vb2_v4l2, done_state);
+			v4l2_m2m_buf_done(dst_vb2_v4l2, done_state);
 
 			mtk_v4l2_debug(1, "venc_if_encode bs size=%d",
 				rResult.bs_size);
 		} else if (src_vb2_v4l2 == NULL && dst_vb2_v4l2 != NULL) {
+			enum vb2_buffer_state done_state = VB2_BUF_STATE_DONE;
+
+			if (rResult.bs_truncated) {
+				done_state = VB2_BUF_STATE_ERROR;
+				rResult.bs_size = 0;
+				mtk_v4l2_err("venc bitstream truncated without src, dropping dst");
+			}
 			dst_buf = &dst_vb2_v4l2->vb2_buf;
 			dst_buf->planes[0].bytesused = rResult.bs_size;
-			v4l2_m2m_buf_done(dst_vb2_v4l2,
-					VB2_BUF_STATE_DONE);
+			v4l2_m2m_buf_done(dst_vb2_v4l2, done_state);
 			mtk_v4l2_debug(0, "[Warning] bs size=%d, frm NULL!!",
 				rResult.bs_size);
 		} else {
@@ -992,6 +1006,7 @@ static int vidioc_try_fmt(struct v4l2_format *f, struct mtk_video_fmt *fmt,
 			bitsPP = 16;
 			saligned = 6;
 		} else if (pix_fmt_mp->pixelformat == V4L2_PIX_FMT_ABGR32 ||
+			pix_fmt_mp->pixelformat == V4L2_PIX_FMT_RGBA32 ||
 			pix_fmt_mp->pixelformat == V4L2_PIX_FMT_ARGB32 ||
 			pix_fmt_mp->pixelformat == V4L2_PIX_FMT_RGB32 ||
 			pix_fmt_mp->pixelformat == V4L2_PIX_FMT_BGR32 ||
@@ -1114,6 +1129,7 @@ static int vidioc_try_fmt(struct v4l2_format *f, struct mtk_video_fmt *fmt,
 		imagePixels = pix_fmt_mp->width * pix_fmt_mp->height;
 
 		if (pix_fmt_mp->pixelformat == V4L2_PIX_FMT_ABGR32 ||
+			pix_fmt_mp->pixelformat == V4L2_PIX_FMT_RGBA32 ||
 			pix_fmt_mp->pixelformat == V4L2_PIX_FMT_ARGB32 ||
 			pix_fmt_mp->pixelformat == V4L2_PIX_FMT_RGB32 ||
 			pix_fmt_mp->pixelformat == V4L2_PIX_FMT_BGR32 ||
@@ -1237,6 +1253,7 @@ static void mtk_venc_set_param(struct mtk_vcodec_ctx *ctx,
 	case V4L2_PIX_FMT_BGR32:
 		param->input_yuv_fmt = VENC_YUV_FORMAT_32bitABGR8888;
 		break;
+	case V4L2_PIX_FMT_RGBA32:
 	case V4L2_PIX_FMT_RGB32:
 		param->input_yuv_fmt = VENC_YUV_FORMAT_32bitRGBA8888;
 		break;
@@ -2490,9 +2507,11 @@ static int mtk_venc_encode_header(void *priv)
 			     VENC_START_OPT_ENCODE_SEQUENCE_HEADER,
 			     NULL, bs_buf, &enc_result);
 
+	mutex_lock(&ctx->buf_lock);
 	get_free_buffers(ctx, &enc_result);
+	mutex_unlock(&ctx->buf_lock);
 
-	if (enc_result.bs_va == 0) {
+	if (ret || enc_result.bs_va == 0 || enc_result.bs_truncated) {
 		dst_buf->planes[0].bytesused = 0;
 		ctx->state = MTK_STATE_ABORT;
 		mtk_venc_queue_error_event(ctx);

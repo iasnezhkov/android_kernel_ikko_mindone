@@ -211,10 +211,10 @@ def check_static_invariants(sources, mindone):
         errors.append('mtk_isp6s_v4l2.c must record CLOCK_BOOTTIME frame_sync timestamps')
     if 'q->allow_cache_hints = 1;' not in isp:
         errors.append('mtk_isp6s_v4l2.c must enable vb2 cache hints for non-coherent cached MMAP')
-    if isp.count('if (ret == -EPROBE_DEFER)') < 2:
-        errors.append('mtk_isp6s_v4l2.c must propagate -EPROBE_DEFER from both of_mtk_icc_get() calls')
-    if 'mtk_icc_set_bw(' not in isp:
-        errors.append('mtk_isp6s_v4l2.c missing MMQOS bandwidth voting via mtk_icc_set_bw()')
+    if isp.count('if (ret == -EPROBE_DEFER)') < 3:
+        errors.append('mtk_isp6s_v4l2.c must propagate -EPROBE_DEFER from all three of_mtk_icc_get() calls')
+    if 'mtk_icc_set_bw(' not in isp or 'isp->pdaf_bw' not in isp:
+        errors.append('mtk_isp6s_v4l2.c missing MMQOS bandwidth voting for camsv/pdaf via mtk_icc_set_bw()')
 
     ois = (mindone / OIS_SRC).read_text(encoding='utf-8')
     if 'SET_RUNTIME_PM_OPS(ois_mindone_runtime_suspend' not in ois:

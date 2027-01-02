@@ -927,6 +927,22 @@ static void mtk_seninf_isp6s_remove(struct platform_device *pdev)
 		dev_pm_opp_of_remove_table(&pdev->dev);
 }
 
+static int mtk_seninf_isp6s_suspend(struct device *dev)
+{
+	struct mtk_seninf_isp6s *seninf = dev_get_drvdata(dev);
+	int ret = 0;
+
+	mutex_lock(&seninf->lock);
+	if (seninf->stream_count > 0)
+		ret = -EBUSY;
+	mutex_unlock(&seninf->lock);
+	return ret;
+}
+
+static const struct dev_pm_ops mtk_seninf_isp6s_pm_ops = {
+	SET_SYSTEM_SLEEP_PM_OPS(mtk_seninf_isp6s_suspend, NULL)
+};
+
 static const struct of_device_id mtk_seninf_isp6s_of_match[] = {
 	{ .compatible = "mediatek,mt6789-seninf-isp6s-v4l2" },
 	{ }
@@ -937,6 +953,7 @@ static struct platform_driver mtk_seninf_isp6s_driver = {
 	.driver = {
 		.name = "mtk-seninf-isp6s",
 		.of_match_table = mtk_seninf_isp6s_of_match,
+		.pm = &mtk_seninf_isp6s_pm_ops,
 	},
 	.probe = mtk_seninf_isp6s_probe,
 	.remove = mtk_seninf_isp6s_remove,

@@ -275,7 +275,7 @@ static u32 panfrost_job_select_flush_cfg(struct panfrost_device *pfdev,
 		panfrost_has_hw_feature(pfdev, HW_FEATURE_FLUSH_INV_SHADER_OTHER);
 	bool failed_dep = panfrost_job_has_failed_dep(job);
 	bool force_inv = pfdev->js->need_l2_inv || job->has_ext_dep ||
-			 failed_dep;
+			 job->has_dmabuf_bo || failed_dep;
 	u32 flush_cfg;
 
 	if (panfrost_has_hw_feature(pfdev, HW_FEATURE_CLEAN_ONLY_SAFE)) {

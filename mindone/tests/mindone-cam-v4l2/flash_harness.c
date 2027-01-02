@@ -215,6 +215,12 @@ static void case_timeout_clamp_and_guard(void)
 	assert(mindone_flash_command(&flash->sd, MINDONE_V4L2_CMD_EXPDON, &sync) == 0);
 	assert(!flash->strobe_active && fsim.strobe_gpio.val == 0 && fsim.led_gpio.val == 0);
 
+	flash->led_mode->val = V4L2_FLASH_LED_MODE_TORCH;
+	assert(mindone_flash_s_ctrl(flash->led_mode) == 0);
+	assert(fsim.led_gpio.val == 1);
+	assert(mindone_flash_gpio_suspend(&pdev.dev) == 0);
+	assert(fsim.led_gpio.val == 0 && fsim.strobe_gpio.val == 0 && !flash->strobe_active);
+
 	mindone_flash_gpio_remove(&pdev);
 	stub_free_devm();
 

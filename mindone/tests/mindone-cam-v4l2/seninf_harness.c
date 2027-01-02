@@ -245,6 +245,7 @@ static void case_mux_routing(void)
 	assert(seninf_command(&seninf->sd, MINDONE_V4L2_CMD_SENINF_ROUTE, &r_raw) == 0);
 	assert(seninf_command(&seninf->sd, MINDONE_V4L2_CMD_SENINF_ROUTE, &r_pdaf) == 0);
 	assert(seninf_s_stream(&seninf->sd, 1) == 0);
+	assert(mtk_seninf_isp6s_suspend(&pdev.dev) == -EBUSY);
 	assert(seninf->stream_count == 1 && ssim.sensor_streaming == 1 && ssim.clk_enabled == 1);
 	{
 		struct mindone_frame_sync sync = { .sof_boottime_ns = 123456789ULL, .sequence = 7 };

@@ -137,6 +137,13 @@ static int i2c_transfer(struct i2c_adapter *adap, struct i2c_msg *msgs, int num)
 		for (m = 0; m < num; m++) {
 			assert(!(msgs[m].flags & I2C_M_RD));
 			assert(msgs[m].len >= 3);
+			if (num > 1) {
+				u16 reg0 = ((u16)msgs[m].buf[0] << 8) | msgs[m].buf[1];
+
+				assert(msgs[m].addr == msgs[0].addr);
+				assert(msgs[m].len == msgs[0].len);
+				assert(reg0 != 0x793b && reg0 != 0x33f2);
+			}
 			if (isim.i2c_fail_rc && (isim.i2c_fail_addr == 0 || isim.i2c_fail_addr == msgs[m].addr))
 				return isim.i2c_fail_rc;
 			off = ((u16)msgs[m].buf[0] << 8) | msgs[m].buf[1];
@@ -586,6 +593,9 @@ static void case_ae_gain_calc(void)
 	assert(imx766_gain_to_reg(4096, false) == 16128);
 	assert(imx766_gain_to_reg(8192, false) == 16128);
 	assert(imx766_gain_to_reg(4096, true) == 15360);
+	assert((imx766_gain_to_reg(97, false) & 0x0fU) == 0);
+	assert((imx766_gain_to_reg(333, false) & 0x0fU) == 0);
+	assert((imx766_gain_to_reg(3999, false) & 0x0fU) == 0);
 
 	assert(sensor->ctrl_handler.lock == &sensor->lock);
 
@@ -629,6 +639,56 @@ static void case_ae_gain_calc(void)
 	assert(!sensor->streaming);
 	assert(isim.sensor_regs[IMX766_REG_MODE_SELECT] == 0x00);
 	assert(sensor->hflip->grabbed == 0 && sensor->vflip->grabbed == 0);
+
+	sensor->cur_mode = &imx766_modes[0];
+	assert(imx766_s_stream(&sensor->sd, 1) == 0);
+	sensor->digital_gain->val = 0x0280;
+	mutex_lock(&sensor->lock);
+	assert(imx766_set_ctrl(sensor->digital_gain) == 0);
+	mutex_unlock(&sensor->lock);
+	assert((((u16)isim.sensor_regs[0x020e] << 8) | isim.sensor_regs[0x020f]) == 0x0280U);
+	int tp_log_before = isim.i2c_log_n;
+	sensor->test_pattern->val = 0;
+	mutex_lock(&sensor->lock);
+	assert(imx766_set_ctrl(sensor->test_pattern) == 0);
+	mutex_unlock(&sensor->lock);
+	assert(isim.i2c_log_n == tp_log_before);
+	assert(imx766_s_stream(&sensor->sd, 0) == 0);
+
+	sensor->cur_mode = &imx766_modes[1];
+	isim.i2c_log_n = 0;
+	assert(imx766_s_stream(&sensor->sd, 1) == 0);
+	assert(isim.i2c_log_n < 35);
+	for (size_t k = 0; k < imx766_modes[1].num_regs; k++) {
+		u16 a = imx766_modes[1].regs[k].addr;
+
+		if (!imx766_is_dynamic_ae_reg(a))
+			assert(isim.sensor_regs[a] == imx766_modes[1].regs[k].val);
+	}
+	assert(imx766_s_stream(&sensor->sd, 0) == 0);
+
+	client.dev.pm_active = 1;
+	client.dev.pm_usage = 1;
+	sensor->hw_initialized = false;
+	sensor->hw_test_pattern = -1;
+	sensor->test_pattern->val = 2;
+	mutex_lock(&sensor->lock);
+	assert(imx766_set_ctrl(sensor->test_pattern) == 0);
+	mutex_unlock(&sensor->lock);
+	assert(isim.sensor_regs[IMX766_REG_TEST_PATTERN] == 2);
+	assert(sensor->hw_test_pattern == 2);
+	mutex_lock(&sensor->lock);
+	assert(imx766_prepare_mode_locked(sensor) == 0);
+	mutex_unlock(&sensor->lock);
+	assert(sensor->hw_test_pattern == 2);
+	sensor->test_pattern->val = 0;
+	mutex_lock(&sensor->lock);
+	assert(imx766_set_ctrl(sensor->test_pattern) == 0);
+	mutex_unlock(&sensor->lock);
+	assert(isim.sensor_regs[IMX766_REG_TEST_PATTERN] == 0);
+	assert(sensor->hw_test_pattern == 0);
+	client.dev.pm_usage = 0;
+	client.dev.pm_active = 0;
 
 	imx766_remove(&client);
 	stub_free_devm();
@@ -714,6 +774,17 @@ static void case_qsc_and_thermal(void)
 	assert(sensor->qsc_valid);
 	assert(isim.i2c_log_n == i2c_after_load);
 	assert(sensor->qsc_checksum == isim.eeprom_mem[IMX766_EEPROM_QSC_OFF + IMX766_QSC_SIZE]);
+
+	sensor->eeprom_valid = false;
+	sensor->eeprom_attempted = false;
+	sensor->qsc_valid = false;
+	sensor->qsc_attempted = false;
+	sensor->qsc_data = NULL;
+	assert(sensor->eeprom_work.scheduled == 1);
+	sensor->eeprom_work.scheduled = 0;
+	sensor->eeprom_work.func(&sensor->eeprom_work);
+	assert(sensor->eeprom_valid && sensor->qsc_valid);
+	assert(client.dev.pm_usage == pm_before);
 
 	client.dev.pm_active = 0;
 	assert(temp_c_show(&client.dev, NULL, buf) == -EAGAIN);
@@ -956,6 +1027,15 @@ static void case_sof_ae_sync(void)
 	assert((((u16)isim.sensor_regs[0x0202] << 8) | isim.sensor_regs[0x0203]) == 800U);
 	assert((((u16)isim.sensor_regs[0x0204] << 8) | isim.sensor_regs[0x0205]) == 8192U);
 
+	stub_boot_ns = 100034860000ULL;
+	log_before = isim.i2c_log_n;
+	sensor->exposure->val = 900;
+	mutex_lock(&sensor->lock);
+	assert(imx766_set_ctrl(sensor->vblank) == 0);
+	mutex_unlock(&sensor->lock);
+	assert(!sensor->ae_pending && isim.i2c_log_n > log_before);
+	assert((((u16)isim.sensor_regs[0x0202] << 8) | isim.sensor_regs[0x0203]) == 900U);
+
 	stub_boot_ns = 100035200000ULL;
 	log_before = isim.i2c_log_n;
 	sensor->exposure->val = 1200;
@@ -965,7 +1045,7 @@ static void case_sof_ae_sync(void)
 	mutex_unlock(&sensor->lock);
 	assert(sensor->ae_pending && sensor->ae_work.scheduled == 0);
 	assert(isim.i2c_log_n == log_before);
-	assert((((u16)isim.sensor_regs[0x0202] << 8) | isim.sensor_regs[0x0203]) == 800U);
+	assert((((u16)isim.sensor_regs[0x0202] << 8) | isim.sensor_regs[0x0203]) == 900U);
 
 	sensor->exposure->val = 1400;
 	sensor->analogue_gain->val = 512;
@@ -1011,7 +1091,7 @@ static void case_sof_ae_sync(void)
 	mutex_unlock(&sensor->lock);
 	assert(!sensor->ae_pending && isim.i2c_log_n > log_before);
 
-	stub_boot_ns = 100120500000ULL;
+	stub_boot_ns = 100121400000ULL;
 	log_before = isim.i2c_log_n;
 	sensor->exposure->val = 2200;
 	mutex_lock(&sensor->lock);
@@ -1076,7 +1156,7 @@ static void case_sof_ae_sync(void)
 	assert(!sensor->ae_pending);
 	assert((((u16)isim.sensor_regs[0x0202] << 8) | isim.sensor_regs[0x0203]) == 40100U);
 
-	stub_boot_ns = 100300000000ULL + 909000000ULL + 907000000ULL;
+	stub_boot_ns = 100300000000ULL + 909000000ULL + 908500000ULL;
 	sensor->exposure->val = 2400;
 	mutex_lock(&sensor->lock);
 	assert(imx766_set_ctrl(sensor->vblank) == 0);
@@ -1091,9 +1171,11 @@ static void case_sof_ae_sync(void)
 
 	client.dev.pm_active = 1;
 	assert(imx766_suspend(&client.dev) == 0);
-	assert(sensor->ae_work.disabled == 1 && sensor->prewarm_work.disabled == 1);
+	assert(sensor->ae_work.disabled == 1 && sensor->prewarm_work.disabled == 1 &&
+	       sensor->eeprom_work.disabled == 1);
 	assert(imx766_resume(&client.dev) == 0);
-	assert(sensor->ae_work.disabled == 0 && sensor->prewarm_work.disabled == 0);
+	assert(sensor->ae_work.disabled == 0 && sensor->prewarm_work.disabled == 0 &&
+	       sensor->eeprom_work.disabled == 0);
 
 	client.dev.pm_active = 0;
 	imx766_remove(&client);

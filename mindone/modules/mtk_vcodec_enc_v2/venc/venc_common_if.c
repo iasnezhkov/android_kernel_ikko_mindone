@@ -345,6 +345,9 @@ static void venc_get_free_buffers(struct venc_inst *inst,
 		pResult->frm_va = 0;
 		pResult->is_key_frm = false;
 		pResult->bs_size = 0;
+		pResult->bs_truncated = false;
+		if (!inst->ctx->async_mode)
+			inst->vcu_inst.truncated_bs_cnt = 0;
 		return;
 	}
 
@@ -358,6 +361,26 @@ static void venc_get_free_buffers(struct venc_inst *inst,
 		(unsigned long)inst->ctx->fb_list[fb_index] : 0;
 	pResult->is_last_slc = list->is_last_slice[list->read_idx];
 	pResult->flags = list->flags[list->read_idx];
+	pResult->bs_truncated = false;
+	if (pResult->bs_va != 0) {
+		const struct mtk_vcodec_mem *bs_mem =
+			(const struct mtk_vcodec_mem *)pResult->bs_va;
+		u8 i;
+
+		if (inst->vcu_inst.pending_bs_va == pResult->bs_va)
+			inst->vcu_inst.pending_bs_va = 0;
+		for (i = 0; i < inst->vcu_inst.truncated_bs_cnt; i++) {
+			if (inst->vcu_inst.truncated_bs_vas[i] == pResult->bs_va) {
+				pResult->bs_truncated = true;
+				inst->vcu_inst.truncated_bs_vas[i] =
+					inst->vcu_inst.truncated_bs_vas[--inst->vcu_inst.truncated_bs_cnt];
+				break;
+			}
+		}
+		if (bs_mem->size > 0 && pResult->bs_size >= bs_mem->size &&
+		    (pResult->is_last_slc || pResult->frm_va == 0))
+			pResult->bs_truncated = true;
+	}
 
 	mtk_vcodec_debug(inst, "bsva %lx %lld frva %lx %lld bssize %d iskey %d flags 0x%x",
 		pResult->bs_va, bs_index,

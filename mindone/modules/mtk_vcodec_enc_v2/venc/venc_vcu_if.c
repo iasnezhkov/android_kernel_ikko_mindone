@@ -364,9 +364,30 @@ static int vcu_enc_ipi_handler_locked(void *data, unsigned int len, void *priv)
 		break;
 	case VCU_IPIMSG_ENC_ENCODE_DONE: {
 		struct venc_vcu_ipi_msg_enc *ack = data;
+		unsigned long done_bs_va;
 
 		vcu->bs_size = ack->bs_size;
 		vcu->is_key_frm = ack->is_key_frm;
+		mutex_lock(&ctx->buf_lock);
+		done_bs_va = vcu->pending_bs_va;
+		vcu->pending_bs_va = 0;
+		if ((ack->state == VEN_IPI_MSG_ENC_STATE_PART ||
+		     ack->state == VEN_IPI_MSG_ENC_STATE_ERROR) &&
+		    done_bs_va != 0) {
+			u8 i;
+			bool present = false;
+
+			for (i = 0; i < vcu->truncated_bs_cnt; i++) {
+				if (vcu->truncated_bs_vas[i] == done_bs_va) {
+					present = true;
+					break;
+				}
+			}
+			if (!present &&
+			    vcu->truncated_bs_cnt < ARRAY_SIZE(vcu->truncated_bs_vas))
+				vcu->truncated_bs_vas[vcu->truncated_bs_cnt++] = done_bs_va;
+		}
+		mutex_unlock(&ctx->buf_lock);
 		break;
 	}
 	case VCU_IPIMSG_ENC_GET_BS_BUFFER:
@@ -855,8 +876,39 @@ int vcu_enc_encode(struct venc_vcu_inst *vcu, unsigned int bs_mode,
 
 	vsi->config.sysram_enable = vcu->ctx->use_slbc;
 	mutex_lock(vcu->ctx_ipi_lock);
+	mutex_lock(&vcu->ctx->buf_lock);
+	if (bs_buf) {
+		u8 i;
+
+		for (i = 0; i < vcu->truncated_bs_cnt; i++) {
+			if (vcu->truncated_bs_vas[i] == (unsigned long)bs_buf) {
+				vcu->truncated_bs_vas[i] =
+					vcu->truncated_bs_vas[--vcu->truncated_bs_cnt];
+				break;
+			}
+		}
+	}
+	vcu->pending_bs_va = (unsigned long)bs_buf;
+	mutex_unlock(&vcu->ctx->buf_lock);
 	vcu_enc_set_ctx(vcu, frm_buf, bs_buf);
 	ret = vcu_enc_send_msg(vcu, &out, sizeof(out));
+	if (ret) {
+		mutex_lock(&vcu->ctx->buf_lock);
+		if (vcu->pending_bs_va == (unsigned long)bs_buf)
+			vcu->pending_bs_va = 0;
+		if (bs_buf) {
+			u8 i;
+
+			for (i = 0; i < vcu->truncated_bs_cnt; i++) {
+				if (vcu->truncated_bs_vas[i] == (unsigned long)bs_buf) {
+					vcu->truncated_bs_vas[i] =
+						vcu->truncated_bs_vas[--vcu->truncated_bs_cnt];
+					break;
+				}
+			}
+		}
+		mutex_unlock(&vcu->ctx->buf_lock);
+	}
 	mutex_unlock(vcu->ctx_ipi_lock);
 
 	if (ret) {
