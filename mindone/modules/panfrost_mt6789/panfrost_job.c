@@ -14,6 +14,7 @@
 #include <linux/moduleparam.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/sched/mm.h>
 #include <linux/sched/prio.h>
 #include <linux/workqueue.h>
 #include <linux/dma-resv.h>
@@ -662,6 +663,7 @@ int panfrost_job_push(struct panfrost_job *job)
 {
 	struct panfrost_device *pfdev = job->pfdev;
 	struct ww_acquire_ctx acquire_ctx;
+	unsigned int nofs_flags;
 	u32 i;
 	int ret = 0;
 
@@ -669,6 +671,8 @@ int panfrost_job_push(struct panfrost_job *job)
 					    &acquire_ctx);
 	if (ret)
 		return ret;
+
+	nofs_flags = memalloc_nofs_save();
 
 	for (i = 0; i < job->bo_count; i++) {
 		if (job->bos[i]->dma_buf || job->bos[i]->import_attach ||
@@ -706,6 +710,7 @@ int panfrost_job_push(struct panfrost_job *job)
 				      job->write_bo_count);
 
 unlock:
+	memalloc_nofs_restore(nofs_flags);
 	drm_gem_unlock_reservations(job->bos, job->bo_count, &acquire_ctx);
 
 	return ret;

@@ -16,6 +16,7 @@
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 #include <linux/spinlock.h>
+#include <linux/wait.h>
 #include <linux/xarray.h>
 #include <drm/drm_auth.h>
 #include <drm/drm_device.h>
@@ -142,6 +143,9 @@ struct panfrost_device {
 	spinlock_t as_lock;
 	unsigned long as_alloc_mask;
 	unsigned long as_faulty_mask;
+	unsigned long as_fault_busy_mask;
+	struct task_struct *as_fault_task;
+	wait_queue_head_t as_fault_wq;
 	struct list_head as_lru_list;
 
 	struct panfrost_job_slot *js;

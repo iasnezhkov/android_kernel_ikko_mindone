@@ -101,15 +101,23 @@ static void lock_region(struct panfrost_device *pfdev, u32 as_nr,
 {
 	u8 region_width;
 	u64 region;
-	u64 region_end = region_start + size;
+	u64 region_end;
 
 	if (!size)
 		return;
 
+	if (size >= ~0ULL - region_start)
+		region_end = ~0ULL;
+	else
+		region_end = region_start + size;
+
 	region_width = max(fls64(region_start ^ (region_end - 1)),
 			   const_ilog2(AS_LOCK_REGION_MIN_SIZE)) - 1;
 
-	region_start &= GENMASK_ULL(63, region_width);
+	if (region_width < 63)
+		region_start &= GENMASK_ULL(63, region_width + 1);
+	else
+		region_start = 0;
 
 	region = region_width | region_start;
 
@@ -263,7 +271,8 @@ int panfrost_mmu_as_get(struct panfrost_device *pfdev, struct panfrost_mmu *mmu)
 		struct panfrost_mmu *lru_mmu;
 
 		list_for_each_entry_reverse(lru_mmu, &pfdev->as_lru_list, list) {
-			if (!atomic_read(&lru_mmu->as_count))
+			if (!atomic_read(&lru_mmu->as_count) &&
+			    !(pfdev->as_fault_busy_mask & BIT(lru_mmu->as)))
 				break;
 		}
 		if (WARN_ON(&lru_mmu->list == &pfdev->as_lru_list)) {
@@ -308,6 +317,8 @@ void panfrost_mmu_reset(struct panfrost_device *pfdev)
 
 	pfdev->as_alloc_mask = 0;
 	pfdev->as_faulty_mask = 0;
+	pfdev->as_fault_busy_mask = 0;
+	WRITE_ONCE(pfdev->as_fault_task, NULL);
 
 	list_for_each_entry_safe(mmu, mmu_tmp, &pfdev->as_lru_list, list) {
 		WRITE_ONCE(mmu->as, -1);
@@ -316,6 +327,7 @@ void panfrost_mmu_reset(struct panfrost_device *pfdev)
 	}
 
 	spin_unlock(&pfdev->as_lock);
+	wake_up_all(&pfdev->as_fault_wq);
 
 	mmu_write(pfdev, MMU_INT_CLEAR, ~0);
 	mmu_write(pfdev, MMU_INT_MASK, ~0);
@@ -335,6 +347,21 @@ static size_t get_pgsize(u64 addr, size_t size, size_t *count)
 	return SZ_2M;
 }
 
+static void panfrost_mmu_clear_fault_busy(struct panfrost_device *pfdev, u32 as)
+{
+	bool cleared;
+
+	spin_lock(&pfdev->as_lock);
+	cleared = !!(pfdev->as_fault_busy_mask & BIT(as));
+	pfdev->as_fault_busy_mask &= ~BIT(as);
+	if (!pfdev->as_fault_busy_mask)
+		WRITE_ONCE(pfdev->as_fault_task, NULL);
+	spin_unlock(&pfdev->as_lock);
+
+	if (cleared)
+		wake_up_all(&pfdev->as_fault_wq);
+}
+
 static void panfrost_mmu_flush_range(struct panfrost_device *pfdev,
 				     struct panfrost_mmu *mmu,
 				     u64 iova, u64 size)
@@ -345,8 +372,45 @@ static void panfrost_mmu_flush_range(struct panfrost_device *pfdev,
 
 	pm_runtime_get_noresume(pfdev->dev);
 
-	if (pm_runtime_active(pfdev->dev))
-		mmu_hw_do_operation(pfdev, mmu, iova, size, AS_COMMAND_FLUSH_PT);
+	if (pm_runtime_active(pfdev->dev)) {
+		for (;;) {
+			int as_nr;
+
+			spin_lock(&pfdev->as_lock);
+			if (test_bit(PANFROST_COMP_BIT_MMU, pfdev->is_suspended) ||
+			    !pm_runtime_active(pfdev->dev)) {
+				spin_unlock(&pfdev->as_lock);
+				break;
+			}
+			as_nr = mmu->as;
+			if (as_nr < 0) {
+				spin_unlock(&pfdev->as_lock);
+				break;
+			}
+			if (!(pfdev->as_fault_busy_mask & BIT(as_nr)) ||
+			    pfdev->as_fault_task == current) {
+				mmu_hw_do_operation_locked(pfdev, as_nr, iova,
+							   size,
+							   AS_COMMAND_FLUSH_PT);
+				spin_unlock(&pfdev->as_lock);
+				break;
+			}
+			spin_unlock(&pfdev->as_lock);
+			wait_event(pfdev->as_fault_wq, ({
+				bool ready;
+
+				spin_lock(&pfdev->as_lock);
+				ready = test_bit(PANFROST_COMP_BIT_MMU,
+						 pfdev->is_suspended) ||
+					!pm_runtime_active(pfdev->dev) ||
+					mmu->as < 0 ||
+					!(pfdev->as_fault_busy_mask &
+					  BIT(mmu->as));
+				spin_unlock(&pfdev->as_lock);
+				ready;
+			}));
+		}
+	}
 
 	pm_runtime_put_autosuspend(pfdev->dev);
 }
@@ -365,7 +429,8 @@ bool panfrost_mmu_flush_mem_range_active(struct panfrost_device *pfdev,
 		return false;
 
 	spin_lock(&pfdev->as_lock);
-	if (mmu->as >= 0 && !atomic_read(&pfdev->reset.pending))
+	if (mmu->as >= 0 && !atomic_read(&pfdev->reset.pending) &&
+	    !(pfdev->as_fault_busy_mask & BIT(mmu->as)))
 		flushed = mmu_hw_do_operation_locked(
 				pfdev, mmu->as, iova, size,
 				AS_COMMAND_FLUSH_MEM) == 0;
@@ -643,8 +708,14 @@ static int panfrost_mmu_map_fault_addr(struct panfrost_device *pfdev, int as,
 	}
 
 	sgt = &bo->sgts[page_offset / (SZ_2M / PAGE_SIZE)];
-	if (sgt->sgl)
+	if (sgt->sgl) {
+		pm_runtime_get_noresume(pfdev->dev);
+		if (pm_runtime_active(pfdev->dev))
+			mmu_hw_do_operation(pfdev, bomapping->mmu, 0, 0,
+					    AS_COMMAND_UNLOCK);
+		pm_runtime_put_autosuspend(pfdev->dev);
 		goto out;
+	}
 
 	mapping = bo->base.base.filp->f_mapping;
 	mapping_set_unevictable(mapping);
@@ -695,6 +766,7 @@ static int panfrost_mmu_map_fault_addr(struct panfrost_device *pfdev, int as,
 
 out:
 	dma_resv_unlock(obj->resv);
+	panfrost_mmu_clear_fault_busy(pfdev, as);
 
 	panfrost_gem_mapping_put(bomapping);
 
@@ -896,8 +968,15 @@ static irqreturn_t panfrost_mmu_irq_handler_thread(int irq, void *data)
 		mmu_write(pfdev, MMU_INT_CLEAR, mask);
 
 		ret = -1;
-		if ((status & mask) == BIT(as) && (exception_type & 0xF8) == 0xC0)
+		if ((status & mask) == BIT(as) && (exception_type & 0xF8) == 0xC0) {
+			spin_lock(&pfdev->as_lock);
+			pfdev->as_fault_busy_mask |= BIT(as);
+			WRITE_ONCE(pfdev->as_fault_task, current);
+			spin_unlock(&pfdev->as_lock);
 			ret = panfrost_mmu_map_fault_addr(pfdev, as, addr);
+			if (!ret)
+				panfrost_mmu_clear_fault_busy(pfdev, as);
+		}
 
 		if (ret) {
 
@@ -923,6 +1002,7 @@ static irqreturn_t panfrost_mmu_irq_handler_thread(int irq, void *data)
 
 			panfrost_mmu_disable(pfdev, as);
 			spin_unlock(&pfdev->as_lock);
+			panfrost_mmu_clear_fault_busy(pfdev, as);
 		}
 
 		status &= ~mask;
@@ -994,4 +1074,5 @@ void panfrost_mmu_suspend_irq(struct panfrost_device *pfdev)
 
 	mmu_write(pfdev, MMU_INT_MASK, 0);
 	synchronize_irq(pfdev->mmu_irq);
+	wake_up_all(&pfdev->as_fault_wq);
 }

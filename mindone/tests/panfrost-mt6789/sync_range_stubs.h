@@ -116,6 +116,7 @@ struct panfrost_device {
 	const struct panfrost_compatible *comp;
 	bool coherent;
 	spinlock_t as_lock;
+	unsigned long as_fault_busy_mask;
 	atomic64_t l2_range_inv_count;
 	struct {
 		atomic_t pending;

@@ -74,6 +74,15 @@ int main(void)
 	assert(g_mmu_op_calls == 0 && dev.rpm_usage == 0 && dev.rpm_mark_busy_calls == 1);
 	pfdev.reset.pending.v = 0;
 
+	pfdev.as_fault_busy_mask = BIT(mmu.as);
+	assert(!panfrost_mmu_flush_mem_range(&pfdev, &mmu, 0x100000, 4096));
+	assert(g_mmu_op_calls == 0 && dev.rpm_usage == 0);
+	pfdev.as_fault_busy_mask = BIT(other_mmu.as);
+	assert(panfrost_mmu_flush_mem_range(&pfdev, &mmu, 0x100000, 4096));
+	assert(g_mmu_op_calls == 1 && dev.rpm_usage == 0);
+	pfdev.as_fault_busy_mask = 0;
+	reset_counters();
+
 	g_mmu_op_rc = -ETIMEDOUT;
 	assert(!panfrost_mmu_flush_mem_range(&pfdev, &mmu, 0x100000, 4096));
 	assert(g_mmu_op_calls == 1 && dev.rpm_usage == 0);

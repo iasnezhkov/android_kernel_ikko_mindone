@@ -79,6 +79,10 @@ panfrost_gem_shrinker_scan(struct shrinker *shrinker, struct shrink_control *sc)
 	struct drm_gem_shmem_object *shmem, *tmp;
 	unsigned long freed = 0;
 
+	if (!(sc->gfp_mask & __GFP_FS) ||
+	    READ_ONCE(pfdev->as_fault_task) == current)
+		return SHRINK_STOP;
+
 	if (!mutex_trylock(&pfdev->shrinker_lock))
 		return SHRINK_STOP;
 

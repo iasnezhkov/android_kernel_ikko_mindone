@@ -48,7 +48,7 @@
 static bool unstable_ioctls;
 module_param_unsafe(unstable_ioctls, bool, 0600);
 
-static unsigned int sync_range_flush_max_kb = 64;
+static unsigned int sync_range_flush_max_kb = 0;
 module_param(sync_range_flush_max_kb, uint, 0644);
 
 static bool allow_gpu_uncached;
@@ -531,6 +531,10 @@ static int panfrost_ioctl_madvise(struct drm_device *dev, void *data,
 	}
 
 	bo = to_panfrost_bo(gem_obj);
+	if (bo->is_heap) {
+		ret = -EINVAL;
+		goto out_put_object;
+	}
 
 	ret = dma_resv_lock_interruptible(bo->base.base.resv, NULL);
 	if (ret)

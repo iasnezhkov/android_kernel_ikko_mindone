@@ -1698,6 +1698,181 @@ def run_sync_range_unit_test(tree, work, compiler):
           'OUT_GPU_RANGE_FLUSHED gated on GPU_L2_RANGE_INV preserving legacy pad=0')
 
 
+def run_mmu_fault_unit_test(tree, work, compiler):
+    drv_c = (tree / PANFROST_DIR / 'panfrost_drv.c').read_text()
+    mmu_c = (tree / PANFROST_DIR / 'panfrost_mmu.c').read_text()
+    job_c = (tree / PANFROST_DIR / 'panfrost_job.c').read_text()
+    shrink_c = (tree / PANFROST_DIR / 'panfrost_gem_shrinker.c').read_text()
+    if 'static unsigned int sync_range_flush_max_kb = 0;' not in drv_c:
+        raise ValueError('panfrost_drv.c must default sync_range_flush_max_kb to 0')
+    if 'AS_COMMAND_UNLOCK' not in function(mmu_c, 'panfrost_mmu_map_fault_addr'):
+        raise ValueError('panfrost_mmu_map_fault_addr must issue AS_COMMAND_UNLOCK on already-mapped sgt->sgl')
+    if 'as_fault_busy_mask' not in function(mmu_c, 'panfrost_mmu_as_get'):
+        raise ValueError('panfrost_mmu_as_get must skip fault-busy AS slots during LRU eviction')
+    if 'wake_up_all(&pfdev->as_fault_wq)' not in function(mmu_c, 'panfrost_mmu_suspend_irq'):
+        raise ValueError('panfrost_mmu_suspend_irq must wake as_fault_wq waiters')
+    if 'memalloc_nofs_save()' not in function(job_c, 'panfrost_job_push'):
+        raise ValueError('panfrost_job_push must wrap reservation-locked allocations in memalloc_nofs_save/restore')
+    if 'if (bo->is_heap)' not in function(drv_c, 'panfrost_ioctl_madvise'):
+        raise ValueError('panfrost_ioctl_madvise must reject heap BOs')
+
+    lock_fn = function(mmu_c, 'lock_region')
+    clear_fn = function(mmu_c, 'panfrost_mmu_clear_fault_busy')
+    flush_fn = function(mmu_c, 'panfrost_mmu_flush_range')
+    scan_fn = function(shrink_c, 'panfrost_gem_shrinker_scan')
+    src = work / 'mmu_lock_region_check.c'
+    out = work / 'mmu_lock_region_check'
+    src.write_text(
+        '#include <assert.h>\n'
+        '#include <stdbool.h>\n'
+        '#include <stddef.h>\n'
+        '#include <stdint.h>\n'
+        'typedef uint8_t u8;\n'
+        'typedef uint32_t u32;\n'
+        'typedef uint64_t u64;\n'
+        '#define BIT(nr) (1UL << (nr))\n'
+        '#define AS_LOCK_REGION_MIN_SIZE (1ULL << 15)\n'
+        '#define AS_LOCKADDR_LO(as) (0x100U + (as) * 0x40U)\n'
+        '#define AS_LOCKADDR_HI(as) (0x104U + (as) * 0x40U)\n'
+        '#define AS_COMMAND_LOCK 4U\n'
+        '#define AS_COMMAND_FLUSH_PT 3U\n'
+        '#define PANFROST_COMP_BIT_MMU 2\n'
+        '#define __GFP_FS 0x80U\n'
+        '#define SHRINK_STOP (~0UL)\n'
+        '#define PAGE_SHIFT 12\n'
+        '#define READ_ONCE(x) (x)\n'
+        '#define WRITE_ONCE(x, v) ((x) = (v))\n'
+        '#define const_ilog2(v) (15)\n'
+        '#define max(a, b) ((a) > (b) ? (a) : (b))\n'
+        '#define GENMASK_ULL(h, l) (((~0ULL) - (1ULL << (l)) + 1ULL) & (~0ULL >> (63 - (h))))\n'
+        '#define lower_32_bits(n) ((u32)((n) & 0xffffffffULL))\n'
+        '#define upper_32_bits(n) ((u32)((n) >> 32))\n'
+        'static inline int fls64(u64 x) { return x ? 64 - __builtin_clzll(x) : 0; }\n'
+        'static inline void smp_mb(void) {}\n'
+        'typedef struct { int locked; } spinlock_t;\n'
+        'typedef struct { int locked; } mutex_t;\n'
+        '#define spin_lock(l) do { assert(!(l)->locked); (l)->locked = 1; } while (0)\n'
+        '#define spin_unlock(l) do { assert((l)->locked); (l)->locked = 0; } while (0)\n'
+        '#define mutex_trylock(l) ((l)->locked ? 0 : ((l)->locked = 1, 1))\n'
+        '#define mutex_unlock(l) do { assert((l)->locked); (l)->locked = 0; } while (0)\n'
+        'struct task_struct { int id; };\n'
+        'static struct task_struct g_t1 = { 1 }, g_t2 = { 2 };\n'
+        'static struct task_struct *g_cur = &g_t1;\n'
+        '#define current (g_cur)\n'
+        'struct device { int rpm_active; int rpm_usage; };\n'
+        'struct list_head { struct list_head *next, *prev; };\n'
+        'static inline void INIT_LIST_HEAD(struct list_head *h) { h->next = h; h->prev = h; }\n'
+        'static inline void list_del_init(struct list_head *e) { e->prev->next = e->next; e->next->prev = e->prev; INIT_LIST_HEAD(e); }\n'
+        '#define list_for_each_entry_safe(pos, n, head, member) for ((pos) = NULL, (n) = NULL; 0; )\n'
+        'struct drm_gem_object { size_t size; };\n'
+        'struct drm_gem_shmem_object { struct drm_gem_object base; struct list_head madv_list; };\n'
+        'struct shrinker { void *private_data; };\n'
+        'struct shrink_control { unsigned int gfp_mask; unsigned long nr_to_scan; };\n'
+        'typedef struct { int wake_count; int wait_count; void (*on_wait)(void *); void *on_wait_arg; } wait_queue_head_t;\n'
+        'static void wake_up_all(wait_queue_head_t *wq) { wq->wake_count++; }\n'
+        '#define wait_event(wq, cond) do { while (!(cond)) { (wq).wait_count++; assert((wq).on_wait != NULL); (wq).on_wait((wq).on_wait_arg); } } while (0)\n'
+        'static inline bool test_bit(int nr, const unsigned long *addr) { return !!((*addr) & BIT(nr)); }\n'
+        'static inline void pm_runtime_get_noresume(struct device *d) { d->rpm_usage++; }\n'
+        'static inline bool pm_runtime_active(struct device *d) { return d->rpm_active != 0; }\n'
+        'static inline void pm_runtime_put_autosuspend(struct device *d) { assert(d->rpm_usage > 0); d->rpm_usage--; }\n'
+        'struct panfrost_device {\n'
+        '\tstruct device *dev;\n'
+        '\tu32 lo, hi, cmd;\n'
+        '\tint writes;\n'
+        '\tspinlock_t as_lock;\n'
+        '\tunsigned long as_fault_busy_mask;\n'
+        '\tstruct task_struct *as_fault_task;\n'
+        '\twait_queue_head_t as_fault_wq;\n'
+        '\tunsigned long is_suspended[1];\n'
+        '\tmutex_t shrinker_lock;\n'
+        '\tstruct list_head shrinker_list;\n'
+        '\tint flush_calls;\n'
+        '\tint last_flush_as;\n'
+        '};\n'
+        'struct panfrost_mmu { int as; };\n'
+        'static void mmu_write(struct panfrost_device *d, u32 reg, u32 val) {\n'
+        '\tif ((reg & 0xfU) == 0U) d->lo = val;\n'
+        '\telse d->hi = val;\n'
+        '\td->writes++;\n'
+        '}\n'
+        'static int write_cmd(struct panfrost_device *d, u32 as, u32 cmd) {\n'
+        '\t(void)as; d->cmd = cmd; return 0;\n'
+        '}\n'
+        'static int mmu_hw_do_operation_locked(struct panfrost_device *d, int as_nr, u64 iova, u64 size, u32 op) {\n'
+        '\t(void)iova; (void)size;\n'
+        '\tassert(d->as_lock.locked && op == AS_COMMAND_FLUSH_PT);\n'
+        '\td->flush_calls++;\n'
+        '\td->last_flush_as = as_nr;\n'
+        '\treturn 0;\n'
+        '}\n'
+        'static bool drm_gem_shmem_is_purgeable(struct drm_gem_shmem_object *s) { (void)s; return false; }\n'
+        'static bool panfrost_gem_purge(struct drm_gem_object *o) { (void)o; return false; }\n'
+        '#define dev_dbg(d, fmt, ...) ((void)(d))\n'
+        + lock_fn + '\n' + clear_fn + '\n' + flush_fn + '\nstatic unsigned long\n' + scan_fn +
+        '\nstatic void cb_clear_fault(void *arg) {\n'
+        '\tstruct panfrost_device *d = arg;\n'
+        '\tpanfrost_mmu_clear_fault_busy(d, 1);\n'
+        '}\n'
+        'static void cb_suspend_on_wait(void *arg) {\n'
+        '\tstruct panfrost_device *d = arg;\n'
+        '\td->is_suspended[0] |= BIT(PANFROST_COMP_BIT_MMU);\n'
+        '\td->dev->rpm_active = 0;\n'
+        '\tpanfrost_mmu_clear_fault_busy(d, 1);\n'
+        '}\n'
+        'int main(void) {\n'
+        '\tstruct device dev = { .rpm_active = 1 };\n'
+        '\tstruct panfrost_device d = { .dev = &dev };\n'
+        '\tstruct panfrost_mmu mmu = { .as = 1 };\n'
+        '\tstruct shrinker sh = { .private_data = &d };\n'
+        '\tstruct shrink_control sc = { .gfp_mask = 0, .nr_to_scan = 4 };\n'
+        '\tu64 reg;\n'
+        '\tINIT_LIST_HEAD(&d.shrinker_list);\n'
+        '\tlock_region(&d, 0, 0x12344000ULL, 4096ULL);\n'
+        '\treg = ((u64)d.hi << 32) | d.lo;\n'
+        '\tassert((reg & 0x3fULL) == 14ULL && (reg & ~0x3fULL) == 0x12340000ULL && d.cmd == AS_COMMAND_LOCK);\n'
+        '\tlock_region(&d, 0, 0x12347fc0ULL, 128ULL);\n'
+        '\treg = ((u64)d.hi << 32) | d.lo;\n'
+        '\tassert((reg & 0x3fULL) == 15ULL && (reg & ~0x3fULL) == 0x12340000ULL);\n'
+        '\tlock_region(&d, 0, 0ULL, ~0ULL);\n'
+        '\tassert((((u64)d.hi << 32) | d.lo) == 63ULL);\n'
+        '\tlock_region(&d, 0, 0x8000000000000000ULL, ~0ULL);\n'
+        '\treg = ((u64)d.hi << 32) | d.lo;\n'
+        '\tassert((reg & 0x3fULL) == 62ULL && (reg & ~0x3fULL) == 0x8000000000000000ULL);\n'
+        '\td.writes = 0;\n'
+        '\tlock_region(&d, 0, 0x100000ULL, 0ULL);\n'
+        '\tassert(d.writes == 0);\n'
+        '\tassert(panfrost_gem_shrinker_scan(&sh, &sc) == SHRINK_STOP);\n'
+        '\tsc.gfp_mask = __GFP_FS;\n'
+        '\td.as_fault_task = &g_t1;\n'
+        '\tg_cur = &g_t1;\n'
+        '\tassert(panfrost_gem_shrinker_scan(&sh, &sc) == SHRINK_STOP);\n'
+        '\td.as_fault_busy_mask = BIT(1);\n'
+        '\tpanfrost_mmu_flush_range(&d, &mmu, 0x200000ULL, 4096ULL);\n'
+        '\tassert(d.flush_calls == 1 && d.as_fault_wq.wait_count == 0 && dev.rpm_usage == 0);\n'
+        '\tg_cur = &g_t2;\n'
+        '\td.as_fault_wq.on_wait = cb_clear_fault;\n'
+        '\td.as_fault_wq.on_wait_arg = &d;\n'
+        '\tpanfrost_mmu_flush_range(&d, &mmu, 0x200000ULL, 4096ULL);\n'
+        '\tassert(d.flush_calls == 2 && d.as_fault_wq.wait_count == 1 && d.as_fault_wq.wake_count == 1 && dev.rpm_usage == 0);\n'
+        '\td.as_fault_busy_mask = BIT(1);\n'
+        '\td.as_fault_task = &g_t1;\n'
+        '\td.as_fault_wq.on_wait = cb_suspend_on_wait;\n'
+        '\tpanfrost_mmu_flush_range(&d, &mmu, 0x200000ULL, 4096ULL);\n'
+        '\tassert(d.flush_calls == 2 && d.as_fault_wq.wait_count == 2 && dev.rpm_usage == 0 && !d.as_lock.locked);\n'
+        '\treturn 0;\n'
+        '}\n'
+    )
+    subprocess.run([compiler, '-std=gnu11', '-Wall', '-Wextra', '-Werror',
+                    '-Wno-unused-parameter', '-Wno-unused-function',
+                    '-ftrivial-auto-var-init=pattern',
+                    '-fsanitize=address,undefined', str(src), '-o', str(out)],
+                   check=True, timeout=60)
+    subprocess.run([str(out)], check=True, timeout=60)
+    print('PASS mmu_fault_lock: lock_region 2^(width+1) mask + ~0ULL overflow guard + '
+          'AS_COMMAND_UNLOCK on duplicate sgt->sgl + as_fault_busy_mask wait/bypass/suspend + '
+          'shrinker __GFP_FS/fault_task + madvise is_heap + sync_range_flush_max_kb=0')
+
+
 def run_job_pm_unit_test(tree, work, compiler):
     job_c = (tree / PANFROST_DIR / 'panfrost_job.c').read_text()
     extracted = '\n'.join([
@@ -1871,6 +2046,7 @@ def main():
         run_devfreq_unit_test(tree, work, compiler)
         run_flush_unit_test(tree, work, compiler)
         run_sync_range_unit_test(tree, work, compiler)
+        run_mmu_fault_unit_test(tree, work, compiler)
         run_job_pm_unit_test(tree, work, compiler)
 
         original = (tree / COUPLER).read_text()

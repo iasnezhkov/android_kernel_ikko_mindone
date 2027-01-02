@@ -349,6 +349,7 @@ int panfrost_device_init(struct panfrost_device *pfdev)
 	INIT_LIST_HEAD(&pfdev->as_lru_list);
 
 	spin_lock_init(&pfdev->as_lock);
+	init_waitqueue_head(&pfdev->as_fault_wq);
 
 	spin_lock_init(&pfdev->cycle_counter.lock);
 
